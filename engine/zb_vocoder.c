@@ -8,6 +8,10 @@
 #include <math.h>
 #include "zb_internal.h"
 #include "zb_voctab.h"
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define ZB_HAVE_AVX2 1
+#endif
 
 static const double ZB_PI = 3.141592653589793;
 
@@ -206,7 +210,7 @@ typedef struct {
 
 static void excitation(ZbVoice *v, ZbExcState *st, const float *f0, int nfr, int n, int shift, float *out)
 {
-    int *mark = (int *)calloc((size_t)n + 1, sizeof(int));
+    unsigned char *mark = (unsigned char *)calloc((size_t)n + 1, 1);
     int i, s = 0, m, k;
     float g = shift == 40 ? v->g40 : v->g80;
     /* pulse train FUN_18002ce50 */
@@ -269,7 +273,7 @@ static void excitation(ZbVoice *v, ZbExcState *st, const float *f0, int nfr, int
 }
 
 /* ---------------------------------------------------------------- LSP -> LPC (FUN_180014640) */
-static void lsp2lpc(const float *c, int p, float *a)
+static void lsp2lpc_scalar(const float *c, int p, float *a)
 {
     double P[34], Q[34], P2[34], Q2[34];
     int n = p / 2, i, j;
@@ -305,6 +309,69 @@ static void lsp2lpc(const float *c, int p, float *a)
     }
 }
 
+#if defined(ZB_HAVE_AVX2)
+static int zb_have_avx2(void) {
+    static int v = -1;
+    if (v < 0) v = __builtin_cpu_supports("avx2") ? 1 : 0;
+    return v;
+}
+__attribute__((target("avx2")))
+static void lsp2lpc_avx2(const float *c, int p, float *a) {
+    double A[34], B[34], C[34], D[34];
+    double *P = A, *Q = C, *P2 = B, *Q2 = D, *t;
+    int n = p / 2, i, j;
+    P[0] = 1.0; P[1] = (double)(c[0] * -2.0f);
+    Q[0] = 1.0; Q[1] = (double)(c[1] * -2.0f);
+    for (i = 1; i < n; i++) {
+        double d = (double)(c[2 * i] * -2.0f), e = (double)(c[2 * i + 1] * -2.0f);
+        P2[0] = 1.0; Q2[0] = 1.0;
+        P2[i + 1] = d * P[i] + (P[i - 1] + P[i - 1]);
+        Q2[i + 1] = e * Q[i] + (Q[i - 1] + Q[i - 1]);
+        __m256d vd = _mm256_set1_pd(d), ve = _mm256_set1_pd(e);
+        for (j = 2; j + 3 <= i; j += 4) {
+            __m256d p1 = _mm256_mul_pd(vd, _mm256_loadu_pd(P + j - 1));
+            __m256d p = _mm256_add_pd(p1, _mm256_loadu_pd(P + j));
+            p = _mm256_add_pd(p, _mm256_loadu_pd(P + j - 2));
+            _mm256_storeu_pd(P2 + j, p);
+            __m256d q1 = _mm256_mul_pd(ve, _mm256_loadu_pd(Q + j - 1));
+            __m256d q = _mm256_add_pd(q1, _mm256_loadu_pd(Q + j));
+            q = _mm256_add_pd(q, _mm256_loadu_pd(Q + j - 2));
+            _mm256_storeu_pd(Q2 + j, q);
+        }
+        for (; j <= i; j++) {
+            P2[j] = (d * P[j - 1] + P[j]) + P[j - 2];
+            Q2[j] = (e * Q[j - 1] + Q[j]) + Q[j - 2];
+        }
+        P2[1] = d * P[0] + P[1];
+        Q2[1] = e * Q[0] + Q[1];
+        t = P; P = P2; P2 = t;
+        t = Q; Q = Q2; Q2 = t;
+    }
+    j = 1;
+    while (j <= n - 1) {
+        int jj;
+        for (jj = j; jj <= j + 1; jj++) {
+            double sp = P[jj] + P[jj - 1], dq = Q[jj] - Q[jj - 1];
+            a[jj - 1] = (float)((dq + sp) * 0.5);
+            a[p - jj] = (float)((sp - dq) * 0.5);
+        }
+        j += 2;
+    }
+    if (j <= n) {
+        double dq = Q[j] - Q[j - 1];
+        a[j - 1] = (float)(((dq + P[j]) + P[j - 1]) * 0.5);
+        a[p - j] = (float)(((P[j] + P[j - 1]) - dq) * 0.5);
+    }
+}
+#endif
+
+static void lsp2lpc(const float *c, int p, float *a) {
+#if defined(ZB_HAVE_AVX2)
+    if (zb_have_avx2()) { lsp2lpc_avx2(c, p, a); return; }
+#endif
+    lsp2lpc_scalar(c, p, a);
+}
+
 static short softclip(float y)
 {
     double x = fabs((double)y);
@@ -319,8 +386,10 @@ static short softclip(float y)
 /* FUN_18006b620 without spectrum warp / power normalisation; hist[p] = filter memory */
 static void synth(const float *lsf, int p, const float *gain, const float *exc, int nfr, int shift, float *hist, short *out)
 {
-    float *B = (float *)malloc(sizeof(float) * (size_t)(p + shift));
+    float Bbuf[192];
+    float *B = (p + shift <= 192) ? Bbuf : (float *)malloc(sizeof(float) * (size_t)(p + shift));
     float c[64], a[64];
+    if (!B) return;
     int u, n, k;
     memcpy(B, hist, sizeof(float) * p);
     for (u = 0; u < nfr; u++) {
@@ -350,7 +419,7 @@ static void synth(const float *lsf, int p, const float *gain, const float *exc, 
         memmove(B, B + shift, sizeof(float) * p);
     }
     memcpy(hist, B, sizeof(float) * p);
-    free(B);
+    if (B != Bbuf) free(B);
 }
 
 /* FUN_18002c420 */
@@ -542,7 +611,7 @@ static void mbe_taps(const float *vb, float *hv, float *hu)
 static void excitation_mbe(ZbVoice *v, ZbExcState *st, const float *f0, const float *mbe, int nb, int nfr, int n, int shift,
                            float *out)
 {
-    int *mark = (int *)calloc((size_t)n + 1, sizeof(int));
+    unsigned char *mark = (unsigned char *)calloc((size_t)n + 1, 1);
     int i, s = 0, m, k;
     float g = shift == 40 ? v->g40 : shift == 80 ? v->g80 : 0.0f, hv[41], hu[41], vb[5];
     unsigned char prev[41];
@@ -577,7 +646,7 @@ static void excitation_mbe(ZbVoice *v, ZbExcState *st, const float *f0, const fl
     for (k = 0; k < 41; k++) prev[k] = st->hist_valid ? st->hist[k] : 0;
     for (i = 0; (i + 1) * shift <= n; i++) {
         float *o = out + i * shift;
-        const int *mk = mark + i * shift;
+        const unsigned char *mk = mark + i * shift;
         int b;
         for (b = 0; b < 5; b++) vb[b] = (i < nfr && b < nb) ? mbe[(size_t)i * nb + b] : 0.0f;
         mbe_taps(vb, hv, hu);
@@ -597,11 +666,17 @@ static void excitation_mbe(ZbVoice *v, ZbExcState *st, const float *f0, const fl
             int r = zb_rand(v);
             if (i < nfr && f0[i] > 3.0f) {
                 const float *x = v->noise + r % (1024 - (shift + 40));
-                for (m = 0; m < shift; m++) {
-                    double acc = 0.0;
-                    for (k = 0; k < 41; k++) acc = acc + (double)(x[m + 40 - k] * hu[k]);
-                    o[m] = g * (float)acc + o[m];
+                /* Keep the per-sample k order; the k loop outside lets the independent sample sums overlap. */
+                double acc[shift];
+                for (m = 0; m < shift; m++) acc[m] = 0.0;
+                for (k = 0; k < 41; k++) {
+                    float hk = hu[k];
+                    for (m = 0; m < shift; m++) {
+                        float prod = x[m + 40 - k] * hk;
+                        acc[m] = acc[m] + (double)prod;
+                    }
                 }
+                for (m = 0; m < shift; m++) o[m] = g * (float)acc[m] + o[m];
             } else {
                 int off = r % (1024 - shift);
                 for (m = 0; m < shift; m++) o[m] = g * v->noise[off + m];

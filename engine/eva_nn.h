@@ -72,6 +72,12 @@ void eva_net_free(EvaNet *n);
 void eva_net_reset(EvaNet *n);
 /* One step: x[in] -> y[out] (CMLP forward FUN_180122b30).  Returns a pointer to the output (owned by the net). */
 const float *eva_net_forward(EvaNet *n, const float *x);
+/* True when no layer is recurrent, so rows can be evaluated independently in a batch. */
+int eva_net_is_feedforward(const EvaNet *n);
+/* Evaluate rows independent input rows (row b at X + b*xstride) into Y + b*ystride.  Each row gets
+ * the same result as eva_net_forward(n, X + b*xstride), including rounding, but weight rows are reused
+ * across a small group of rows in cache. */
+void eva_net_forward_batch(EvaNet *n, const float *X, int rows, int xstride, float *Y, int ystride);
 
 #ifdef __cplusplus
 }

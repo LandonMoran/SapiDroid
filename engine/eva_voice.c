@@ -354,32 +354,59 @@ int eva_synth(EvaModel *e, ZbVoice *vb, const zf2_sent *s, const ZbUtt *u, const
     /* Sarah (non-packed, S > 1): one step per S frames on the input row of the group's LAST frame (partial final
      * group: the utterance's last frame); that frame gets the NNM precision, the group's other frames the same
      * output with precision / FrameSkippingVarScaleFactor [S FUN_1800433c0; the partial group's handling is G] */
-    eva_net_reset(e->net);
-    for (int g = 0; g < T; g += G) {
-        int t = g + G - 1 < T ? g + G - 1 : T - 1;
-        int p = fph[t], st = fst[t], d = dur[p * NS + st];
-        for (int j = 0; j < NQ; j++) {
-            const EvaQuestion *q = &m->q[j];
-            float v = 0.0f;
-            if (q->feature < nf) {
-                const zf2_value *fv = &vals[(size_t)q->feature * nph + p];
-                if (fv->kind == -1) v = 0.0f;
-                else if (q->nval) v = in_list(q, fv->value) ? 1.0f : 0.0f;
-                else v = (float)fv->value;
-                v = nclamp(q, v, e->normk);
-            } else if (q->feature == e->f_state) v = in_list(q, st + 2) ? 1.0f : 0.0f;
-            else if (q->feature == e->f_frames) v = nclamp(q, (float)d, e->normk);
-            else if (q->feature == e->f_pct) v = (float)fk[t] / (float)d;
-            x[j] = (v - q->mean) * q->scale;
+    {
+        const int feed = eva_net_is_feedforward(e->net);
+        const int nsteps = feed ? (T + G - 1) / G : 0;
+        float *xin = NULL, *yout = NULL;
+        if (feed) {
+            xin = malloc(sizeof(float) * (size_t)nsteps * (size_t)NQ);
+            yout = malloc(sizeof(float) * (size_t)nsteps * (size_t)e->net->out);
+            if (!xin || !yout) { free(xin); free(yout); goto done; }
         }
-        const float *y = eva_net_forward(e->net, x);
-        if (S == 1)
-            for (int k = 0; k < K && g + k < T; k++) memcpy(o + (size_t)(g + k) * P, y + (size_t)k * P, sizeof(float) * (size_t)P);
-        else
-            for (int k = 0; k < S && g + k < T; k++) {
-                memcpy(o + (size_t)(g + k) * P, y, sizeof(float) * (size_t)P);
-                lowp[g + k] = (char)(g + k != t);
+        eva_net_reset(e->net);
+        for (int g = 0, s = 0; g < T; g += G, s++) {
+            int t = g + G - 1 < T ? g + G - 1 : T - 1;
+            int p = fph[t], st = fst[t], d = dur[p * NS + st];
+            float *xr = feed ? xin + (size_t)s * NQ : x;
+            for (int j = 0; j < NQ; j++) {
+                const EvaQuestion *q = &m->q[j];
+                float v = 0.0f;
+                if (q->feature < nf) {
+                    const zf2_value *fv = &vals[(size_t)q->feature * nph + p];
+                    if (fv->kind == -1) v = 0.0f;
+                    else if (q->nval) v = in_list(q, fv->value) ? 1.0f : 0.0f;
+                    else v = (float)fv->value;
+                    v = nclamp(q, v, e->normk);
+                } else if (q->feature == e->f_state) v = in_list(q, st + 2) ? 1.0f : 0.0f;
+                else if (q->feature == e->f_frames) v = nclamp(q, (float)d, e->normk);
+                else if (q->feature == e->f_pct) v = (float)fk[t] / (float)d;
+                xr[j] = (v - q->mean) * q->scale;
             }
+            if (feed) continue;
+            const float *y = eva_net_forward(e->net, x);
+            if (S == 1)
+                for (int k = 0; k < K && g + k < T; k++) memcpy(o + (size_t)(g + k) * P, y + (size_t)k * P, sizeof(float) * (size_t)P);
+            else
+                for (int k = 0; k < S && g + k < T; k++) {
+                    memcpy(o + (size_t)(g + k) * P, y, sizeof(float) * (size_t)P);
+                    lowp[g + k] = (char)(g + k != t);
+                }
+        }
+        if (feed) {
+            eva_net_forward_batch(e->net, xin, nsteps, NQ, yout, e->net->out);
+            for (int g = 0, s = 0; g < T; g += G, s++) {
+                int t = g + G - 1 < T ? g + G - 1 : T - 1;
+                const float *y = yout + (size_t)s * (size_t)e->net->out;
+                if (S == 1)
+                    for (int k = 0; k < K && g + k < T; k++) memcpy(o + (size_t)(g + k) * P, y + (size_t)k * P, sizeof(float) * (size_t)P);
+                else
+                    for (int k = 0; k < S && g + k < T; k++) {
+                        memcpy(o + (size_t)(g + k) * P, y, sizeof(float) * (size_t)P);
+                        lowp[g + k] = (char)(g + k != t);
+                    }
+            }
+            free(xin); free(yout);
+        }
     }
     /* voicing: raw output (Eva 126, Sarah 141) <= VoicedWeightThreshold (0.5) [S FUN_1800a9170 / FUN_1800a4380] */
     for (int t = 0; t < T; t++) vuv[t] = o[(size_t)t * P + m->stream[e->sV].off[0]] <= vb->cfg.voiced_thr;

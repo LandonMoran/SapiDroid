@@ -7,6 +7,10 @@
 #include <string.h>
 #include <math.h>
 #include "zb_internal.h"
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define ZBI_HAVE_AVX2 1
+#endif
 #include "zb_voctab_int.h"
 
 void zb_ilsf_repair(int32_t *lsf, int rows, int p);
@@ -194,6 +198,42 @@ static short softclip(float y)
     return (short)(int)y;
 }
 
+#if defined(ZBI_HAVE_AVX2)
+static int zbi_have_avx2(void) {
+    static int v = -1;
+    if (v < 0) v = __builtin_cpu_supports("avx2") ? 1 : 0;
+    return v;
+}
+/* Computes one frame of the all-pole integer filter with AVX2; the int64 tap sum is exact
+ * (no overflow, same value in any order), so the output is bit-identical to the scalar loop. */
+__attribute__((target("avx2")))
+static int isynth_run_avx2(short *B, int p, const int *ar, int g, const int32_t *exc, int shift, short *out, int tries)
+{
+    for (int n = 0; n < shift; n++) {
+        int64_t acc = (int64_t)exc[n] * g * 4;
+        __m256i vsum = _mm256_setzero_si256();
+        int k = 0;
+        for (; k + 7 < p; k += 8) {
+            __m256i b32 = _mm256_cvtepi16_epi32(_mm_loadu_si128((const __m128i *)(B + n + k)));
+            __m256i a = _mm256_loadu_si256((const __m256i *)(ar + k));
+            __m256i be = _mm256_mul_epi32(b32, a);
+            __m256i bo = _mm256_mul_epi32(_mm256_srli_epi64(b32, 32), _mm256_srli_epi64(a, 32));
+            vsum = _mm256_add_epi64(vsum, _mm256_add_epi64(be, bo));
+        }
+        __m128i s128 = _mm_add_epi64(_mm256_castsi256_si128(vsum), _mm256_extracti128_si256(vsum, 1));
+        int64_t sum = _mm_cvtsi128_si64(s128) + _mm_cvtsi128_si64(_mm_srli_si128(s128, 8));
+        for (; k < p; k++) sum += (int64_t)B[n + k] * ar[k];
+        acc -= sum;
+        acc >>= 16;
+        int y = acc < -0x8000 ? -0x8000 : (acc > 0x7fff ? 0x7fff : (int)acc);
+        B[n + p] = (short)y;
+        if (tries < 5 && (y > 31000 || y < -31000)) return 1;
+        out[n] = softclip((float)y);
+    }
+    return 0;
+}
+#endif
+
 /* FUN_18006c250 */
 static void isynth(ZbVoice *v, const int32_t *lsf, int p, const int32_t *gain, const int32_t *exc, int nfr, int shift, short *out)
 {
@@ -221,6 +261,11 @@ static void isynth(ZbVoice *v, const int32_t *lsf, int p, const int32_t *gain, c
         for (;;) {
             int bad = 0;
             tries++;
+#if defined(ZBI_HAVE_AVX2)
+            if (zbi_have_avx2()) {
+                bad = isynth_run_avx2(B, p, ar, g, exc + u * shift, shift, out + u * shift, tries);
+            } else
+#endif
             for (n = 0; n < shift; n++) {
                 int64_t acc = (int64_t)exc[u * shift + n] * g * 4;
                 int y;
