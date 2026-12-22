@@ -76,6 +76,11 @@ jobs:
           cc -std=c99 -O2 -ffunction-sections -fdata-sections engine/tests/zb_int_pool_host_test.c \
             -Wl,--gc-sections -lm -o "$RUNNER_TEMP/zb_int_pool_host_test"
           "$RUNNER_TEMP/zb_int_pool_host_test"
+          cc -std=c99 -O2 -Iengine engine/tests/zb_voc_stream_host_test.c engine/zb_vocoder.c -lm \
+            -o "$RUNNER_TEMP/zb_voc_stream_host_test"
+          "$RUNNER_TEMP/zb_voc_stream_host_test"
+          cc -std=c99 -O2 -Iengine engine/tests/eva_dot_host_test.c -lm -o "$RUNNER_TEMP/eva_dot_host_test"
+          "$RUNNER_TEMP/eva_dot_host_test"
       - name: Build and test
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain
       - uses: actions/upload-artifact@v4
