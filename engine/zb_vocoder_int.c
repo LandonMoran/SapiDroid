@@ -7,6 +7,9 @@
 #include <string.h>
 #include <math.h>
 #include "zb_internal.h"
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define ZBI_HAVE_AVX2 1
@@ -234,6 +237,34 @@ static int isynth_run_avx2(short *B, int p, const int *ar, int g, const int32_t 
 }
 #endif
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+/* Exact int64 tap sum (cannot overflow, independent of summation order); four taps per step. */
+static int isynth_run_neon(short *B, int p, const int *ar, int g, const int32_t *exc, int shift, short *out, int tries)
+{
+    for (int n = 0; n < shift; n++) {
+        int64_t acc = (int64_t)exc[n] * g * 4;
+        int64x2_t s0 = vdupq_n_s64(0), s1 = s0;
+        int k = 0;
+        for (; k + 3 < p; k += 4) {
+            int32x4_t b32 = vmovl_s16(vld1_s16(B + n + k));
+            int32x4_t a = vld1q_s32(ar + k);
+            s0 = vaddq_s64(s0, vmull_s32(vget_low_s32(b32), vget_low_s32(a)));
+            s1 = vaddq_s64(s1, vmull_s32(vget_high_s32(b32), vget_high_s32(a)));
+        }
+        int64_t sum = vgetq_lane_s64(s0, 0) + vgetq_lane_s64(s0, 1) +
+                      vgetq_lane_s64(s1, 0) + vgetq_lane_s64(s1, 1);
+        for (; k < p; k++) sum += (int64_t)B[n + k] * ar[k];
+        acc -= sum;
+        acc >>= 16;
+        int y = acc < -0x8000 ? -0x8000 : (acc > 0x7fff ? 0x7fff : (int)acc);
+        B[n + p] = (short)y;
+        if (tries < 5 && (y > 31000 || y < -31000)) return 1;
+        out[n] = softclip((float)y);
+    }
+    return 0;
+}
+#endif
+
 /* FUN_18006c250 */
 static void isynth(ZbVoice *v, const int32_t *lsf, int p, const int32_t *gain, const int32_t *exc, int nfr, int shift, short *out)
 {
@@ -264,6 +295,10 @@ static void isynth(ZbVoice *v, const int32_t *lsf, int p, const int32_t *gain, c
 #if defined(ZBI_HAVE_AVX2)
             if (zbi_have_avx2()) {
                 bad = isynth_run_avx2(B, p, ar, g, exc + u * shift, shift, out + u * shift, tries);
+            } else
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+            if (1) {
+                bad = isynth_run_neon(B, p, ar, g, exc + u * shift, shift, out + u * shift, tries);
             } else
 #endif
             for (n = 0; n < shift; n++) {

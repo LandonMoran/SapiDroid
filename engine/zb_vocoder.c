@@ -8,6 +8,9 @@
 #include <math.h>
 #include "zb_internal.h"
 #include "zb_voctab.h"
+#if defined(__aarch64__) && defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 #include <immintrin.h>
 #define ZB_HAVE_AVX2 1
@@ -365,9 +368,62 @@ static void lsp2lpc_avx2(const float *c, int p, float *a) {
 }
 #endif
 
+#if defined(__aarch64__) && defined(__ARM_NEON)
+/* Same per-element double operations and order as lsp2lpc_scalar/avx2, two recurrence taps per vector. */
+static void lsp2lpc_neon(const float *c, int p, float *a) {
+    double A[34], B[34], C[34], D[34];
+    double *P = A, *Q = C, *P2 = B, *Q2 = D, *t;
+    int n = p / 2, i, j;
+    P[0] = 1.0; P[1] = (double)(c[0] * -2.0f);
+    Q[0] = 1.0; Q[1] = (double)(c[1] * -2.0f);
+    for (i = 1; i < n; i++) {
+        double d = (double)(c[2 * i] * -2.0f), e = (double)(c[2 * i + 1] * -2.0f);
+        P2[0] = 1.0; Q2[0] = 1.0;
+        P2[i + 1] = d * P[i] + (P[i - 1] + P[i - 1]);
+        Q2[i + 1] = e * Q[i] + (Q[i - 1] + Q[i - 1]);
+        float64x2_t vd = vdupq_n_f64(d), ve = vdupq_n_f64(e);
+        for (j = 2; j + 1 <= i; j += 2) {
+            float64x2_t p1 = vmulq_f64(vd, vld1q_f64(P + j - 1));
+            float64x2_t p = vaddq_f64(p1, vld1q_f64(P + j));
+            p = vaddq_f64(p, vld1q_f64(P + j - 2));
+            vst1q_f64(P2 + j, p);
+            float64x2_t q1 = vmulq_f64(ve, vld1q_f64(Q + j - 1));
+            float64x2_t q = vaddq_f64(q1, vld1q_f64(Q + j));
+            q = vaddq_f64(q, vld1q_f64(Q + j - 2));
+            vst1q_f64(Q2 + j, q);
+        }
+        for (; j <= i; j++) {
+            P2[j] = (d * P[j - 1] + P[j]) + P[j - 2];
+            Q2[j] = (e * Q[j - 1] + Q[j]) + Q[j - 2];
+        }
+        P2[1] = d * P[0] + P[1];
+        Q2[1] = e * Q[0] + Q[1];
+        t = P; P = P2; P2 = t;
+        t = Q; Q = Q2; Q2 = t;
+    }
+    j = 1;
+    while (j <= n - 1) {
+        int jj;
+        for (jj = j; jj <= j + 1; jj++) {
+            double sp = P[jj] + P[jj - 1], dq = Q[jj] - Q[jj - 1];
+            a[jj - 1] = (float)((dq + sp) * 0.5);
+            a[p - jj] = (float)((sp - dq) * 0.5);
+        }
+        j += 2;
+    }
+    if (j <= n) {
+        double dq = Q[j] - Q[j - 1];
+        a[j - 1] = (float)(((dq + P[j]) + P[j - 1]) * 0.5);
+        a[p - j] = (float)(((P[j] + P[j - 1]) - dq) * 0.5);
+    }
+}
+#endif
+
 static void lsp2lpc(const float *c, int p, float *a) {
 #if defined(ZB_HAVE_AVX2)
     if (zb_have_avx2()) { lsp2lpc_avx2(c, p, a); return; }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    lsp2lpc_neon(c, p, a); return;
 #endif
     lsp2lpc_scalar(c, p, a);
 }
