@@ -399,9 +399,9 @@ int zb_synth_int(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write_fn wri
     int *vuv = NULL;
     int32_t *lf0 = NULL, *f0c = NULL, *lsf = NULL, *gain = NULL;
     ZbIG **fr = NULL, *pool = NULL;
-    short *pcm = NULL, *wav = NULL;
-    long nwav = 0;
-    int vocoder_started = 0;
+    short *pcm = NULL;
+    ZbWaveRun *wr = NULL;
+    int wphone = 0, vocoder_started = 0;
     const int order = v->m_lsf->streamdim[0] / 3 - 1;
     memset(&um, 0, sizeof um);
     k = ilookup(v, u, &um, cancel);
@@ -508,6 +508,8 @@ int zb_synth_int(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write_fn wri
     lsf = (int32_t *)calloc((size_t)T * order + 1, sizeof(int32_t));
     gain = (int32_t *)calloc((size_t)T + 1, sizeof(int32_t));
     pcm = (short *)calloc((size_t)T * v->shift + 1, sizeof(short));
+    wr = zb_wave_begin(v, u, sapi, um.dur, ns, um.stretch, NULL, 0);
+    if (wr) rc = 0;
     if (trace) {
         trace->ilsf = (int *)calloc((size_t)T * order + 1, sizeof(int));
         trace->igain = (int *)calloc((size_t)T + 1, sizeof(int));
@@ -527,28 +529,42 @@ int zb_synth_int(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write_fn wri
             memcpy(trace->igain + a, gain + a, sizeof(int) * (size_t)(b - a));
         }
         {
-            int nb = zb_split_blocks(u, phfr, start, cnt, um.stretch, cap, blk + nblk);
+            int nb = zb_split_blocks(u, phfr, start, cnt, um.stretch, cap, blk + nblk), j;
+            short *out = NULL;
+            long nout = 0;
             vocoder_started = 1;
             zb_vocoder_int_chunk(v, u, phfr + start, blk + nblk, nb, start == 0, start + cnt >= u->nphone, lf0, lsf, gain, a,
                                  b - a, pcm);
+            zb_silence_zero_range(v, u, um.dur, ns, start, cnt, pcm + (size_t)a * v->shift);
+            if (wr) {
+                if (zb_wave_add_blocks(wr, blk + nblk, nb) == 0) {
+                    for (j = 0; j < nb; j++) {
+                        if (!zb_wave_next(wr, pcm, &out, &nout)) break;
+                        if (trace) { trace->block_phone0 = wphone; trace->block_phones = blk[nblk + j]; }
+                        wphone += blk[nblk + j];
+                        if (write && nout > 0 && write(user, out, (int)nout)) { rc = 1; break; }
+                        if (cancel && zb_cancel_load(cancel)) { rc = 1; break; }
+                    }
+                }
+            }
             nblk += nb;
+            if (rc == 1) break;
         }
         start += cnt;
     }
     zb_vocoder_int_reset(v);
     vocoder_started = 0;
-    if (cancel && zb_cancel_load(cancel)) { rc = 1; goto done; }
-    if (getenv("ZB_DUMP_ILSF")) {   /* debug: LSF/gain as vocoded (after edge copy, sharpening, repair) */
-        FILE *df = fopen(getenv("ZB_DUMP_ILSF"), "ab");
-        if (df) { fwrite(&T, 4, 1, df); fwrite(lsf, 4, (size_t)T * order, df); fwrite(gain, 4, (size_t)T, df); fclose(df); }
+    if (rc == 0) {
+        if (cancel && zb_cancel_load(cancel)) rc = 1;
+        else if (getenv("ZB_DUMP_ILSF")) {   /* debug: LSF/gain as vocoded (after edge copy, sharpening, repair) */
+            FILE *df = fopen(getenv("ZB_DUMP_ILSF"), "ab");
+            if (df) { fwrite(&T, 4, 1, df); fwrite(lsf, 4, (size_t)T * order, df); fwrite(gain, 4, (size_t)T, df); fclose(df); }
+        }
     }
-    zb_silence_zero(v, u, um.dur, ns, pcm);
-    nwav = zb_wave_sps(v, u, sapi, um.dur, ns, um.stretch, blk, nblk, pcm, &wav);
-    rc = 0;
-    if (write && nwav) rc = write(user, wav, (int)nwav);
 done:
     if (vocoder_started) zb_vocoder_int_reset(v);
+    zb_wave_end(wr);
     free(um.gdur); free(um.gpdur); free(um.gf0); free(um.glsf); free(um.dur); free(um.stretch); free(um.pstart);
-    free(vuv); free(lf0); free(f0c); free(lsf); free(gain); free(fr); free(pool); free(pcm); free(wav); free(phfr); free(blk);
+    free(vuv); free(lf0); free(f0c); free(lsf); free(gain); free(fr); free(pool); free(pcm); free(phfr); free(blk);
     return rc;
 }

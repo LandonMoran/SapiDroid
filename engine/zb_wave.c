@@ -183,6 +183,20 @@ ZbWaveRun *zb_wave_begin(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, const i
     return r;
 }
 
+/* Append caller blocks to a run started without a block list: the fixed-point path produces its LSF chunks
+ * (and the phone-group blocks inside them) one at a time and feeds each chunk as soon as it is vocoded. */
+int zb_wave_add_blocks(ZbWaveRun *r, const int *blk, int nblk)
+{
+    int *b;
+    if (!r || nblk <= 0) return 0;
+    b = (int *)realloc(r->blk, sizeof(int) * (size_t)(r->nblk + nblk));
+    if (!b) return -1;
+    r->blk = b;
+    memcpy(r->blk + r->nblk, blk, sizeof(int) * (size_t)nblk);
+    r->nblk += nblk;
+    return 0;
+}
+
 /* Process the next block of pcm (the utterance buffer; the run tracks the offset).  Returns 0 at the end,
  * else 1 with the block's output in *out and its sample count in *n.  The buffer belongs to the run and is
  * valid until the next call or zb_wave_end. */

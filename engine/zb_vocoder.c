@@ -29,8 +29,8 @@ static void fir_valid(const float *restrict h, const float *restrict x, float *r
 /* Silence zeroing (FUN_180009b14 / FUN_180074968) for phones [ph0, ph0+nph); pcm offset 0 is the first
  * sample of ph0.  Synthesis blocks are phone-aligned, so zeroing block by block covers exactly the ranges
  * one whole-buffer pass would. */
-static void silence_zero_range(const ZbVoice *v, const ZbUtt *u, const int *dur, int nstate, int ph0, int nph,
-                               short *pcm)
+void zb_silence_zero_range(const ZbVoice *v, const ZbUtt *u, const int *dur, int nstate, int ph0, int nph,
+                           short *pcm)
 {
     const int shift = v->shift;
     int ph, off = 0;
@@ -55,7 +55,7 @@ static void silence_zero_range(const ZbVoice *v, const ZbUtt *u, const int *dur,
 
 void zb_silence_zero(const ZbVoice *v, const ZbUtt *u, const int *dur, int nstate, short *pcm)
 {
-    silence_zero_range(v, u, dur, nstate, 0, u->nphone, pcm);
+    zb_silence_zero_range(v, u, dur, nstate, 0, u->nphone, pcm);
 }
 
 void zb_vocoder_init(ZbVoice *v)
@@ -410,19 +410,31 @@ struct ZbVocRun {
     const float *gain;
     const int *stretch;
     short *pcm;
+    const float *mbe;
+    int nbands;
     float *exc, hist[64];
     ZbExcState st;
     int *phfr, *blk, nb, b, ph, f, cap;
 };
 
+static void excitation_mbe(ZbVoice *v, ZbExcState *st, const float *f0, const float *mbe, int nb, int nfr, int n, int shift,
+                           float *out);
+
 ZbVocRun *zb_voc_begin(ZbVoice *v, const ZbUtt *u, const int *dur, int nstate, int T, const float *f0, float *lsf,
                        const float *gain, const int *stretch, short *pcm)
+{
+    return zb_voc_begin_mbe(v, u, dur, nstate, T, f0, lsf, gain, stretch, pcm, 24, NULL, 0);
+}
+
+ZbVocRun *zb_voc_begin_mbe(ZbVoice *v, const ZbUtt *u, const int *dur, int nstate, int T, const float *f0, float *lsf,
+                           const float *gain, const int *stretch, short *pcm, int p, const float *mbe, int nbands)
 {
     ZbVocRun *r = (ZbVocRun *)calloc(1, sizeof *r);
     int ph, s, row;
     if (!r) return NULL;
-    r->v = v; r->u = u; r->dur = dur; r->nstate = nstate; r->T = T; r->shift = v->shift; r->p = 24;
+    r->v = v; r->u = u; r->dur = dur; r->nstate = nstate; r->T = T; r->shift = v->shift; r->p = p;
     r->f0 = f0; r->lsf = lsf; r->gain = gain; r->stretch = stretch; r->pcm = pcm;
+    r->mbe = mbe; r->nbands = nbands;
     /* prepare FUN_18010ca5c: whole utterance in one chunk: head = tail = 10 */
     if (20 < T) {
         for (row = 0; row < 10; row++) memcpy(lsf + row * r->p, lsf + 10 * r->p, sizeof(float) * r->p);
@@ -459,10 +471,12 @@ int zb_voc_next(ZbVocRun *r, long *off, int *n, int *phone0, int *phones)
     *n = nf * r->shift;
     *phone0 = r->ph;
     *phones = r->blk[r->b];
-    excitation(r->v, &r->st, r->f0 + r->f, nf, nf * r->shift, r->shift, r->exc + (size_t)r->f * r->shift);
+    if (r->mbe) excitation_mbe(r->v, &r->st, r->f0 + r->f, r->mbe + (size_t)r->f * r->nbands, r->nbands, nf,
+                               nf * r->shift, r->shift, r->exc + (size_t)r->f * r->shift);
+    else excitation(r->v, &r->st, r->f0 + r->f, nf, nf * r->shift, r->shift, r->exc + (size_t)r->f * r->shift);
     synth(r->lsf + (size_t)r->f * r->p, r->p, r->gain + r->f, r->exc + (size_t)r->f * r->shift, nf, r->shift, r->hist,
           r->pcm + (size_t)r->f * r->shift);
-    silence_zero_range(r->v, r->u, r->dur, r->nstate, r->ph, r->blk[r->b], r->pcm + (size_t)r->f * r->shift);
+    zb_silence_zero_range(r->v, r->u, r->dur, r->nstate, r->ph, r->blk[r->b], r->pcm + (size_t)r->f * r->shift);
     r->ph += r->blk[r->b];
     r->f += nf;
     r->b++;
@@ -647,5 +661,5 @@ void zb_vocoder_float_mbe(ZbVoice *v, const ZbUtt *u, const int *dur, int nstate
     free(phfr);
     free(blk);
     free(exc);
-    silence_zero_range(v, u, dur, nstate, 0, u->nphone, pcm);
+    zb_silence_zero_range(v, u, dur, nstate, 0, u->nphone, pcm);
 }

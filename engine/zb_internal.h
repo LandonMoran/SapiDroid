@@ -155,6 +155,7 @@ ZbWaveRun *zb_wave_begin(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, const i
                          const int *blk, int nblk);
 int zb_wave_next(ZbWaveRun *r, const short *pcm, short **out, long *n);
 void zb_wave_end(ZbWaveRun *r);
+int zb_wave_add_blocks(ZbWaveRun *r, const int *blk, int nblk);
 void zb_wave_free(ZbVoice *v);
 float zb_sapi_vol_gain(float x);
 void zb_scale_pcm(short *s, long n, float g);
@@ -176,6 +177,9 @@ void zb_vocoder_float(ZbVoice *v, const ZbUtt *u, const int *dur, int nstate, in
 typedef struct ZbVocRun ZbVocRun;
 ZbVocRun *zb_voc_begin(ZbVoice *v, const ZbUtt *u, const int *dur, int nstate, int T, const float *f0, float *lsf,
                        const float *gain, const int *stretch, short *pcm);
+/* Neural voices: explicit LSF order and optional multi-band excitation (mbe = [T][nbands]). */
+ZbVocRun *zb_voc_begin_mbe(ZbVoice *v, const ZbUtt *u, const int *dur, int nstate, int T, const float *f0, float *lsf,
+                           const float *gain, const int *stretch, short *pcm, int p, const float *mbe, int nbands);
 int zb_voc_next(ZbVocRun *r, long *off, int *n, int *phone0, int *phones);
 void zb_voc_end(ZbVocRun *r);
 int zb_split_blocks(const ZbUtt *u, const int *phfr, int ph0, int nph, const int *stretch, int cap, int *blk);
@@ -188,6 +192,7 @@ void zb_vocoder_int_chunk(ZbVoice *v, const ZbUtt *u, const int *phfr, const int
                           const int32_t *f0, int32_t *lsf, int32_t *gain, int T0, int nfr, short *pcm);
 void zb_ilsf_repair(int32_t *lsf, int rows, int p);
 void zb_silence_zero(const ZbVoice *v, const ZbUtt *u, const int *dur, int nstate, short *pcm);
+void zb_silence_zero_range(const ZbVoice *v, const ZbUtt *u, const int *dur, int nstate, int ph0, int nph, short *pcm);
 
 static inline float zb_f32(double x) { return (float)x; }
 static inline int zb_stricmp(const char *a, const char *b)

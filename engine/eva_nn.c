@@ -16,6 +16,15 @@
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+#include <emmintrin.h>
+#include <immintrin.h>
+#define EVA_HAVE_SSE2 1
+#define EVA_HAVE_AVX2 1
+#elif defined(__ARM_NEON)
+#include <arm_neon.h>
+#define EVA_HAVE_NEON 1
+#endif
 
 uint8_t *eva_map_file(const char *path, long *size, size_t *maplen) {
     FILE *f = fopen(path, "rb");
@@ -68,7 +77,8 @@ static int lin_init(EvaLin *L, int type, const uint8_t *W, int stride, const uin
     }
     if (type == EVA_LIN_INT8) {
         L->W = (const int8_t *)W; L->rowscale = (const float *)rowscale; L->bias = (const float *)bias;
-        L->q = zalloc((size_t)L->inpad);
+        /* q (int8) followed by its int16 sign-extended copy, aligned by pad64. */
+        L->q = zalloc((size_t)L->inpad + 2 * (size_t)L->inpad);
         return L->q ? 0 : -1;
     }
     if (type == EVA_LIN_SCALING) {   /* CScaling init FUN_180127000: W = per-dim scale, "bias" = offset */
@@ -87,7 +97,134 @@ static float sse_min(float a, float b) { return a < b ? a : b; }   /* minss a,b 
  *   q[i] = (int8)((int)(x[i] * (127.5/range) + 128.5) + 0x80)          (cvttss2si, byte add)
  *   FUN_1800529cc: s_j = sum_i q[i]*W[j][i] over inpad columns, exact int32 (punpcklbw/psraw/pmaddwd), cvtdq2ps
  *   y_j = rowscale_j * s_j; y_j = (range/127.5) * y_j; y_j = bias_j + y_j */
+/* Integer dot products.  The scalar loop sums exact int32 products; integer addition is associative
+ * and the product range cannot overflow int32 (int8) or wraps mod 2^32 the same way for int16, so a
+ * SIMD sum in a different order returns the identical value. */
+#if defined(EVA_HAVE_AVX2)
+__attribute__((target("avx2")))
+static int32_t dot8_avx2(const int16_t *restrict q16, const int8_t *restrict w, int n) {
+    int i = 0;
+    __m256i acc = _mm256_setzero_si256();
+    for (; i + 15 < n; i += 16) {
+        __m256i qv = _mm256_loadu_si256((const __m256i *)(q16 + i));
+        __m256i wv = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w + i)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(qv, wv));
+    }
+    __m128i lo = _mm256_castsi256_si128(acc), hi = _mm256_extracti128_si256(acc, 1);
+    __m128i s128 = _mm_add_epi32(lo, hi);
+    int32_t s = _mm_cvtsi128_si32(s128);
+    s += _mm_cvtsi128_si32(_mm_srli_si128(s128, 4));
+    s += _mm_cvtsi128_si32(_mm_srli_si128(s128, 8));
+    s += _mm_cvtsi128_si32(_mm_srli_si128(s128, 12));
+    for (; i < n; i++) s += (int32_t)q16[i] * (int32_t)w[i];
+    return s;
+}
+
+__attribute__((target("avx2")))
+static uint32_t dot16_avx2(const int16_t *restrict q, const int16_t *restrict w, int n) {
+    int i = 0;
+    __m256i acc = _mm256_setzero_si256(), acc2 = _mm256_setzero_si256();
+    for (; i + 31 < n; i += 32) {
+        __m256i qv = _mm256_loadu_si256((const __m256i *)(q + i));
+        __m256i wv = _mm256_loadu_si256((const __m256i *)(w + i));
+        __m256i qv2 = _mm256_loadu_si256((const __m256i *)(q + i + 16));
+        __m256i wv2 = _mm256_loadu_si256((const __m256i *)(w + i + 16));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(qv, wv));
+        acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(qv2, wv2));
+    }
+    acc = _mm256_add_epi32(acc, acc2);
+    if (i + 15 < n) {
+        __m256i qv = _mm256_loadu_si256((const __m256i *)(q + i));
+        __m256i wv = _mm256_loadu_si256((const __m256i *)(w + i));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(qv, wv));
+        i += 16;
+    }
+    __m128i lo = _mm256_castsi256_si128(acc), hi = _mm256_extracti128_si256(acc, 1);
+    __m128i s128 = _mm_add_epi32(lo, hi);
+    uint32_t s = (uint32_t)_mm_cvtsi128_si32(s128);
+    s += (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(s128, 4));
+    s += (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(s128, 8));
+    s += (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(s128, 12));
+    for (; i < n; i++) s += (uint32_t)((int32_t)q[i] * (int32_t)w[i]);
+    return s;
+}
+static int have_avx2(void) {
+    static int v = -1;
+    if (v < 0) v = __builtin_cpu_supports("avx2") ? 1 : 0;
+    return v;
+}
+#endif
+static int32_t dot8(const int8_t *restrict q, const int16_t *restrict q16, const int8_t *restrict w, int n) {
+    int i = 0;
+    int32_t s = 0;
+    (void)q16;
+#if defined(EVA_HAVE_SSE2)
+    __m128i acc = _mm_setzero_si128();
+    for (; i + 15 < n; i += 16) {
+        __m128i qv = _mm_loadu_si128((const __m128i *)(q + i));
+        __m128i wv = _mm_loadu_si128((const __m128i *)(w + i));
+        __m128i qlo = _mm_srai_epi16(_mm_unpacklo_epi8(qv, qv), 8);
+        __m128i qhi = _mm_srai_epi16(_mm_unpackhi_epi8(qv, qv), 8);
+        __m128i wlo = _mm_srai_epi16(_mm_unpacklo_epi8(wv, wv), 8);
+        __m128i whi = _mm_srai_epi16(_mm_unpackhi_epi8(wv, wv), 8);
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(qlo, wlo));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(qhi, whi));
+    }
+    s = _mm_cvtsi128_si32(acc);
+    s += _mm_cvtsi128_si32(_mm_srli_si128(acc, 4));
+    s += _mm_cvtsi128_si32(_mm_srli_si128(acc, 8));
+    s += _mm_cvtsi128_si32(_mm_srli_si128(acc, 12));
+#elif defined(EVA_HAVE_NEON)
+    int32x4_t acc = vdupq_n_s32(0);
+    for (; i + 15 < n; i += 16) {
+        int8x16_t qv = vld1q_s8(q + i);
+        int8x16_t wv = vld1q_s8(w + i);
+        int16x8_t qlo = vmovl_s8(vget_low_s8(qv));
+        int16x8_t qhi = vmovl_s8(vget_high_s8(qv));
+        int16x8_t wlo = vmovl_s8(vget_low_s8(wv));
+        int16x8_t whi = vmovl_s8(vget_high_s8(wv));
+        acc = vmlal_s16(acc, vget_low_s16(qlo), vget_low_s16(wlo));
+        acc = vmlal_s16(acc, vget_high_s16(qlo), vget_high_s16(wlo));
+        acc = vmlal_s16(acc, vget_low_s16(qhi), vget_low_s16(whi));
+        acc = vmlal_s16(acc, vget_high_s16(qhi), vget_high_s16(whi));
+    }
+    s = vgetq_lane_s32(acc, 0) + vgetq_lane_s32(acc, 1) + vgetq_lane_s32(acc, 2) + vgetq_lane_s32(acc, 3);
+#endif
+    for (; i < n; i++) s += (int32_t)q[i] * (int32_t)w[i];
+    return s;
+}
+
+static uint32_t dot16(const int16_t *restrict q, const int16_t *restrict w, int n) {
+    int i = 0;
+    uint32_t s = 0;
+#if defined(EVA_HAVE_SSE2)
+    __m128i acc = _mm_setzero_si128();
+    for (; i + 7 < n; i += 8) {
+        __m128i qv = _mm_loadu_si128((const __m128i *)(q + i));
+        __m128i wv = _mm_loadu_si128((const __m128i *)(w + i));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(qv, wv));
+    }
+    s = (uint32_t)_mm_cvtsi128_si32(acc);
+    s += (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(acc, 4));
+    s += (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(acc, 8));
+    s += (uint32_t)_mm_cvtsi128_si32(_mm_srli_si128(acc, 12));
+#elif defined(EVA_HAVE_NEON)
+    int32x4_t acc = vdupq_n_s32(0);
+    for (; i + 7 < n; i += 8) {
+        int16x8_t qv = vld1q_s16(q + i);
+        int16x8_t wv = vld1q_s16(w + i);
+        acc = vmlal_s16(acc, vget_low_s16(qv), vget_low_s16(wv));
+        acc = vmlal_s16(acc, vget_high_s16(qv), vget_high_s16(wv));
+    }
+    s = (uint32_t)vgetq_lane_s32(acc, 0) + (uint32_t)vgetq_lane_s32(acc, 1) +
+        (uint32_t)vgetq_lane_s32(acc, 2) + (uint32_t)vgetq_lane_s32(acc, 3);
+#endif
+    for (; i < n; i++) s += (uint32_t)((int32_t)q[i] * (int32_t)w[i]);
+    return s;
+}
+
 static void lin8_fwd(const EvaLin *L, const float *x, float *y) {
+    int16_t *q16 = (int16_t *)(L->q + L->inpad);
     float mx = x[0], mn = x[0];
     for (int i = 1; i < L->in; i++) { mx = sse_max(mx, x[i]); mn = sse_min(mn, x[i]); }
     float am = fabsf(mn);
@@ -99,13 +236,21 @@ static void lin8_fwd(const EvaLin *L, const float *x, float *y) {
         float v = inv * x[i];
         v = v + 128.5f;
         int t = (int)v;                              /* cvttss2si */
-        L->q[i] = (int8_t)(uint8_t)((unsigned)t + 0x80u);
+        int8_t qv = (int8_t)(uint8_t)((unsigned)t + 0x80u);
+        L->q[i] = qv;
+        q16[i] = qv;
     }
+#if defined(EVA_HAVE_AVX2)
+    if (have_avx2()) {
+        for (int j = 0; j < L->out; j++) {
+            const int8_t *w = L->W + (size_t)j * L->stride;
+            y[j] = (float)dot8_avx2(q16, w, L->inpad);
+        }
+    } else
+#endif
     for (int j = 0; j < L->out; j++) {
         const int8_t *w = L->W + (size_t)j * L->stride;
-        int32_t s = 0;
-        for (int i = 0; i < L->inpad; i++) s += (int32_t)L->q[i] * (int32_t)w[i];
-        y[j] = (float)s;
+        y[j] = (float)dot8(L->q, q16, w, L->inpad);
     }
     for (int j = 0; j < L->out; j++) y[j] = L->rowscale[2 * j] * y[j];
     for (int j = 0; j < L->out; j++) y[j] = deq * y[j];
@@ -131,11 +276,17 @@ static void lin16_fwd(const EvaLin *L, const float *x, float *y) {
         v = v + 32768.5f;
         L->q16[i] = (int16_t)(uint16_t)((unsigned)(int)v - 0x8000u);
     }
+#if defined(EVA_HAVE_AVX2)
+    if (have_avx2()) {
+        for (int j = 0; j < L->out; j++) {
+            const int16_t *w = (const int16_t *)((const uint8_t *)L->W16 + (size_t)j * L->stride);
+            y[j] = (float)(int32_t)dot16_avx2(L->q16, w, L->in);   /* paddd wraps */
+        }
+    } else
+#endif
     for (int j = 0; j < L->out; j++) {
         const int16_t *w = (const int16_t *)((const uint8_t *)L->W16 + (size_t)j * L->stride);
-        uint32_t s = 0;                                   /* paddd wraps */
-        for (int i = 0; i < L->in; i++) s += (uint32_t)((int32_t)L->q16[i] * (int32_t)w[i]);
-        y[j] = (float)(int32_t)s;
+        y[j] = (float)(int32_t)dot16(L->q16, w, L->in);   /* paddd wraps */
     }
     for (int j = 0; j < L->out; j++) y[j] = L->wdeq * y[j];
     for (int j = 0; j < L->out; j++) y[j] = deq * y[j];

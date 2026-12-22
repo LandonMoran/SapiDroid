@@ -317,7 +317,7 @@ int eva_synth(EvaModel *e, ZbVoice *vb, const zf2_sent *s, const ZbUtt *u, const
     int *fph = NULL, *fst = NULL, *fk = NULL, *vuv = NULL;
     char *lowp = NULL;
     float *x = NULL, *o = NULL, *pa = NULL, *ba = NULL, *lf0 = NULL, *lsf = NULL, *gain = NULL, *col = NULL, *mbe = NULL;
-    short *pcm = NULL, *wav = NULL;
+    short *pcm = NULL;
     if (!gd || (vb->m_pdur && !gp) || !dur || !stretch || nph <= 0) goto done;
     /* ---- durations: Eva's APM state and phone duration trees, the HMM voices' duration code ---- */
     for (int p = 0; p < nph; p++) {
@@ -470,13 +470,29 @@ int eva_synth(EvaModel *e, ZbVoice *vb, const zf2_sent *s, const ZbUtt *u, const
     free(o); o = NULL; free(pa); pa = NULL; free(ba); ba = NULL;
     pcm = calloc((size_t)T * (size_t)vb->shift + 1, sizeof(short));
     if (!pcm) goto done;
-    zb_vocoder_float_mbe(vb, u, dur, NS, T, lf0, lsf, gain, stretch, pcm, D, mbe, NB);   /* mbe NULL: Eva, the plain path */
-    long nwav = zb_wave_sps(vb, u, sapi, dur, NS, stretch, NULL, 0, pcm, &wav);
+    /* Vocode and run the waveform stage one synthesis block at a time, so the first block reaches the
+     * caller while the rest of the utterance is still being rendered.  The state spanning blocks lives
+     * in the two runs, so every sample is identical to the one-call pass (checked by digest tests). */
+    {
+        ZbVocRun *vr = zb_voc_begin_mbe(vb, u, dur, NS, T, lf0, lsf, gain, stretch, pcm, D, mbe, NB);
+        ZbWaveRun *wr = zb_wave_begin(vb, u, sapi, dur, NS, stretch, NULL, 0);
+        if (vr && wr) {
+            long off;
+            int n, ph0, nph;
+            rc = 0;
+            while (zb_voc_next(vr, &off, &n, &ph0, &nph)) {
+                short *out = NULL;
+                long nout = 0;
+                if (!zb_wave_next(wr, pcm, &out, &nout)) break;
+                if (write && nout > 0 && write(user, out, (int)nout)) { rc = 1; break; }
+            }
+        }
+        zb_voc_end(vr);
+        zb_wave_end(wr);
+    }
     zb_srand(vb, 0x406);
-    rc = 0;
-    if (write && nwav > 0) rc = write(user, wav, (int)nwav);
 done:
     free(gd); free(gp); free(dur); free(stretch); free(vals); free(fph); free(fst); free(fk); free(vuv); free(lowp);
-    free(x); free(o); free(pa); free(ba); free(col); free(lf0); free(lsf); free(gain); free(pcm); free(wav); free(mbe);
+    free(x); free(o); free(pa); free(ba); free(col); free(lf0); free(lsf); free(gain); free(pcm); free(mbe);
     return rc;
 }
