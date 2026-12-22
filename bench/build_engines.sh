@@ -47,6 +47,6 @@ $CC $FLAGS -DTTS_ENGINE_ONECORE \
   "$ROOT/engine/zb_synth.c" "$ROOT/engine/zb_synth_int.c" "$ROOT/engine/zb_io.c" \
   "$ROOT/engine/zb_sonic.c" "$ROOT/engine/zb_wave.c" "$ROOT/engine/zb_ratechg.c" \
   "$ROOT/engine/eva_nn.c" "$ROOT/engine/eva_voice.c" "$ROOT/engine/eva_crf.c" \
-  -lm -o "$OUT/tts_bench_onecore"
+  -lm -pthread -o "$OUT/tts_bench_onecore"
 
 echo "built into $OUT"

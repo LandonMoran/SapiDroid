@@ -72,14 +72,6 @@ static int on_audio(const int16_t *pcm, size_t n, void *user)
     r->blocks++;
     return 0;
 }
-#define NOOP_EVENT(fn, type) static void fn(const type *ev, void *user) { (void)ev; (void)user; }
-#if defined(TTS_ENGINE_SAPI5)
-NOOP_EVENT(on_event, sam_event)
-#elif defined(TTS_ENGINE_ANNA)
-NOOP_EVENT(on_event, anna_event)
-#elif defined(TTS_ENGINE_ONECORE)
-NOOP_EVENT(on_event, zira_event)
-#endif
 
 static void sort_d(double *a, int n)
 {
@@ -171,13 +163,13 @@ int main(int argc, char **argv)
 #ifdef TTS_ENGINE_SAPI4
         int rc = s4_speak(handle, text, 0, on_audio, &run);
 #elif defined(TTS_ENGINE_SAPI5)
-        sam_callbacks cb = { on_audio, on_event, &run };
+        sam_callbacks cb = { on_audio, NULL, &run };
         int rc = sam_tts_speak(handle, text, 0, &cb);
 #elif defined(TTS_ENGINE_ANNA)
-        anna_callbacks cb = { on_audio, on_event, &run };
+        anna_callbacks cb = { on_audio, NULL, &run };
         int rc = anna_tts_speak(handle, text, 0, &cb);
 #else
-        zira_callbacks cb = { on_audio, on_event, &run };
+        zira_callbacks cb = { on_audio, NULL, &run };
         int rc = zira_tts_speak(handle, text, 0, &cb);
 #endif
         run.call_end = now_s();
