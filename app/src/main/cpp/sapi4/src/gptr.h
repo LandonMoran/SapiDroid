@@ -35,8 +35,29 @@ extern uint32_t decomp_load_delta;
 // from the DLL's relocations.
 void *decomp_dll_data(uint32_t addr);
 void **decomp_dll_ptr(uint32_t addr);
-#define DLLVAR(T, addr) ((T *)decomp_dll_data(addr))
-#define DLLPTR(T, addr) ((T **)(void *)decomp_dll_ptr(addr))
+#if defined(__GNUC__) || defined(__clang__)
+#define SD_DLL_WEAK __attribute__((weak))
+#else
+#define SD_DLL_WEAK
+#endif
+extern uint8_t *decomp_image_base SD_DLL_WEAK;
+extern uint32_t decomp_image_size SD_DLL_WEAK;
+extern void **decomp_ptr_slots SD_DLL_WEAK;
+static inline void *decomp_dll_data_fast(uint32_t addr) {
+    uint32_t off = addr - 0x63670000u;
+    if (&decomp_image_base != 0 && decomp_image_base != 0 && &decomp_image_size != 0 && off < decomp_image_size)
+        return decomp_image_base + off;
+    return decomp_dll_data(addr);
+}
+static inline void **decomp_dll_ptr_fast(uint32_t addr) {
+    uint32_t off = addr - 0x63670000u;
+    if (&decomp_image_base != 0 && decomp_image_base != 0 && &decomp_ptr_slots != 0 && decomp_ptr_slots != 0 &&
+        &decomp_image_size != 0 && off < decomp_image_size && !(off & 3))
+        return &decomp_ptr_slots[off >> 2];
+    return decomp_dll_ptr(addr);
+}
+#define DLLVAR(T, addr) ((T *)decomp_dll_data_fast(addr))
+#define DLLPTR(T, addr) ((T **)(void *)decomp_dll_ptr_fast(addr))
 #define CODEADDR(v) ((uint32_t)(uintptr_t)(v))   // extracted tables keep the original addresses
 #define DLLCODE(pref) ((uint32_t)(pref))
 #define GRAW(v) ((uint32_t)(uintptr_t)(v))

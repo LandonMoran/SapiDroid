@@ -28,6 +28,20 @@
 
 #include "anna.h"
 
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define ANNA_AVX2 1
+static int anna_have_avx2(void)
+{
+    static int have = -1;
+    if (have < 0) {
+        __builtin_cpu_init();
+        have = __builtin_cpu_supports("avx2") ? 1 : 0;
+    }
+    return have;
+}
+#endif
+
 #if defined(FLT_EVAL_METHOD) && FLT_EVAL_METHOD != 0 && FLT_EVAL_METHOD != -1
 #error "anna_dec_wmav.c needs float/double evaluated in their own precision (x86: -msse2 -mfpmath=sse)"
 #endif
@@ -232,6 +246,281 @@ static float wv_powf(float x, float y)
     }
     return (float)res;
 }
+
+#ifdef ANNA_AVX2
+#define ANNA_AVX2_TARGET __attribute__((target("avx2")))
+
+static inline int lanes_all_zero(__m128i v)
+{
+    return _mm_movemask_epi8(_mm_cmpeq_epi32(v, _mm_setzero_si128())) == 0xffff;
+}
+
+static ANNA_AVX2_TARGET void wv_logf_bins_avx2(const float *B, float *L)
+{
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d ln2 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_LN2));
+    const __m256d p1 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_LOGF_P1));
+    const __m256d p2 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_LOGF_P2));
+    const __m256d p3 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_LOGF_P3));
+    const __m256i expbits = _mm256_set1_epi64x(0x3ff0000000000000ll);
+    const __m256i manmask = _mm256_set1_epi64x(0x000fffffffffffffLL);
+    int i = 1;
+    for (; i + 3 < 64; i += 4) {
+        float m[4];
+        int k;
+        for (k = 0; k < 4; k++) {
+            int idx = i + k;
+            m[k] = B[2 * idx + 1] * B[2 * idx + 1] + B[2 * idx] * B[2 * idx];
+        }
+        __m128 xf = _mm_loadu_ps(m);
+        __m128i ix = _mm_castps_si128(xf);
+        __m128i hi = _mm_srli_epi32(ix, 16);
+        __m128i bad = _mm_or_si128(_mm_sub_epi32(_mm_set1_epi32(0x7f7f), hi), _mm_sub_epi32(hi, _mm_set1_epi32(0x80)));
+        if (!lanes_all_zero(_mm_and_si128(bad, _mm_set1_epi32((int)0xffff8000u)))) {
+            for (k = 0; k < 4; k++) L[i + k] = m[k] != 0.0f ? wv_logf(m[k]) : -30.0f;
+            continue;
+        }
+        __m128i i128 = _mm_srli_epi32(_mm_and_si128(_mm_add_epi32(_mm_and_si128(hi, _mm_set1_epi32(0x7f)), _mm_set1_epi32(1)), _mm_set1_epi32(0xfe)), 1);
+        __m256i ix64 = _mm256_cvtepu32_epi64(ix);
+        __m256i man = _mm256_or_si256(_mm256_and_si256(_mm256_slli_epi64(ix64, 29), manmask), expbits);
+        __m256d md = _mm256_castsi256_pd(man);
+        __m256d rcp = _mm256_castsi256_pd(_mm256_i32gather_epi64((const long long *)lm_logf_rcp, i128, 8));
+        __m256d lgt = _mm256_castsi256_pd(_mm256_i32gather_epi64((const long long *)lm_logf_log, i128, 8));
+        __m128i e32 = _mm_srai_epi32(_mm_sub_epi32(hi, _mm_set1_epi32(0x3f3f)), 7);
+        __m256d ed = _mm256_cvtepi32_pd(e32);
+        __m256d r = _mm256_sub_pd(_mm256_mul_pd(md, rcp), one);
+        __m256d r2 = _mm256_mul_pd(r, r);
+        __m256d res = _mm256_add_pd(lgt, _mm256_mul_pd(ed, ln2));
+        __m256d ta = _mm256_add_pd(_mm256_mul_pd(p1, r2), r);
+        __m256d tb = _mm256_add_pd(_mm256_mul_pd(p3, r), p2);
+        __m256d tc = _mm256_mul_pd(_mm256_mul_pd(r, r2), tb);
+        res = _mm256_add_pd(res, _mm256_add_pd(ta, tc));
+        _mm_storeu_ps(L + i, _mm256_cvtpd_ps(res));
+    }
+    for (; i < 64; i++) {
+        float m2 = B[2 * i + 1] * B[2 * i + 1] + B[2 * i] * B[2 * i];
+        L[i] = m2 != 0.0f ? wv_logf(m2) : -30.0f;
+    }
+}
+
+static ANNA_AVX2_TARGET void wv_cosf_pair_avx2(const float *lsp, float *c1, float *c2)
+{
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d pihi = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_COSF_PIHI));
+    const __m256d pilo = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_COSF_PILO));
+    const __m256d c2v = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_COSF_C2));
+    const __m256d c4v = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_COSF_C4));
+    const __m256d s3v = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_COSF_S3));
+    const __m256d s5v = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_COSF_S5));
+    const __m128 arg = _mm_set1_ps(0x1.921fb6p+2f);
+    const __m128 magic = _mm_set1_ps(12582912.0f);
+    const __m128 tscale = _mm_set1_ps(u2f(0x4122f983u));
+    float cc[16];
+    int i;
+    for (i = 0; i < 16; i += 4) {
+        __m128 xf = _mm_mul_ps(_mm_loadu_ps(lsp + i), arg);
+        __m128i ix = _mm_castps_si128(xf);
+        __m128i hx = _mm_and_si128(_mm_srli_epi32(ix, 16), _mm_set1_epi32(0x7fff));
+        __m128i d = _mm_sub_epi32(hx, _mm_set1_epi32(0x80));
+        __m128i sd = _mm_xor_si128(d, _mm_set1_epi32((int)0x80000000u));
+        int fast = lanes_all_zero(_mm_cmpgt_epi32(sd, _mm_set1_epi32((int)(0x457fu ^ 0x80000000u))));
+        if (!fast) {
+            float xv[4];
+            int k;
+            _mm_storeu_ps(xv, xf);
+            for (k = 0; k < 4; k++) cc[i + k] = wv_cosf(xv[k]);
+            continue;
+        }
+        __m128 t = _mm_mul_ps(xf, tscale);
+        __m128i k32 = _mm_add_epi32(_mm_cvtps_epi32(t), _mm_set1_epi32(0x1c7610));
+        k32 = _mm_and_si128(k32, _mm_set1_epi32(0x3f));
+        __m128 tr = _mm_sub_ps(_mm_add_ps(t, magic), magic);
+        __m256i tb = _mm256_slli_epi64(_mm256_cvtepu32_epi64(_mm_castps_si128(tr)), 29);
+        __m128i sign32 = _mm_and_si128(ix, _mm_set1_epi32((int)0x80000000u));
+        __m256i s64 = _mm256_cvtepu32_epi64(sign32);
+        __m256i s3 = _mm256_xor_si256(_mm256_slli_epi64(s64, 32), _mm256_slli_epi64(s64, 29));
+        __m256d pih = _mm256_castsi256_pd(_mm256_xor_si256(_mm256_castpd_si256(pihi), s3));
+        __m256d pil = _mm256_castsi256_pd(_mm256_xor_si256(_mm256_castpd_si256(pilo), s3));
+        __m256d xd = _mm256_cvtps_pd(xf);
+        __m256d a = _mm256_mul_pd(pih, _mm256_castsi256_pd(tb));
+        __m256d b = _mm256_mul_pd(pil, _mm256_castsi256_pd(tb));
+        xd = _mm256_sub_pd(xd, a);
+        b = _mm256_add_pd(b, xd);
+        __m256d z = _mm256_mul_pd(xd, xd);
+        __m256d z2 = _mm256_mul_pd(z, z);
+        __m256d cp = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(c2v, z), one), _mm256_mul_pd(c4v, z2));
+        __m256d sp = _mm256_add_pd(_mm256_add_pd(_mm256_mul_pd(s3v, z), one), _mm256_mul_pd(s5v, z2));
+        __m128i idx = _mm_add_epi32(k32, k32);
+        __m256d te = _mm256_castsi256_pd(_mm256_i32gather_epi64((const long long *)lm_cosf_tab, idx, 8));
+        __m256d to = _mm256_castsi256_pd(_mm256_i32gather_epi64((const long long *)lm_cosf_tab, _mm_add_epi32(idx, _mm_set1_epi32(1)), 8));
+        __m256d res = _mm256_add_pd(_mm256_mul_pd(te, cp), _mm256_mul_pd(_mm256_mul_pd(b, to), sp));
+        _mm_storeu_ps(cc + i, _mm256_cvtpd_ps(res));
+    }
+    for (i = 0; i < 8; i++) {
+        c1[i] = cc[2 * i];
+        c2[i] = cc[2 * i + 1];
+    }
+}
+
+static ANNA_AVX2_TARGET void wv_powf_bins_avx2(float *L, int n, float mn, float range, float scale, float y, float *sum_out)
+{
+    const __m256d one = _mm256_set1_pd(1.0);
+    const __m256d rcp0 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_rcp[0]));
+    const __m256d c10_0 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_c10[0]));
+    const __m256d c10_1 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_c10[1]));
+    const __m256d c20_0 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_c20[0]));
+    const __m256d c20_1 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_c20[1]));
+    const __m256d c40_0 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_c40[0]));
+    const __m256d c40_1 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_c40[1]));
+    const __m256d c50_0 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_c50[0]));
+    const __m256d c50_1 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_c50[1]));
+    const __m256d shift = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_POWF_SHIFT));
+    const __m256i expbits = _mm256_set1_epi64x(0x3ff0000000000000ll);
+    const __m256i manmask = _mm256_set1_epi64x(0x000fffffffffffffLL);
+    const __m256i low32 = _mm256_set1_epi64x(0xffffffffLL);
+    const double y2s = (double)y * u2d(LM_POWF_YSCALE);
+    const __m256d y2 = _mm256_set1_pd(y2s);
+    const __m128 vmn = _mm_set1_ps(mn), vrange = _mm_set1_ps(range);
+    const __m128 vadd = _mm_set1_ps(0x1.99999ap-4f), vscale = _mm_set1_ps(scale);
+    float s = 0.0f;
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        __m128 xf = _mm_add_ps(_mm_div_ps(_mm_sub_ps(_mm_loadu_ps(L + i), vmn), vrange), vadd);
+        __m128i ix = _mm_castps_si128(xf);
+        __m128i hi = _mm_srli_epi32(ix, 16);
+        __m128i bad = _mm_or_si128(_mm_sub_epi32(_mm_set1_epi32(0x7f7f), hi), _mm_sub_epi32(hi, _mm_set1_epi32(0x80)));
+        int fast = lanes_all_zero(_mm_and_si128(bad, _mm_set1_epi32((int)0xffff8000u)));
+        if (fast) {
+            __m128i i128 = _mm_srli_epi32(_mm_and_si128(_mm_add_epi32(_mm_and_si128(hi, _mm_set1_epi32(0x7f)), _mm_set1_epi32(1)), _mm_set1_epi32(0xfe)), 1);
+            __m256i ix64 = _mm256_cvtepu32_epi64(ix);
+            __m256d m = _mm256_castsi256_pd(_mm256_or_si256(_mm256_and_si256(_mm256_slli_epi64(ix64, 29), manmask), expbits));
+            __m256d rc = _mm256_castsi256_pd(_mm256_i32gather_epi64((const long long *)lm_powf_rcp, i128, 8));
+            __m256i rhi = _mm256_and_si256(_mm256_castpd_si256(rc), _mm256_set1_epi64x(~((1LL << 26) - 1)));
+            __m256d rh = _mm256_castsi256_pd(rhi);
+            __m256d ed = _mm256_cvtepi32_pd(_mm_srai_epi32(_mm_sub_epi32(hi, _mm_set1_epi32(0x3f3f)), 7));
+            __m256d rl = _mm256_sub_pd(rc, rh);
+            __m256d r = _mm256_add_pd(_mm256_mul_pd(m, rl), _mm256_sub_pd(_mm256_mul_pd(rh, m), rcp0));
+            __m256d r2 = _mm256_mul_pd(r, r);
+            __m256d lo0 = _mm256_mul_pd(c10_0, r);
+            __m256d hi1 = _mm256_mul_pd(c10_1, r);
+            __m256d lgt = _mm256_castsi256_pd(_mm256_i32gather_epi64((const long long *)lm_powf_log, i128, 8));
+            __m256d w = _mm256_add_pd(_mm256_add_pd(_mm256_add_pd(lgt, r), ed), _mm256_mul_pd(c20_0, r2));
+            lo0 = _mm256_add_pd(lo0, c20_1);
+            w = _mm256_mul_pd(w, y2);
+            __m256d r4 = _mm256_mul_pd(r2, r2);
+            __m256i wb = _mm256_castpd_si256(w);
+            __m256i ex = _mm256_and_si256(_mm256_srli_epi64(wb, 48), _mm256_set1_epi64x(0x7ff0));
+            __m256i chk = _mm256_or_si256(_mm256_sub_epi64(_mm256_set1_epi64x(0x41d0), ex), _mm256_sub_epi64(ex, _mm256_set1_epi64x(0x3e60)));
+            if (!_mm256_testz_si256(chk, _mm256_set1_epi64x(0x80000000LL))) fast = 0;
+            if (fast) {
+                __m256d wr = _mm256_sub_pd(_mm256_add_pd(w, shift), shift);
+                lo0 = _mm256_mul_pd(lo0, r4);
+                hi1 = _mm256_mul_pd(hi1, r2);
+                __m128i n32 = _mm256_cvtpd_epi32(wr);
+                __m256d f = _mm256_sub_pd(w, wr);
+                lo0 = _mm256_add_pd(lo0, hi1);
+                f = _mm256_add_pd(f, _mm256_mul_pd(y2, lo0));
+                __m128i rng = _mm_or_si128(_mm_sub_epi32(_mm_set1_epi32(0xfbf), n32), _mm_add_epi32(n32, _mm_set1_epi32(0xfa0)));
+                if (!_mm_testz_si128(rng, _mm_set1_epi32((int)0x80000000u))) fast = 0;
+                if (fast) {
+                    __m128i t1 = _mm_and_si128(_mm_srai_epi32(n32, 1), _mm_set1_epi32((int)0xfffffff0u));
+                    __m128i t2 = _mm_and_si128(_mm_add_epi32(t1, _mm_set1_epi32(0x3ff0)), _mm_set1_epi32(0xffff));
+                    __m256d sc = _mm256_castsi256_pd(_mm256_slli_epi64(_mm256_cvtepu32_epi64(t2), 48));
+                    __m256d a0 = _mm256_add_pd(c50_0, _mm256_mul_pd(c40_0, f));
+                    __m256d a1 = _mm256_add_pd(c50_1, _mm256_mul_pd(c40_1, f));
+                    __m256d f2 = _mm256_mul_pd(f, f);
+                    __m256d t = _mm256_castsi256_pd(_mm256_i32gather_epi64((const long long *)lm_powf_exp, _mm_and_si128(n32, _mm_set1_epi32(31)), 8));
+                    __m256d ft = _mm256_mul_pd(_mm256_mul_pd(f, t), sc);
+                    __m256d ts = _mm256_mul_pd(t, sc);
+                    __m256d res = _mm256_add_pd(_mm256_mul_pd(_mm256_add_pd(a1, _mm256_mul_pd(f2, a0)), ft), ts);
+                    __m128 pr = _mm_mul_ps(_mm256_cvtpd_ps(res), vscale);
+                    float rv[4];
+                    _mm_storeu_ps(rv, pr);
+                    s = rv[0] + s; L[i] = rv[0];
+                    s = rv[1] + s; L[i + 1] = rv[1];
+                    s = rv[2] + s; L[i + 2] = rv[2];
+                    s = rv[3] + s; L[i + 3] = rv[3];
+                }
+            }
+        }
+        if (!fast) {
+            int k;
+            for (k = 0; k < 4; k++) {
+                float x = (L[i + k] - mn) / range + 0x1.99999ap-4f;
+                float r = wv_powf(x, y) * scale;
+                L[i + k] = r;
+                s = r + s;
+            }
+        }
+    }
+    for (; i < n; i++) {
+        float r;
+        L[i] = (L[i] - mn) / range + 0x1.99999ap-4f;
+        r = wv_powf(L[i], y) * scale;
+        L[i] = r;
+        s = r + s;
+    }
+    *sum_out = s;
+}
+
+static ANNA_AVX2_TARGET void wv_expf_bins_avx2(float *L, float *B, int adjust, float mn2)
+{
+    const __m256d c0 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_EXPF_C0));
+    const __m256d c1 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_EXPF_C1));
+    const __m256i low32 = _mm256_set1_epi64x(0xffffffffLL);
+    const __m128 vmn = _mm_set1_ps(mn2), vadd = _mm_set1_ps(0.75f);
+    const __m128 xscale = _mm_set1_ps(u2f(0x46b8aa3bu));
+    int i = 0;
+    for (; i + 3 < 65; i += 4) {
+        __m128 xf = _mm_loadu_ps(L + i);
+        if (adjust) {
+            xf = _mm_add_ps(_mm_sub_ps(xf, vmn), vadd);
+            _mm_storeu_ps(L + i, xf);
+        }
+        __m128i ix = _mm_castps_si128(xf);
+        __m128i ax = _mm_and_si128(ix, _mm_set1_epi32(0x7fffffff));
+        __m128i d = _mm_sub_epi32(ax, _mm_set1_epi32(0x31800000));
+        __m128i sd = _mm_xor_si128(d, _mm_set1_epi32((int)0x80000000u));
+        int fast = lanes_all_zero(_mm_cmpgt_epi32(sd, _mm_set1_epi32((int)0x91ffffffu)));
+        if (fast) {
+            __m128 t = _mm_mul_ps(xf, xscale);
+            __m128i k32 = _mm_cvtps_epi32(t);
+            __m256d xd = _mm256_cvtps_pd(xf);
+            __m256d r = _mm256_sub_pd(_mm256_mul_pd(c0, xd), _mm256_cvtepi32_pd(k32));
+            __m256d t16 = _mm256_castsi256_pd(_mm256_i32gather_epi64((const long long *)lm_expf_t16, _mm_and_si128(k32, _mm_set1_epi32(15)), 8));
+            __m256d ta = _mm256_castsi256_pd(_mm256_i32gather_epi64((const long long *)lm_expf_t32a, _mm_and_si128(_mm_srai_epi32(k32, 4), _mm_set1_epi32(31)), 8));
+            __m256d tb = _mm256_castsi256_pd(_mm256_i32gather_epi64((const long long *)lm_expf_t32b, _mm_and_si128(_mm_srai_epi32(k32, 9), _mm_set1_epi32(31)), 8));
+            __m256d c = _mm256_mul_pd(_mm256_mul_pd(c1, t16), r);
+            __m256d p = _mm256_mul_pd(ta, tb);
+            __m256i pbits = _mm256_castpd_si256(p);
+            __m256i hi = _mm256_srli_epi64(pbits, 32);
+            __m256i delta = _mm256_cvtepu32_epi64(_mm_slli_epi32(_mm_srai_epi32(k32, 14), 20));
+            __m256i sum = _mm256_and_si256(_mm256_add_epi64(hi, delta), low32);
+            __m256i pnew = _mm256_or_si256(_mm256_and_si256(pbits, low32), _mm256_slli_epi64(sum, 32));
+            __m256d res = _mm256_mul_pd(_mm256_add_pd(t16, c), _mm256_castsi256_pd(pnew));
+            float rv[4];
+            _mm_storeu_ps(rv, _mm256_cvtpd_ps(res));
+            B[2 * i] = rv[0]; B[2 * i + 1] = 0.0f;
+            B[2 * i + 2] = rv[1]; B[2 * i + 3] = 0.0f;
+            B[2 * i + 4] = rv[2]; B[2 * i + 5] = 0.0f;
+            B[2 * i + 6] = rv[3]; B[2 * i + 7] = 0.0f;
+        } else {
+            float xv[4];
+            int k;
+            _mm_storeu_ps(xv, xf);
+            for (k = 0; k < 4; k++) {
+                B[2 * (i + k)] = wv_expf(xv[k]);
+                B[2 * (i + k) + 1] = 0.0f;
+            }
+        }
+    }
+    for (; i < 65; i++) {
+        if (adjust) L[i] = (L[i] - mn2) + 0.75f;
+        B[2 * i] = wv_expf(L[i]);
+        B[2 * i + 1] = 0.0f;
+    }
+}
+#endif
 
 /* ================================================================================================ */
 /* decoder state                                                                                    */
@@ -448,6 +737,10 @@ static void lsp2lpc(const float *lsp, float *a)
 {
     float c1[8], c2[8], p[8], q[8], P[8], Q[8];
     int i;
+#ifdef ANNA_AVX2
+    if (anna_have_avx2()) wv_cosf_pair_avx2(lsp, c1, c2);
+    else
+#endif
     for (i = 0; i < 8; i++) {
         c1[i] = wv_cosf(lsp[2 * i] * 0x1.921fb6p+2f);
         c2[i] = wv_cosf(lsp[2 * i + 1] * 0x1.921fb6p+2f);
@@ -547,7 +840,22 @@ static void fir16(float *out, const float *in, const float *h, float *mem, int n
     int i, j, k;
     for (i = 0; i < 16; i++) t[i] = mem[15 - i];
     memcpy(t + 16, in, sizeof(float) * (size_t)n);
-    for (j = 0; j < n; j++) {
+    for (j = 0; j + 3 < n; j += 4) {
+        /* Four outputs at once: each accumulator still walks k = 15..0 in order. */
+        float a0 = t[16 + j], a1 = t[17 + j], a2 = t[18 + j], a3 = t[19 + j];
+        for (k = 15; k >= 0; k--) {
+            float hk = h[k];
+            a0 = a0 + t[15 + j - k] * hk;
+            a1 = a1 + t[16 + j - k] * hk;
+            a2 = a2 + t[17 + j - k] * hk;
+            a3 = a3 + t[18 + j - k] * hk;
+        }
+        out[j] = a0;
+        out[j + 1] = a1;
+        out[j + 2] = a2;
+        out[j + 3] = a3;
+    }
+    for (; j < n; j++) {
         float acc = t[16 + j];
         for (k = 15; k >= 0; k--) acc = acc + t[15 + j - k] * h[k];
         out[j] = acc;
@@ -590,7 +898,7 @@ static void fft64(float *re, float *im)
         im[i] = i0 + nr2;
     }
     for (st = 2; st < 6; st++) {
-        int h = 1 << st, span = 2 * h;
+        int h = 1 << st, span = 2 * h, t0 = t;
         for (i = 0; i < 64; i += span) {
             float rb = re[i + h], ra = re[i], ib = im[i + h], ia = im[i];
             re[i + h] = ra - rb;
@@ -598,19 +906,46 @@ static void fft64(float *re, float *im)
             im[i + h] = ia - ib;
             im[i] = ib + ia;
         }
-        for (j = 1; j < h; j++) {
-            float wr = wv_fft_wr[t], wi = wv_fft_wi[t];
-            t++;
-            for (i = j; i < 64; i += span) {
-                float a = re[i + h], b = im[i + h];
+        for (i = 0; i < 64; i += span) {
+            for (j = 1; j + 3 < h; j += 4) {
+                /* Four twiddle positions at once; each lane has the exact scalar operation order. */
+                float a0 = re[i + j + h], b0 = im[i + j + h];
+                float a1 = re[i + j + 1 + h], b1 = im[i + j + 1 + h];
+                float a2 = re[i + j + 2 + h], b2 = im[i + j + 2 + h];
+                float a3 = re[i + j + 3 + h], b3 = im[i + j + 3 + h];
+                float wr0 = wv_fft_wr[t0 + j - 1], wi0 = wv_fft_wi[t0 + j - 1];
+                float wr1 = wv_fft_wr[t0 + j], wi1 = wv_fft_wi[t0 + j];
+                float wr2 = wv_fft_wr[t0 + j + 1], wi2 = wv_fft_wi[t0 + j + 1];
+                float wr3 = wv_fft_wr[t0 + j + 2], wi3 = wv_fft_wi[t0 + j + 2];
+                float t0r = a0 * wr0 - b0 * wi0, t0i = a0 * wi0 + b0 * wr0;
+                float t1r = a1 * wr1 - b1 * wi1, t1i = a1 * wi1 + b1 * wr1;
+                float t2r = a2 * wr2 - b2 * wi2, t2i = a2 * wi2 + b2 * wr2;
+                float t3r = a3 * wr3 - b3 * wi3, t3i = a3 * wi3 + b3 * wr3;
+                float r0 = re[i + j], q0 = im[i + j];
+                float r1 = re[i + j + 1], q1 = im[i + j + 1];
+                float r2 = re[i + j + 2], q2 = im[i + j + 2];
+                float r3 = re[i + j + 3], q3 = im[i + j + 3];
+                re[i + j + h] = r0 - t0r; re[i + j] = t0r + r0;
+                im[i + j + h] = q0 - t0i; im[i + j] = t0i + q0;
+                re[i + j + 1 + h] = r1 - t1r; re[i + j + 1] = t1r + r1;
+                im[i + j + 1 + h] = q1 - t1i; im[i + j + 1] = t1i + q1;
+                re[i + j + 2 + h] = r2 - t2r; re[i + j + 2] = t2r + r2;
+                im[i + j + 2 + h] = q2 - t2i; im[i + j + 2] = t2i + q2;
+                re[i + j + 3 + h] = r3 - t3r; re[i + j + 3] = t3r + r3;
+                im[i + j + 3 + h] = q3 - t3i; im[i + j + 3] = t3i + q3;
+            }
+            for (; j < h; j++) {
+                float wr = wv_fft_wr[t0 + j - 1], wi = wv_fft_wi[t0 + j - 1];
+                float a = re[i + j + h], b = im[i + j + h];
                 float tr = a * wr - b * wi;
                 float ti = a * wi + b * wr;
-                re[i + h] = re[i] - tr;
-                re[i] = tr + re[i];
-                im[i + h] = im[i] - ti;
-                im[i] = ti + im[i];
+                re[i + j + h] = re[i + j] - tr;
+                re[i + j] = tr + re[i + j];
+                im[i + j + h] = im[i + j] - ti;
+                im[i + j] = ti + im[i + j];
             }
         }
+        t = t0 + h - 1;
     }
 }
 
@@ -833,6 +1168,10 @@ static void spectral_postfilter(const float *ref, float *out, const float *lpc, 
     for (i = 1; i < WV_ORDER; i++) B[1 + i] = c1 * lpc[i - 1] + c0 * lpc[i];
     B[1 + WV_ORDER] = c1 * lpc[WV_ORDER - 1];
     rfft128(B);
+#ifdef ANNA_AVX2
+    if (anna_have_avx2()) wv_logf_bins_avx2(B, L);
+    else
+#endif
     for (i = 1; i < 64; i++) {
         float m2 = B[2 * i + 1] * B[2 * i + 1] + B[2 * i] * B[2 * i];
         L[i] = m2 != 0.0f ? wv_logf(m2) : -30.0f;
@@ -858,6 +1197,11 @@ static void spectral_postfilter(const float *ref, float *out, const float *lpc, 
     range = mx - mn;
     scale = range * wv_pf_scale[mode];
     sum = 0.0f;
+#ifdef ANNA_AVX2
+    if (range != 0.0f && anna_have_avx2()) {
+        wv_powf_bins_avx2(L, 65, mn, range, scale, wv_pf_powexp[mode], &sum);
+    } else
+#endif
     for (i = 0; i < 65; i++) {
         float r;
         if (range != 0.0f) L[i] = (L[i] - mn) / range + 0x1.99999ap-4f;
@@ -875,6 +1219,10 @@ static void spectral_postfilter(const float *ref, float *out, const float *lpc, 
         }
         mn2 = minss(v, mn2);
     }
+#ifdef ANNA_AVX2
+    if (anna_have_avx2()) wv_expf_bins_avx2(L, B, mode >= 5 && mn2 > 0.75f, mn2);
+    else
+#endif
     for (i = 0; i < 65; i++) {
         if (mode >= 5 && mn2 > 0.75f) L[i] = (L[i] - mn2) + 0.75f;
         B[2 * i] = wv_expf(L[i]);
@@ -1213,6 +1561,18 @@ static int selftest(void)
 /* ================================================================================================ */
 /* anna_decoder API (MSTTSDecWrp access pattern)                                                    */
 
+#define ANNA_CACHE_SLOTS 32
+#define ANNA_CACHE_MAX_SAMPLES 32768
+typedef struct {
+    long long key;      /* read start sample (fixes block, offset and retry path) */
+    int valid;
+    int next_block;     /* first block not yet decoded into pcm */
+    size_t len;         /* decoded samples in pcm */
+    int16_t *pcm;
+    size_t cap;
+    wv_dec state;       /* decoder state after the cached blocks */
+} anna_block_cache;
+
 struct anna_decoder {
     FILE *csd;
     unsigned char key[129];
@@ -1224,6 +1584,7 @@ struct anna_decoder {
     unsigned char *in;
     int16_t *scratch;
     size_t scap;
+    anna_block_cache cache[ANNA_CACHE_SLOTS];
 };
 
 anna_decoder *anna_decoder_open(const char *csd_path, const char *idx_path, const unsigned char key[129], char *err, size_t errlen)
@@ -1308,12 +1669,27 @@ static long decode_block(anna_decoder *d, long k, int keep, size_t *have)
     return n;
 }
 
+static int cache_reserve(anna_block_cache *e, size_t need)
+{
+    if (need > e->cap) {
+        size_t c = e->cap ? e->cap : 4096;
+        int16_t *p;
+        while (c < need) c *= 2;
+        p = realloc(e->pcm, c * sizeof *p);
+        if (!p) return -1;
+        e->pcm = p;
+        e->cap = c;
+    }
+    return 0;
+}
+
 int anna_decoder_read(anna_decoder *d, long start, long n, int16_t *out)
 {
     long lo = 0, hi, b, k;
     size_t have = 0;
     long long off;
     long i;
+    anna_block_cache *ce;
     if (!d || start < 0 || n < 0 || (n > 0 && (!out || start > LONG_MAX - n))) return -1;
     if (n == 0) return 0;
     hi = d->nblk;
@@ -1324,15 +1700,54 @@ int anna_decoder_read(anna_decoder *d, long start, long n, int16_t *out)
     }
     b = lo;
     off = start - d->pos[b];
+    {
+        unsigned long long h = (unsigned long long)start;
+        h ^= h >> 33; h *= 0xff51afd7ed558ccdULL; h ^= h >> 33;
+        ce = &d->cache[h & (ANNA_CACHE_SLOTS - 1)];
+    }
+    if (ce->valid && ce->key == (long long)start) {
+        /* Serve decoded blocks from a previous read with the same start sample.  Only an extension
+         * to more blocks decodes; if that would make the DMO back up and pre-roll, fall back. */
+        long long need = off + n;
+        int ok = 1;
+        if (need > (long long)ce->len) {
+            while (need > (long long)ce->len && ce->next_block < d->nblk) {
+                long want = (long)(d->pos[ce->next_block + 1] - d->pos[ce->next_block]);
+                long bytes;
+                d->dec = ce->state;
+                have = 0;
+                bytes = decode_block(d, ce->next_block, 1, &have);
+                if (bytes < 0) return -1;
+                if (bytes < want || bytes == 0 || ce->len + (size_t)bytes > ANNA_CACHE_MAX_SAMPLES ||
+                    cache_reserve(ce, ce->len + (size_t)bytes)) {
+                    ok = 0;
+                    break;
+                }
+                memcpy(ce->pcm + ce->len, d->scratch, (size_t)bytes * sizeof *d->scratch);
+                ce->len += (size_t)bytes;
+                ce->state = d->dec;
+                ce->next_block++;
+                have = 0;
+            }
+        }
+        if (ok) {
+            for (i = 0; i < n; i++)
+                out[i] = off + i < (long long)ce->len ? ce->pcm[off + i] : 0;
+            return 0;
+        }
+        /* Fall through to a clean uncached read; ce is left as it was. */
+    }
     codec_init(&d->dec, d->fmt); /* the DMO's Flush destroys its decoder; a new one is made */
     {   /* MSTTSDecWrp: pre-roll blocks pre..b-1 (discarded), then decode b, b+1, ... ; if any block comes
            out shorter than its IDX length, back up one more block and start over (no reset), <= 10 times */
         long pre = b, retries = 0;
+        long next_block = b;
         for (;;) {
             long bytes, skip0 = (long)off;
             int again = 0;
-            for (k = pre > 0 ? pre : 0; k < b; k++)
+            for (k = pre > 0 ? pre : 0; k < b; k++) {
                 if (decode_block(d, k, 0, &have) < 0) return -1;
+            }
             have = 0;
             for (k = b; k < d->nblk && (long long)have < off + n; k++) {
                 size_t before = have;
@@ -1344,12 +1759,21 @@ int anna_decoder_read(anna_decoder *d, long start, long n, int16_t *out)
                     again = 1;
                     break;
                 }
+                next_block = k + 1;
                 skip0 = 0;
             }
             if (!again) break;
             pre--;
             if (++retries > 10) return -1;
             have = 0;
+        }
+        if (next_block > b && have <= ANNA_CACHE_MAX_SAMPLES && cache_reserve(ce, have) == 0) {
+            ce->key = (long long)start;
+            ce->valid = 1;
+            ce->next_block = (int)next_block;
+            ce->len = have;
+            ce->state = d->dec;
+            if (have) memcpy(ce->pcm, d->scratch, have * sizeof *d->scratch);
         }
     }
     for (i = 0; i < n; i++) out[i] = off + i < (long long)have ? d->scratch[off + i] : 0;
@@ -1363,5 +1787,6 @@ void anna_decoder_close(anna_decoder *d)
     free(d->pos);
     free(d->in);
     free(d->scratch);
+    { int i; for (i = 0; i < ANNA_CACHE_SLOTS; i++) free(d->cache[i].pcm); }
     free(d);
 }

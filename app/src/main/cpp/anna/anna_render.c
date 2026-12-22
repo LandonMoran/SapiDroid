@@ -76,13 +76,18 @@ static void ws_set_factor(anna_wsola *w, double f)
 /* FUN_081a382b: copy up to WB samples of (carry ++ in) from position pos into buf; returns the count */
 static int ws_fill(const anna_wsola *w, const int16_t *in, int n, int pos, double *buf)
 {
-    int total = w->cc + n, i;
+    int total = w->cc + n, m = WB, i = pos, o = 0;
     if (pos >= total) return total - pos;
-    for (i = 0; i < WB && pos + i < total; i++) {
-        int p = pos + i;
-        buf[i] = p < w->cc ? w->carry[p] : in[p - w->cc];
+    if (pos + m > total) m = total - pos;
+    if (i < w->cc) {
+        int take = w->cc - i;
+        if (take > m) take = m;
+        for (int j = 0; j < take; j++) buf[j] = (double)w->carry[i + j];
+        o = take;
+        i += take;
     }
-    return i;
+    for (int j = 0; o < m; j++, o++) buf[o] = (double)in[i - w->cc + j];
+    return m;
 }
 
 /* FUN_081ac575: one synthesis step on buf (WB samples); writes WHS samples */
@@ -92,7 +97,22 @@ static void ws_step(anna_wsola *w, double *buf, pcmbuf *out)
     if (kk < 0 || kk > WK) { /* best splice point (FUN_081ac44a) */
         double best = -1.0;
         int bi = 0;
-        for (c = 0; c <= WK; c++) {
+        /* Four splice candidates at a time: each candidate keeps its own i=0..WL-1 sum order. */
+        for (c = 0; c + 3 <= WK; c += 4) {
+            double n0 = 0.0, n1 = 0.0, n2 = 0.0, n3 = 0.0;
+            double e0 = 0.0, e1 = 0.0, e2 = 0.0, e3 = 0.0;
+            const double *b = buf + c;
+            for (i = 0; i < WL; i++) {
+                double t = w->tail[i], x0 = b[i], x1 = b[i + 1], x2 = b[i + 2], x3 = b[i + 3];
+                n0 += t * x0; n1 += t * x1; n2 += t * x2; n3 += t * x3;
+                e0 += x0 * x0; e1 += x1 * x1; e2 += x2 * x2; e3 += x3 * x3;
+            }
+            if (n0 > 0.0 && e0 > 0.0) { double val = n0 * n0 / e0; if (val > best) { best = val; bi = c; } }
+            if (n1 > 0.0 && e1 > 0.0) { double val = n1 * n1 / e1; if (val > best) { best = val; bi = c + 1; } }
+            if (n2 > 0.0 && e2 > 0.0) { double val = n2 * n2 / e2; if (val > best) { best = val; bi = c + 2; } }
+            if (n3 > 0.0 && e3 > 0.0) { double val = n3 * n3 / e3; if (val > best) { best = val; bi = c + 3; } }
+        }
+        for (; c <= WK; c++) {
             double num = 0.0, en = 0.0, val;
             for (i = 0; i < WL; i++) num += w->tail[i] * buf[c + i];
             if (num <= 0.0) continue;

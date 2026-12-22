@@ -35,6 +35,7 @@ struct sam_voice {
     float *sine;              /* [2 * fft_n] */
     float *window;            /* [fft_n], 1 -> 0 */
     float *noise;             /* [rate] */
+    void *ucache[256];        /* decoded unit cache, direct-mapped by (index, whisper) */
 };
 
 struct sam_synth {
@@ -189,9 +190,12 @@ static sam_voice *voice_from(uint8_t *file, size_t size, char *err, size_t errle
     return v;
 }
 
+static void unit_cache_entry_free(void *p);
 void sam_voice_free(sam_voice *v)
 {
+    int i;
     if (!v) return;
+    for (i = 0; i < 256; i++) if (v->ucache[i]) unit_cache_entry_free(v->ucache[i]);
     free(v->file);
     free(v->sine);
     free(v->window);
@@ -409,7 +413,7 @@ int sam_unit_decode(const sam_voice *v, int index, int *noise_pos, sam_unit *u)
 }
 
 /* whisper (SAPI 4 msttssyn): every frame takes the unvoiced (noise) path and is marked unvoiced */
-static int unit_decode(const sam_voice *v, int index, int *noise_pos, sam_unit *u, int whisper)
+static int unit_decode_uncached(const sam_voice *v, int index, int *noise_pos, sam_unit *u, int whisper)
 {
     const int N = v->fft_n, order = v->order;
     const uint8_t *p;
@@ -497,6 +501,89 @@ static int unit_decode(const sam_voice *v, int index, int *noise_pos, sam_unit *
     }
     return 0;
 }
+
+/* Decoded units repeat across segments and utterances.  Everything except the unvoiced noise
+ * samples is deterministic; a cache hit copies the decoded arrays and regenerates the noise
+ * from the caller's noise position in the same frame order as the uncached decoder. */
+typedef struct {
+    int index, whisper, nframes, order, total;
+    float *periods, *lpc, *gains, *lsf, *exc;
+} sam_unit_cache;
+
+static void unit_cache_entry_free(void *p);
+static void unit_cache_store(const sam_voice *v, int index, int whisper, const sam_unit *u);
+static void unit_cache_entry_free(void *p)
+{
+    sam_unit_cache *c = (sam_unit_cache *)p;
+    if (!c) return;
+    free(c->periods); free(c->lpc); free(c->gains); free(c->lsf); free(c->exc);
+    free(c);
+}
+
+static int unit_decode(const sam_voice *v, int index, int *noise_pos, sam_unit *u, int whisper)
+{
+    unsigned slot = ((unsigned)index * 2654435761u >> 24) ^ (whisper ? 0x5Au : 0u);
+    sam_unit_cache *c = (const sam_voice *)v ? (sam_unit_cache *)v->ucache[slot & 255u] : NULL;
+    int f, pos;
+    if (!c || c->index != index || c->whisper != whisper) {
+        int rc = unit_decode_uncached(v, index, noise_pos, u, whisper);
+        if (rc == 0) {
+            unit_cache_entry_free(v->ucache[slot & 255u]);
+            ((sam_voice *)v)->ucache[slot & 255u] = NULL;
+            unit_cache_store(v, index, whisper, u);
+        }
+        return rc;
+    }
+    memset(u, 0, sizeof *u);
+    u->nframes = c->nframes; u->order = c->order; u->total = c->total;
+    u->periods = malloc(sizeof(float) * (size_t)c->nframes);
+    u->lpc = malloc(sizeof(float) * (size_t)c->nframes * (size_t)(c->order + 1));
+    u->gains = malloc(sizeof(float) * (size_t)c->nframes);
+    u->lsf = malloc(sizeof(float) * (size_t)c->nframes * (size_t)c->order);
+    u->exc = malloc(sizeof(float) * ((size_t)c->total + 1));
+    if (!u->periods || !u->lpc || !u->gains || !u->lsf || !u->exc) {
+        sam_unit_free(u);
+        return unit_decode_uncached(v, index, noise_pos, u, whisper);
+    }
+    memcpy(u->periods, c->periods, sizeof(float) * (size_t)c->nframes);
+    memcpy(u->lpc, c->lpc, sizeof(float) * (size_t)c->nframes * (size_t)(c->order + 1));
+    memcpy(u->gains, c->gains, sizeof(float) * (size_t)c->nframes);
+    memcpy(u->lsf, c->lsf, sizeof(float) * (size_t)c->nframes * (size_t)c->order);
+    memcpy(u->exc, c->exc, sizeof(float) * ((size_t)c->total + 1));
+    for (f = 0, pos = 0; f < u->nframes; f++) {
+        int n = (int)fabsf(u->periods[f]);
+        if (u->periods[f] <= 0.0f) {
+            double g = (double)u->gains[f] * (double)0.02f;
+            int i;
+            if (*noise_pos + n >= v->rate) *noise_pos = 0;
+            for (i = 0; i < n; i++) u->exc[pos + i] = (float)(g * v->noise[*noise_pos + i]);
+            *noise_pos += n;
+        }
+        pos += n;
+    }
+    return 0;
+}
+
+static void unit_cache_store(const sam_voice *v, int index, int whisper, const sam_unit *u)
+{
+    unsigned slot = ((unsigned)index * 2654435761u >> 24) ^ (whisper ? 0x5Au : 0u);
+    sam_unit_cache *c = (sam_unit_cache *)calloc(1, sizeof *c);
+    if (!c) return;
+    c->index = index; c->whisper = whisper; c->nframes = u->nframes; c->order = u->order; c->total = u->total;
+    c->periods = malloc(sizeof(float) * (size_t)u->nframes);
+    c->lpc = malloc(sizeof(float) * (size_t)u->nframes * (size_t)(u->order + 1));
+    c->gains = malloc(sizeof(float) * (size_t)u->nframes);
+    c->lsf = malloc(sizeof(float) * (size_t)u->nframes * (size_t)u->order);
+    c->exc = malloc(sizeof(float) * ((size_t)u->total + 1));
+    if (!c->periods || !c->lpc || !c->gains || !c->lsf || !c->exc) { unit_cache_entry_free(c); return; }
+    memcpy(c->periods, u->periods, sizeof(float) * (size_t)u->nframes);
+    memcpy(c->lpc, u->lpc, sizeof(float) * (size_t)u->nframes * (size_t)(u->order + 1));
+    memcpy(c->gains, u->gains, sizeof(float) * (size_t)u->nframes);
+    memcpy(c->lsf, u->lsf, sizeof(float) * (size_t)u->nframes * (size_t)u->order);
+    memcpy(c->exc, u->exc, sizeof(float) * ((size_t)u->total + 1));
+    ((sam_voice *)v)->ucache[slot & 255u] = c;   /* only called from the single decoder thread */
+}
+
 
 /* ------------------------------------------------------------------------------------------ */
 /* synthesis                                                                                    */

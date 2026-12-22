@@ -5,12 +5,19 @@
 #pragma once
 #include <math.h>
 #include <stdint.h>
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+#include <emmintrin.h>
+#endif
 
 // fistp m32 (round to nearest even; out of range or NaN = the "integer indefinite" 0x80000000)
 static inline int32_t x87_fistp32(double v) {
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+    return _mm_cvtsd_si32(_mm_set_sd(v));
+#else
     double r = nearbyint(v);
     if (!(r >= -2147483648.0 && r < 2147483648.0)) return INT32_MIN;
     return (int32_t)r;
+#endif
 }
 // MSVCRT _ftol: truncate to a 64-bit integer (indefinite = INT64_MIN); callers use EAX, the low half
 static inline int32_t x87_ftol(double v) {

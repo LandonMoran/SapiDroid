@@ -1057,7 +1057,7 @@ static int add_word(sam_tts *t, wordlist *l, const sam_tag_entry *x, int ofs, in
     w = wl_insert(l, l->n);
     if (!w) return -1;
     /* the engine copies at most 19 characters; entries fixed by special-word rules read "*phones*" */
-    snprintf(w->text, 20, "%s", x->star ? "*" : x->text);
+    snprintf(w->text, 20, "%.19s", x->star ? "*" : x->text);
     w->pos = x->pos;
     w->cls = pos_class(w->pos);
     w->rate = 1.0f;
@@ -1839,7 +1839,7 @@ int sam_tts_sing(sam_tts *t, const char *score, sam_pcm_cb cb, void *user)
                 rc = -1;
                 break;
             }
-            snprintf(w->text, sizeof w->text, "%s", text);
+            snprintf(w->text, sizeof w->text, "%.*s", (int)sizeof w->text - 1, text);
             w->pos = r.posa[0];
             w->cls = pos_class(w->pos);
             w->rate = 1.0f;

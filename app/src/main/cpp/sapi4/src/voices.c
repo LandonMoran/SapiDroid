@@ -264,6 +264,16 @@ static void track_rank(int16_t best[4], const VoiceHdr *h) {
     if (k >= 0 && !(best[k] > h->_8f6)) best[k] = h->_8f6;
 }
 
+static void join_path(char *path, size_t cap, const char *dir, const char *name) {
+    size_t dl = strlen(dir), o;
+    if (dl >= cap) dl = cap - 1;
+    memcpy(path, dir, dl);
+    o = dl;
+    if (o + 1 < cap) path[o++] = '\\';
+    if (o < cap) snprintf(path + o, cap - o, "%.*s", (int)(cap - o - 1), name);
+    else path[cap - 1] = 0;
+}
+
 int32_t voices_enum(const char *dir, ModeList *paths, ModeList *hdrs, ModeList *infos) {
     char pat[0x100], path[0x104];
     uint8_t fd[0x140];
@@ -276,7 +286,7 @@ int32_t voices_enum(const char *dir, ModeList *paths, ModeList *hdrs, ModeList *
     uint32_t h = vc_FindFirstFileA(pat, fd);
     if (h == 0xffffffffu) return 0;
     do {
-        snprintf(path, sizeof path, "%s\\%s", dir, (const char *)fd + 0x2c);
+        join_path(path, sizeof path, dir, (const char *)fd + 0x2c);
         int32_t r = voice_read_header(path, &hdr);
         track_rank(best, &hdr);
         if (r < 0) continue;
@@ -305,7 +315,7 @@ int32_t voices_enum(const char *dir, ModeList *paths, ModeList *hdrs, ModeList *
     h = vc_FindFirstFileA(pat, fd);
     if (h == 0xffffffffu) return 0;
     do {
-        snprintf(path, sizeof path, "%s\\%s", dir, (const char *)fd + 0x2c);
+        join_path(path, sizeof path, dir, (const char *)fd + 0x2c);
         if (voice_read_header(path, &hdr) < 0) continue;
         int16_t neg = -1;
         for (int16_t i = 1; i <= hdr.variants; i++, neg--) {

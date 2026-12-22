@@ -358,10 +358,13 @@ int txt_plus(uint8_t *rec) {
     if (!ok) return 0;
     int32_t n = 0;
     for (; *w; w++) {
-        if (*w == '+') { out[n++] = ' '; out[n++] = '+'; out[n] = ' '; }
-        else out[n] = *w;
-        n++;
-        if (n >= 0x64) { ok = 0; break; }
+        if (*w == '+') {
+            if (n + 3 >= (int32_t)sizeof out) { ok = 0; break; }
+            out[n++] = ' '; out[n++] = '+'; out[n++] = ' ';
+        } else {
+            if (n + 1 >= (int32_t)sizeof out) { ok = 0; break; }
+            out[n++] = *w;
+        }
     }
     out[n] = 0;
     if (!ok) return 0;
