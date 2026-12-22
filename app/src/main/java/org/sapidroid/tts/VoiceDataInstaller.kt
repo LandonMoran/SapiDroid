@@ -86,8 +86,6 @@ object VoiceDataInstaller {
 
             progress("Opening the SDK…")
             cab.delete()
-            // The self-extractor leaves bytes after the zip end record, which
-            // Android's ZipFile refuses; trim to the record it points at.
             // The self-extractor is a zip behind an MZ stub whose central
             // directory offsets are relative to the zip, which Android's zip
             // readers reject. Its local headers are well formed, so walk
@@ -127,7 +125,7 @@ object VoiceDataInstaller {
             val size = meta.first
             val sha = meta.second
             val dest = File(outDir, name)
-            if (dest.exists() && dest.length() == size && sha256(dest) == sha) {
+            if (dest.exists() && dest.length() == size && sha256Hex(dest) == sha) {
                 progress("Already have $name")
                 doneBytes += size
                 names += name
@@ -139,7 +137,7 @@ object VoiceDataInstaller {
                 val pct = ((doneBytes + done) * 100 / SAPI4_BYTES).toInt()
                 progress("Downloading from GitHub: $pct%")
             }
-            if (dest.length() != size || sha256(dest) != sha) {
+            if (dest.length() != size || sha256Hex(dest) != sha) {
                 val got = dest.length()
                 dest.delete()
                 throw java.io.IOException("$name did not arrive intact ($got of $size bytes)")
@@ -149,58 +147,6 @@ object VoiceDataInstaller {
         }
         Log.i(TAG, "SAPI 4 installed: $names")
         return names
-    }
-
-    private fun sha256(file: File): String {
-        val md = java.security.MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buf = ByteArray(1 shl 16)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                md.update(buf, 0, n)
-            }
-        }
-        return md.digest().joinToString("") { "%02x".format(it) }
-    }
-
-    /** Copies [source] up to its zip end record, so ZipFile accepts it. */
-    private fun trimToZipEnd(source: File, out: File): File {
-        val len = source.length()
-        val window = minOf(len, 1_048_576L).toInt()
-        val start = len - window
-        val buf = ByteArray(window)
-        java.io.RandomAccessFile(source, "r").use { raf ->
-            raf.seek(start)
-            raf.readFully(buf)
-        }
-        var idx = -1
-        for (i in buf.size - 22 downTo 0) {
-            if (buf[i] == 'P'.code.toByte() && buf[i + 1] == 'K'.code.toByte() &&
-                buf[i + 2] == 5.toByte() && buf[i + 3] == 6.toByte()
-            ) {
-                idx = i
-                break
-            }
-        }
-        if (idx < 0) throw java.io.IOException("no zip end record in the download")
-        val commentLen = (buf[idx + 20].toInt() and 0xFF) or
-            ((buf[idx + 21].toInt() and 0xFF) shl 8)
-        val end = start + idx + 22 + commentLen
-        out.delete()
-        source.inputStream().use { input ->
-            FileOutputStream(out).use { output ->
-                var remaining = end
-                val b = ByteArray(1 shl 16)
-                while (remaining > 0) {
-                    val n = input.read(b, 0, minOf(b.size.toLong(), remaining).toInt())
-                    if (n < 0) break
-                    output.write(b, 0, n)
-                    remaining -= n
-                }
-            }
-        }
-        return out
     }
 
     /** Finds [wantedName]'s local header in an SFX zip and inflates it to [out]. */
@@ -218,11 +164,11 @@ object VoiceDataInstaller {
                     if (buf[i] == 'P'.code.toByte() && buf[i + 1] == 'K'.code.toByte() &&
                         buf[i + 2] == 3.toByte() && buf[i + 3] == 4.toByte()
                     ) {
-                        val flags = u16(buf, i + 6)
-                        val method = u16(buf, i + 8)
-                        val csize = u32(buf, i + 18).toLong() and 0xFFFFFFFFL
-                        val nlen = u16(buf, i + 26)
-                        val elen = u16(buf, i + 28)
+                        val flags = u16le(buf, i + 6)
+                        val method = u16le(buf, i + 8)
+                        val csize = u32le(buf, i + 18).toLong() and 0xFFFFFFFFL
+                        val nlen = u16le(buf, i + 26)
+                        val elen = u16le(buf, i + 28)
                         if (i + 30 + nlen <= n && csize > 0 && flags and 8 == 0) {
                             val name = String(buf, i + 30, nlen, Charsets.ISO_8859_1)
                             if (name.equals(wantedName, ignoreCase = true)) {
@@ -277,15 +223,6 @@ object VoiceDataInstaller {
             inflater.end()
         }
     }
-
-    private fun u16(b: ByteArray, off: Int): Int =
-        (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8)
-
-    private fun u32(b: ByteArray, off: Int): Int =
-        (b[off].toInt() and 0xFF) or
-            ((b[off + 1].toInt() and 0xFF) shl 8) or
-            ((b[off + 2].toInt() and 0xFF) shl 16) or
-            ((b[off + 3].toInt() and 0xFF) shl 24)
 
     private fun wantedName(original: String): String? {
         val lower = original.lowercase()

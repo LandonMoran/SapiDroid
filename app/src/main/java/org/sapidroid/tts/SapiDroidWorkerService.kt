@@ -205,7 +205,8 @@ class SapiDroidWorkerService : Service() {
                             out = ByteArray(n)
                             var copied = 0
                             while (copied < n) {
-                                val head = pending.peekFirst()
+                                // pendingBytes >= n guarantees an entry is present.
+                                val head = pending.peekFirst()!!
                                 val count = minOf(n - copied, head.size - pendingOffset)
                                 head.copyInto(out, copied, pendingOffset, pendingOffset + count)
                                 copied += count

@@ -28,16 +28,16 @@ object CabExtractor {
             val head = ByteArray(36)
             raf.readFully(head)
             if (String(head, 0, 4) != "MSCF") throw IOException("not a cabinet")
-            val coffFiles = u32(head, 16)
-            val cFolders = u16(head, 26)
-            val cFiles = u16(head, 28)
-            val flags = u16(head, 30)
+            val coffFiles = u32le(head, 16)
+            val cFolders = u16le(head, 26)
+            val cFiles = u16le(head, 28)
+            val flags = u16le(head, 30)
 
             var reservedData = 0
             if (flags and 0x0004 != 0) {
                 val extra = ByteArray(4)
                 raf.readFully(extra)
-                reservedData = u16(extra, 2) and 0xFF
+                reservedData = u16le(extra, 2) and 0xFF
             }
             if (flags and 0x0001 != 0) { readSz(raf); readSz(raf) }
             if (flags and 0x0002 != 0) { readSz(raf); readSz(raf) }
@@ -46,9 +46,9 @@ object CabExtractor {
             raf.readFully(folderBytes)
             val folders = (0 until cFolders).map { i ->
                 Folder(
-                    dataStart = u32(folderBytes, i * 8).toLong() and 0xFFFFFFFFL,
-                    blocks = u16(folderBytes, i * 8 + 4),
-                    compression = u16(folderBytes, i * 8 + 6) and 0x000F
+                    dataStart = u32le(folderBytes, i * 8).toLong() and 0xFFFFFFFFL,
+                    blocks = u16le(folderBytes, i * 8 + 4),
+                    compression = u16le(folderBytes, i * 8 + 6) and 0x000F
                 )
             }
 
@@ -56,9 +56,9 @@ object CabExtractor {
             val entries = (0 until cFiles).map {
                 val fixed = ByteArray(16)
                 raf.readFully(fixed)
-                val size = u32(fixed, 0).toLong() and 0xFFFFFFFFL
-                val start = u32(fixed, 4).toLong() and 0xFFFFFFFFL
-                val folder = u16(fixed, 8)
+                val size = u32le(fixed, 0).toLong() and 0xFFFFFFFFL
+                val start = u32le(fixed, 4).toLong() and 0xFFFFFFFFL
+                val folder = u16le(fixed, 8)
                 Entry(readSz(raf), folder, start, size)
             }
 
@@ -93,8 +93,8 @@ object CabExtractor {
                             raf.seek(blockPos)
                             val cf = ByteArray(8)
                             raf.readFully(cf)
-                            val cbData = u16(cf, 4)
-                            val cbUncomp = u16(cf, 6)
+                            val cbData = u16le(cf, 4)
+                            val cbUncomp = u16le(cf, 6)
                             if (cbData < 2) throw IOException("invalid MSZIP block")
                             val payload = ByteArray(cbData)
                             raf.readFully(payload)
@@ -165,13 +165,4 @@ object CabExtractor {
         }
         return sb.toString()
     }
-
-    private fun u16(b: ByteArray, off: Int): Int =
-        (b[off].toInt() and 0xFF) or ((b[off + 1].toInt() and 0xFF) shl 8)
-
-    private fun u32(b: ByteArray, off: Int): Int =
-        (b[off].toInt() and 0xFF) or
-            ((b[off + 1].toInt() and 0xFF) shl 8) or
-            ((b[off + 2].toInt() and 0xFF) shl 16) or
-            ((b[off + 3].toInt() and 0xFF) shl 24)
 }

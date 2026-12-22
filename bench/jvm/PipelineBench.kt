@@ -2,7 +2,6 @@ import android.content.Intent
 import android.speech.tts.SynthesisCallback
 import android.speech.tts.SynthesisRequest
 import org.sapidroid.tts.StreamingText
-import org.sapidroid.tts.VoiceCatalog
 import org.sapidroid.tts.SapiDroidService
 import org.sapidroid.tts.SapiDroidWorkerService
 import org.sapidroid.tts.SapiDroidWorkers

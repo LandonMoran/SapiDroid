@@ -5,7 +5,6 @@ import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
-import java.security.MessageDigest
 
 /**
  * Voice data from Sapple, the iPhone app that carries Microsoft's voices as
@@ -59,12 +58,7 @@ object SappleVoices {
                 val name = "M1033DSK.$ext"
                 val entry = zip.getEntry(APP + "AnnaVoice/" + name)
                     ?: throw java.io.IOException("$name is not in the bundle")
-                val dest = File(out, name)
-                dest.delete()
-                zip.getInputStream(entry).use { input ->
-                    FileOutputStream(dest).use { output -> input.copyTo(output, 1 shl 16) }
-                }
-                written += name
+                written += extract(zip, entry, out, name)
             }
         }
         Log.i(TAG, "Anna installed from Sapple: ${written.size} files")
@@ -203,7 +197,7 @@ object SappleVoices {
             dest.delete()
             throw java.io.IOException("the bundle is $got bytes, not $BYTES")
         }
-        val hash = sha256(dest)
+        val hash = sha256Hex(dest)
         if (hash != SHA256) {
             dest.delete()
             throw java.io.IOException("the bundle did not arrive intact")
@@ -252,18 +246,5 @@ object SappleVoices {
                 connection?.disconnect()
             }
         }
-    }
-
-    private fun sha256(file: File): String {
-        val md = MessageDigest.getInstance("SHA-256")
-        file.inputStream().use { input ->
-            val buf = ByteArray(1 shl 16)
-            while (true) {
-                val n = input.read(buf)
-                if (n < 0) break
-                md.update(buf, 0, n)
-            }
-        }
-        return md.digest().joinToString("") { "%02x".format(it) }
     }
 }

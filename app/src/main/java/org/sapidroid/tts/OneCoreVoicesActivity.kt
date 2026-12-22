@@ -33,10 +33,6 @@ class OneCoreVoicesActivity : Activity() {
         status = findViewById(R.id.voiceStatus)
         findViewById<Button>(R.id.closeButton).setOnClickListener { finish() }
 
-        list.setOnItemClickListener { _, _, position, _ ->
-            val pack = rows.getOrNull(position) as? OneCorePacks.Pack ?: return@setOnItemClickListener
-            confirm(pack)
-        }
         refresh()
     }
 

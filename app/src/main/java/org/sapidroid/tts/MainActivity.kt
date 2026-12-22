@@ -72,7 +72,6 @@ class MainActivity : Activity() {
         }
         android.util.Log.i(TAG, "debug=${BuildConfig.DEBUG} download=${intent.getBooleanExtra("download", false)} extras=${intent.extras}")
 
-
         findViewById<Button>(R.id.speakButton).setOnClickListener { speakTest() }
         val exportProfile = findViewById<Button>(R.id.exportProfileButton)
         if (BuildConfig.PROFILE) {
@@ -140,7 +139,6 @@ class MainActivity : Activity() {
                 showResult(getString(R.string.speak_done))
             }
 
-            /** Android calls this form from API 21 on; the one-argument form is dead. */
             override fun onError(id: String?, errorCode: Int) {
                 val message = if (errorCode == TextToSpeech.ERROR_SYNTHESIS) {
                     getString(R.string.speak_failed)
@@ -150,6 +148,7 @@ class MainActivity : Activity() {
                 showResult(message, announce = true)
             }
 
+            // Still abstract in UtteranceProgressListener; Android calls the two-argument form.
             override fun onError(id: String?) = onError(id, TextToSpeech.ERROR_SYNTHESIS)
 
             override fun onStop(id: String?, interrupted: Boolean) {
