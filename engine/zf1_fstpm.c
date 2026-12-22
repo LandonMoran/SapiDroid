@@ -220,33 +220,53 @@ static pm_sym classify(zf1_pm *pm, const pm_obj *s, pm_obj *lists, uint64_t (*lm
  * (low 4 bits + 7 per 0x80 continuation), 0x20 = last arc of the state, 0x10 = target final; a byte without 0x40
  * is an arc with label 0.  The next byte decides the target: without 0x40 a varint state number (== the next
  * unused number: a new state without arcs), with 0x40 the next new state, whose arcs follow (pushed). */
-static int read_arcs(pm_rd *r, int nstates, int narcs, uint32_t *src, uint16_t *lab, uint32_t *tgt, uint8_t *final)
+static int read_arcs(pm_rd *r, int nstates, int narcs, uint32_t *src, uint16_t *lab, uint32_t *tgt, uint8_t *final, uint32_t *first)
 {
-    int *stack = (int *)malloc(sizeof(int) * (size_t)(nstates + 1)), sp = 0, next = 1, k = 0;
+    int *stack = (int *)malloc(sizeof(int) * (size_t)(nstates + 1)), sp = 0, next = 1, k = 0, err = 0;
+    const uint8_t *p = r->p, *end = r->end;
+    if (!stack) { r->err = 1; return -1; }
     stack[sp++] = 0;
-    while (sp > 0 && !r->err) {
-        int cur = stack[sp - 1], b = rd_u8(r), idx = 0, last = 0, fin = 0;
+    while (sp > 0 && !err) {
+        int cur = stack[sp - 1], b, idx = 0, last = 0, fin = 0;
+        if (p >= end) { err = 1; break; }
+        b = *p++;
         if (b & 0x40) {
             idx = b & 0xf;
             last = b & 0x20;
             fin = b & 0x10;
-            while ((b & 0x80) && !r->err) {
-                b = rd_u8(r);
+            while (b & 0x80) {
+                if (p >= end) { err = 1; break; }
+                b = *p++;
                 idx = (idx << 7) | (b & 0x7f);
             }
+            if (err) break;
         }
-        if (k >= narcs || r->p >= r->end) { r->err = 1; break; }
+        if (k >= narcs || p >= end) { err = 1; break; }
         src[k] = (uint32_t)cur;
         lab[k] = (uint16_t)idx;
-        if (!(*r->p & 0x40)) {
-            int32_t t = rd_var(r);
+        first[cur + 2]++;
+        if (!(*p & 0x40)) {
+            int b2, neg;
+            uint32_t v;
+            if (p >= end) { err = 1; break; }
+            b2 = *p++;
+            neg = b2 & 0x40;
+            v = (uint32_t)(b2 & 0x3f);
+            while (b2 & 0x80) {
+                if (p >= end) { err = 1; break; }
+                b2 = *p++;
+                v = (v << 7) | (uint32_t)(b2 & 0x7f);
+            }
+            if (err) break;
+            if (neg) v = 0u - v;
+            int32_t t = (int32_t)v;
             if (last) sp--;
             if (t == next) next++;
-            if (t < 0 || t >= nstates) { r->err = 1; break; }
+            if (t < 0 || t >= nstates) { err = 1; break; }
             tgt[k] = (uint32_t)t;
         } else {
             if (last) sp--;
-            if (next >= nstates) { r->err = 1; break; }
+            if (next >= nstates) { err = 1; break; }
             tgt[k] = (uint32_t)next;
             stack[sp++] = next++;
         }
@@ -254,7 +274,9 @@ static int read_arcs(pm_rd *r, int nstates, int narcs, uint32_t *src, uint16_t *
         k++;
     }
     free(stack);
-    return r->err ? -1 : k;
+    r->p = p;
+    if (err) r->err = 1;
+    return err ? -1 : k;
 }
 
 static uint32_t be(const uint8_t *p, int n)
@@ -370,14 +392,18 @@ zf1_pm *zf1_pm_load(const uint8_t *blob, size_t size)
     if (!r.err) {
         pm->nstates = nstates;
         pm->final = (uint8_t *)calloc((size_t)nstates, 1);
+        pm->first = (uint32_t *)calloc((size_t)nstates + 2, sizeof(uint32_t));
         src = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(narcs + 1));
         pm->alabel = (uint16_t *)malloc(sizeof(uint16_t) * (size_t)(narcs + 1));
         pm->atarget = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(narcs + 1));
-        k = read_arcs(&r, nstates, narcs, src, pm->alabel, pm->atarget, pm->final);
-        if (k != narcs) r.err = 1;
-        if (flags & 0x100) pm->final[0] = 1;
-        for (i = 0; i < narcs && !r.err; i++)
-            if (pm->alabel[i] >= nl) r.err = 1;
+        if (!pm->final || !pm->first || !src || !pm->alabel || !pm->atarget) r.err = 1;
+        else {
+            k = read_arcs(&r, nstates, narcs, src, pm->alabel, pm->atarget, pm->final, pm->first);
+            if (k != narcs) r.err = 1;
+            if (flags & 0x100) pm->final[0] = 1;
+            for (i = 0; i < narcs && !r.err; i++)
+                if (pm->alabel[i] >= nl) r.err = 1;
+        }
     }
     if (!r.err) {
         /* byte count check (the count includes the varint itself), then CSR by source state (stable) */
@@ -385,8 +411,8 @@ zf1_pm *zf1_pm_load(const uint8_t *blob, size_t size)
         uint32_t *t2 = (uint32_t *)malloc(sizeof(uint32_t) * (size_t)(narcs + 1));
         int32_t chk = rd_var(&r);
         if (chk != (int32_t)(r.p - r.base)) r.err = 1;
-        pm->first = (uint32_t *)calloc((size_t)nstates + 2, sizeof(uint32_t));
-        for (i = 0; i < narcs; i++) pm->first[src[i] + 2]++;
+        if (!l2 || !t2) { free(l2); free(t2); r.err = 1; }
+        else {
         for (i = 0; i < nstates; i++) pm->first[i + 2] += pm->first[i + 1];
         for (i = 0; i < narcs; i++) {
             uint32_t d = pm->first[src[i] + 1]++;
@@ -397,6 +423,7 @@ zf1_pm *zf1_pm_load(const uint8_t *blob, size_t size)
         free(pm->atarget);
         pm->alabel = l2;
         pm->atarget = t2;
+        }
     }
     free(src);
     free(sy);
