@@ -58,6 +58,7 @@ typedef struct {
     uint8_t *file; long size; size_t maplen;
     int in, out, nlayers;
     EvaLayer *L;
+    struct EvaPool *pool; /* persistent feed-forward worker pool, one per engine */
 } EvaNet;
 
 /* Read a whole data file: mapped read-only on Apple / Unix systems (like zf1_dat.c), else malloc'ed.

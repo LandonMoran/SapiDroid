@@ -30,6 +30,9 @@
 #include <arm_neon.h>
 #define EVA_HAVE_NEON 1
 #endif
+#if defined(EVA_HAVE_NEON) && defined(__aarch64__)
+#define EVA_HAVE_NEON_A64 1
+#endif
 
 uint8_t *eva_map_file(const char *path, long *size, size_t *maplen) {
     FILE *f = fopen(path, "rb");
@@ -296,6 +299,193 @@ static float lin16_quantize_avx2(const EvaLin *L, const float *x, int16_t *q16) 
 }
 #endif
 
+#if defined(EVA_HAVE_NEON_A64)
+static inline int eva_neon_any_u32(uint32x4_t v) {
+#if defined(__aarch64__)
+    return vmaxvq_u32(v) != 0;
+#else
+    return vgetq_lane_u32(v, 0) | vgetq_lane_u32(v, 1) | vgetq_lane_u32(v, 2) | vgetq_lane_u32(v, 3);
+#endif
+}
+static inline uint32_t eva_neon_hsum_u32(int32x4_t a) {
+#if defined(__aarch64__)
+    return (uint32_t)vaddvq_s32(a);
+#else
+    uint32x4_t u = vreinterpretq_u32_s32(a);
+    return vgetq_lane_u32(u, 0) + vgetq_lane_u32(u, 1) + vgetq_lane_u32(u, 2) + vgetq_lane_u32(u, 3);
+#endif
+}
+static inline void quant_minmax_neon(const float *x, int n, float *out_mx, float *out_mn) {
+    float mx, mn;
+    int i = 0;
+    if (n >= 4) {
+        float32x4_t vmax = vld1q_f32(x), vmin = vmax;
+        i = 4;
+        for (; i + 3 < n; i += 4) {
+            float32x4_t v = vld1q_f32(x + i);
+            vmax = vbslq_f32(vcgeq_f32(v, vmax), v, vmax);
+            vmin = vbslq_f32(vcgeq_f32(vmin, v), v, vmin);
+        }
+        float tmax[4], tmin[4];
+        vst1q_f32(tmax, vmax); vst1q_f32(tmin, vmin);
+        mx = tmax[0]; mn = tmin[0];
+        for (int k = 1; k < 4; k++) { if (mx <= tmax[k]) mx = tmax[k]; if (tmin[k] <= mn) mn = tmin[k]; }
+    } else {
+        mx = mn = x[0];
+        i = 1;
+    }
+    for (; i < n; i++) { if (mx <= x[i]) mx = x[i]; if (x[i] <= mn) mn = x[i]; }
+    *out_mx = mx; *out_mn = mn;
+}
+
+static float lin8_quantize_neon(const EvaLin *L, const float *x, int8_t *q, int16_t *q16) {
+    float mx, mn;
+    quant_minmax_neon(x, L->in, &mx, &mn);
+    float am = fabsf(mn);
+    float m = (mx > am) ? mx : am;
+    float range = m * 4.0f;
+    float inv = 127.5f / range;
+    float deq = range / 127.5f;
+    float32x4_t vinv = vdupq_n_f32(inv), vadd = vdupq_n_f32(128.5f);
+    int i = 0;
+    for (; i + 7 < L->in; i += 8) {
+        int32x4_t t0 = vcvtq_s32_f32(vaddq_f32(vmulq_f32(vinv, vld1q_f32(x + i)), vadd));
+        int32x4_t t1 = vcvtq_s32_f32(vaddq_f32(vmulq_f32(vinv, vld1q_f32(x + i + 4)), vadd));
+        t0 = vaddq_s32(t0, vdupq_n_s32(0x80));
+        t1 = vaddq_s32(t1, vdupq_n_s32(0x80));
+        t0 = vshrq_n_s32(vshlq_n_s32(t0, 24), 24);
+        t1 = vshrq_n_s32(vshlq_n_s32(t1, 24), 24);
+        int16x8_t p16 = vcombine_s16(vmovn_s32(t0), vmovn_s32(t1));
+        vst1q_s16(q16 + i, p16);
+        vst1_s8(q + i, vmovn_s16(p16));
+    }
+    for (; i < L->in; i++) {
+        float v = inv * x[i];
+        v = v + 128.5f;
+        int t = (int)v;
+        int8_t qv = (int8_t)(uint8_t)((unsigned)t + 0x80u);
+        q[i] = qv;
+        q16[i] = qv;
+    }
+    return deq;
+}
+
+static float lin16_quantize_neon(const EvaLin *L, const float *x, int16_t *q16) {
+    float mx, mn;
+    quant_minmax_neon(x, L->in, &mx, &mn);
+    float am = fabsf(mn);
+    if (mx <= am) mx = am;
+    float range = mx * 8.0f;
+    float inv = 32767.5f / range;
+    float32x4_t vinv = vdupq_n_f32(inv), vadd = vdupq_n_f32(32768.5f);
+    int i = 0;
+    for (; i + 7 < L->in; i += 8) {
+        int32x4_t t0 = vcvtq_s32_f32(vaddq_f32(vmulq_f32(vinv, vld1q_f32(x + i)), vadd));
+        int32x4_t t1 = vcvtq_s32_f32(vaddq_f32(vmulq_f32(vinv, vld1q_f32(x + i + 4)), vadd));
+        t0 = vsubq_s32(t0, vdupq_n_s32(0x8000));
+        t1 = vsubq_s32(t1, vdupq_n_s32(0x8000));
+        vst1q_s16(q16 + i, vcombine_s16(vmovn_s32(t0), vmovn_s32(t1)));
+    }
+    for (; i < L->in; i++) {
+        float v = x[i] * inv;
+        v = v + 32768.5f;
+        q16[i] = (int16_t)(uint16_t)((unsigned)(int)v - 0x8000u);
+    }
+    return range / 32767.5f;
+}
+
+/* Four int8 output rows sharing the quantised input row (16 columns per step group). */
+static void lin8_mv4_neon(const int16_t *restrict q16, const int8_t *restrict W, int stride, int inpad, int out,
+                          float *restrict y) {
+    int j = 0;
+    for (; j + 3 < out; j += 4) {
+        const int8_t *w0 = W + (size_t)j * stride, *w1 = w0 + stride, *w2 = w1 + stride, *w3 = w2 + stride;
+        int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+        int i = 0;
+        for (; i + 15 < inpad; i += 16) {
+            int16x8_t q0 = vld1q_s16(q16 + i), q1 = vld1q_s16(q16 + i + 8);
+            int16x4_t q0l = vget_low_s16(q0), q0h = vget_high_s16(q0), q1l = vget_low_s16(q1), q1h = vget_high_s16(q1);
+            int8x16_t wv = vld1q_s8(w0 + i);
+            int16x8_t wl = vmovl_s8(vget_low_s8(wv)), wh = vmovl_s8(vget_high_s8(wv));
+            a0 = vmlal_s16(a0, q0l, vget_low_s16(wl)); a0 = vmlal_s16(a0, q0h, vget_high_s16(wl));
+            a0 = vmlal_s16(a0, q1l, vget_low_s16(wh)); a0 = vmlal_s16(a0, q1h, vget_high_s16(wh));
+            wv = vld1q_s8(w1 + i);
+            wl = vmovl_s8(vget_low_s8(wv)); wh = vmovl_s8(vget_high_s8(wv));
+            a1 = vmlal_s16(a1, q0l, vget_low_s16(wl)); a1 = vmlal_s16(a1, q0h, vget_high_s16(wl));
+            a1 = vmlal_s16(a1, q1l, vget_low_s16(wh)); a1 = vmlal_s16(a1, q1h, vget_high_s16(wh));
+            wv = vld1q_s8(w2 + i);
+            wl = vmovl_s8(vget_low_s8(wv)); wh = vmovl_s8(vget_high_s8(wv));
+            a2 = vmlal_s16(a2, q0l, vget_low_s16(wl)); a2 = vmlal_s16(a2, q0h, vget_high_s16(wl));
+            a2 = vmlal_s16(a2, q1l, vget_low_s16(wh)); a2 = vmlal_s16(a2, q1h, vget_high_s16(wh));
+            wv = vld1q_s8(w3 + i);
+            wl = vmovl_s8(vget_low_s8(wv)); wh = vmovl_s8(vget_high_s8(wv));
+            a3 = vmlal_s16(a3, q0l, vget_low_s16(wl)); a3 = vmlal_s16(a3, q0h, vget_high_s16(wl));
+            a3 = vmlal_s16(a3, q1l, vget_low_s16(wh)); a3 = vmlal_s16(a3, q1h, vget_high_s16(wh));
+        }
+        int32_t s0 = (int32_t)eva_neon_hsum_u32(a0), s1 = (int32_t)eva_neon_hsum_u32(a1);
+        int32_t s2 = (int32_t)eva_neon_hsum_u32(a2), s3 = (int32_t)eva_neon_hsum_u32(a3);
+        for (; i < inpad; i++) {
+            s0 += (int32_t)q16[i] * (int32_t)w0[i]; s1 += (int32_t)q16[i] * (int32_t)w1[i];
+            s2 += (int32_t)q16[i] * (int32_t)w2[i]; s3 += (int32_t)q16[i] * (int32_t)w3[i];
+        }
+        y[j] = (float)s0; y[j + 1] = (float)s1; y[j + 2] = (float)s2; y[j + 3] = (float)s3;
+    }
+    for (; j < out; j++) {
+        const int8_t *w = W + (size_t)j * stride;
+        int32_t s = 0;
+        int i = 0;
+        int32x4_t a = vdupq_n_s32(0);
+        for (; i + 15 < inpad; i += 16) {
+            int16x8_t q0 = vld1q_s16(q16 + i), q1 = vld1q_s16(q16 + i + 8);
+            int8x16_t wv = vld1q_s8(w + i);
+            int16x8_t wl = vmovl_s8(vget_low_s8(wv)), wh = vmovl_s8(vget_high_s8(wv));
+            a = vmlal_s16(a, vget_low_s16(q0), vget_low_s16(wl)); a = vmlal_s16(a, vget_high_s16(q0), vget_high_s16(wl));
+            a = vmlal_s16(a, vget_low_s16(q1), vget_low_s16(wh)); a = vmlal_s16(a, vget_high_s16(q1), vget_high_s16(wh));
+        }
+        s = (int32_t)eva_neon_hsum_u32(a);
+        for (; i < inpad; i++) s += (int32_t)q16[i] * (int32_t)w[i];
+        y[j] = (float)s;
+    }
+}
+
+/* Four feed-forward rows share each weight row, using 8-column groups. */
+static void lin16_mv_batch_neon(const int16_t *restrict q, int qstride, const int16_t *restrict W,
+                                int stride_bytes, int in, int out, int nr, float *restrict y, int ystride) {
+    for (int j = 0; j < out; j++) {
+        const int16_t *w = (const int16_t *)((const uint8_t *)W + (size_t)j * (size_t)stride_bytes);
+        for (int b0 = 0; b0 < nr; b0 += 4) {
+            int ng = nr - b0 < 4 ? nr - b0 : 4;
+            const int16_t *qb = q + (size_t)b0 * (size_t)qstride;
+            const int16_t *q0 = qb, *q1 = ng > 1 ? qb + qstride : q0, *q2 = ng > 2 ? qb + 2 * (size_t)qstride : q0;
+            const int16_t *q3 = ng > 3 ? qb + 3 * (size_t)qstride : q0;
+            int32x4_t a0 = vdupq_n_s32(0), a1 = a0, a2 = a0, a3 = a0;
+            int i = 0;
+            for (; i + 7 < in; i += 8) {
+                int16x8_t wv = vld1q_s16(w + i);
+                int16x4_t wl = vget_low_s16(wv), wh = vget_high_s16(wv);
+                int16x8_t v0 = vld1q_s16(q0 + i);
+                a0 = vmlal_s16(a0, vget_low_s16(v0), wl); a0 = vmlal_s16(a0, vget_high_s16(v0), wh);
+                int16x8_t v1 = vld1q_s16(q1 + i);
+                a1 = vmlal_s16(a1, vget_low_s16(v1), wl); a1 = vmlal_s16(a1, vget_high_s16(v1), wh);
+                int16x8_t v2 = vld1q_s16(q2 + i);
+                a2 = vmlal_s16(a2, vget_low_s16(v2), wl); a2 = vmlal_s16(a2, vget_high_s16(v2), wh);
+                int16x8_t v3 = vld1q_s16(q3 + i);
+                a3 = vmlal_s16(a3, vget_low_s16(v3), wl); a3 = vmlal_s16(a3, vget_high_s16(v3), wh);
+            }
+            uint32_t s[4];
+            s[0] = eva_neon_hsum_u32(a0); s[1] = eva_neon_hsum_u32(a1);
+            s[2] = eva_neon_hsum_u32(a2); s[3] = eva_neon_hsum_u32(a3);
+            for (; i < in; i++) {
+                int32_t wv = w[i];
+                s[0] += (uint32_t)((int32_t)q0[i] * wv); s[1] += (uint32_t)((int32_t)q1[i] * wv);
+                s[2] += (uint32_t)((int32_t)q2[i] * wv); s[3] += (uint32_t)((int32_t)q3[i] * wv);
+            }
+            for (int k = 0; k < ng; k++) y[(size_t)(b0 + k) * (size_t)ystride + j] = (float)(int32_t)s[k];
+        }
+    }
+}
+#endif
+
 static int32_t dot8(const int8_t *restrict q, const int16_t *restrict q16, const int8_t *restrict w, int n) {
     int i = 0;
     int32_t s = 0;
@@ -373,6 +563,11 @@ static void lin8_fwd(const EvaLin *L, const float *x, float *y) {
         deq = lin8_quantize_avx2(L, x, L->q, q16);
     } else
 #endif
+#if defined(EVA_HAVE_NEON_A64)
+    {
+        deq = lin8_quantize_neon(L, x, L->q, q16);
+    }
+#else
     {
         float mx = x[0], mn = x[0];
         for (int i = 1; i < L->in; i++) { mx = sse_max(mx, x[i]); mn = sse_min(mn, x[i]); }
@@ -390,15 +585,22 @@ static void lin8_fwd(const EvaLin *L, const float *x, float *y) {
             q16[i] = qv;
         }
     }
+#endif
 #if defined(EVA_HAVE_AVX2)
     if (have_avx2()) {
         lin8_mv4_avx2(q16, L->W, L->stride, L->inpad, L->out, y);
     } else
 #endif
+#if defined(EVA_HAVE_NEON_A64)
+    {
+        lin8_mv4_neon(q16, L->W, L->stride, L->inpad, L->out, y);
+    }
+#else
     for (int j = 0; j < L->out; j++) {
         const int8_t *w = L->W + (size_t)j * L->stride;
         y[j] = (float)dot8(L->q, q16, w, L->inpad);
     }
+#endif
     for (int j = 0; j < L->out; j++) {
         float v = L->rowscale[2 * j] * y[j];
         v = deq * v;
@@ -413,18 +615,9 @@ static void lin8_fwd(const EvaLin *L, const float *x, float *y) {
  *   FUN_1801358f4: q[i] = (int16)((int)(x[i]*inv + 32768.5) - 0x8000)
  *   y_j = (float)sum_i q[i]*W[j][i];  y_j = wdeq*y_j (wdeq = w*(1/32767.5), w = header +0x24);  y_j = deq*y_j;
  *   y_j = bias_j + y_j when the layer has a bias (+0x42) */
+static float lin16_quantize_row(const EvaLin *L, const float *x, int16_t *q16);
 static void lin16_fwd(const EvaLin *L, const float *x, float *y) {
-    float mx = x[0], mn = x[0];
-    for (int i = 1; i < L->in; i++) { if (mx <= x[i]) mx = x[i]; if (x[i] <= mn) mn = x[i]; }
-    float am = fabsf(mn);
-    if (mx <= am) mx = am;
-    float range = mx * 8.0f;
-    float inv = 32767.5f / range, deq = range / 32767.5f;
-    for (int i = 0; i < L->in; i++) {
-        float v = x[i] * inv;
-        v = v + 32768.5f;
-        L->q16[i] = (int16_t)(uint16_t)((unsigned)(int)v - 0x8000u);
-    }
+    float deq = lin16_quantize_row(L, x, L->q16);
 #if defined(EVA_HAVE_AVX2)
     if (have_avx2()) {
         for (int j = 0; j < L->out; j++) {
@@ -459,6 +652,8 @@ static void lin_fwd(const EvaLin *L, const float *x, float *y) {
 static float lin16_quantize_row(const EvaLin *L, const float *x, int16_t *q16) {
 #if defined(EVA_HAVE_AVX2)
     if (have_avx2()) return lin16_quantize_avx2(L, x, q16);
+#elif defined(EVA_HAVE_NEON_A64)
+    return lin16_quantize_neon(L, x, q16);
 #endif
     float mx = x[0], mn = x[0];
     for (int i = 1; i < L->in; i++) { if (mx <= x[i]) mx = x[i]; if (x[i] <= mn) mn = x[i]; }
@@ -545,6 +740,11 @@ static void lin16_batch_fwd(const EvaLin *L, const float *x, int xstride, int nr
         lin16_mv_batch_avx2(q, qstride, L->W16, L->stride, L->in, L->out, nr, y, ystride);
     } else
 #endif
+#if defined(EVA_HAVE_NEON_A64)
+    {
+        lin16_mv_batch_neon(q, qstride, L->W16, L->stride, L->in, L->out, nr, y, ystride);
+    }
+#else
     {
         for (int j = 0; j < L->out; j++) {
             const int16_t *w = (const int16_t *)((const uint8_t *)L->W16 + (size_t)j * (size_t)L->stride);
@@ -554,6 +754,7 @@ static void lin16_batch_fwd(const EvaLin *L, const float *x, int xstride, int nr
             }
         }
     }
+#endif
     /* Same per-element order as lin16_fwd: wdeq, then deq, then bias. */
     for (int b = 0; b < nr; b++) {
         float *yr = y + (size_t)b * (size_t)ystride;
@@ -700,7 +901,10 @@ static void eva_tanhf_avx2_to(float *dst, const float *src, int n) {
     }
     for (; i < n; i++) dst[i] = tanhf(src[i]);
 }
+#endif
 static float sigm(float x) { float e = expf(-x); return 1.0f / (e + 1.0f); }
+
+
 /* Exact glibc 2.39 expf (flt-32, table + double polynomial), vectorized 8-wide. */
 static const uint64_t EVA_EXPF_TAB[32] = {
     0x3ff0000000000000ull, 0x3fefd9b0d3158574ull, 0x3fefb5586cf9890full, 0x3fef9301d0125b51ull,
@@ -713,6 +917,7 @@ static const uint64_t EVA_EXPF_TAB[32] = {
     0x3fef5818dcfba487ull, 0x3fef7c97337b9b5full, 0x3fefa4afa2a490daull, 0x3fefd0765b6e4540ull
 };
 
+#if defined(EVA_HAVE_AVX2)
 __attribute__((target("avx2")))
 static inline __m256d eva_expf4_avx2(__m256d xd) {
     const __m256d invln2n = _mm256_set1_pd(0x1.71547652b82fep+5);
@@ -772,9 +977,180 @@ static void eva_sigmf_avx2(float *y, int n) {
 }
 #endif
 
+#if defined(EVA_HAVE_NEON_A64)
+static inline float32x4_t eva_f32_bits(uint32_t u) { return vreinterpretq_f32_u32(vdupq_n_u32(u)); }
+static inline int32x4_t eva_s32_bits(int32_t i) { return vdupq_n_s32(i); }
+/* Exact glibc 2.39 tanhf (flt-32) fast path, 4-wide.  All operations are per-lane IEEE or integer. */
+static int eva_tanh4_neon(float32x4_t x, float32x4_t *out)
+{
+    const uint32x4_t signu = vdupq_n_u32(0x80000000u);
+    const uint32x4_t xb = vreinterpretq_u32_f32(x);
+    const uint32x4_t axb = vandq_u32(xb, vdupq_n_u32(0x7fffffffu));
+    const int32x4_t ix = vreinterpretq_s32_u32(axb);
+    const uint32x4_t lo_bad = vcgtq_s32(vdupq_n_s32(0x24000000), ix);
+    const uint32x4_t hi_bad = vcgtq_s32(ix, vdupq_n_s32(0x41afffff));
+    if (eva_neon_any_u32(vorrq_u32(lo_bad, hi_bad))) return 0;
+
+    const uint32x4_t ge1_i = vcgtq_s32(ix, vdupq_n_s32(0x3f7fffff));
+    const uint32x4_t ge1_u = ge1_i;
+    const float32x4_t two = vdupq_n_f32(2.0f), one = vdupq_n_f32(1.0f), half = vdupq_n_f32(0.5f);
+    const float32x4_t ax = vreinterpretq_f32_u32(axb);
+    float32x4_t arg = vmulq_f32(two, ax);
+    arg = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(arg), vbicq_u32(signu, ge1_u)));
+
+    const uint32x4_t argb = vreinterpretq_u32_f32(arg);
+    const int32x4_t hx = vreinterpretq_s32_u32(vandq_u32(argb, vdupq_n_u32(0x7fffffffu)));
+    if (eva_neon_any_u32(vcgtq_s32(vdupq_n_s32(0x33000000), hx))) return 0;
+    const int32x4_t xsb = vreinterpretq_s32_u32(vandq_u32(argb, signu));
+    const uint32x4_t neg_i = vceqq_s32(xsb, eva_s32_bits((int32_t)0x80000000u));
+    const uint32x4_t neg_u = neg_i;
+
+    const uint32x4_t gt_i = vcgtq_s32(hx, vdupq_n_s32(0x3eb17218));
+    const uint32x4_t lt_i = vcgtq_s32(vdupq_n_s32(0x3f851592), hx);
+    const uint32x4_t isA_i = vandq_u32(gt_i, lt_i);
+    const uint32x4_t gt_u = gt_i, isA_u = isA_i;
+
+    const float32x4_t ln2hi = eva_f32_bits(0x3f317180u), ln2lo = eva_f32_bits(0x3717f7d1u), invln2 = eva_f32_bits(0x3fb8aa3bu);
+
+    const float32x4_t a_hi = vbslq_f32(neg_u, vaddq_f32(arg, ln2hi), vsubq_f32(arg, ln2hi));
+    const float32x4_t a_lo = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(ln2lo), vandq_u32(neg_u, signu)));
+    const int32x4_t a_k = vbslq_s32(neg_u, eva_s32_bits(-1), eva_s32_bits(1));
+
+    const float32x4_t kf = vaddq_f32(vmulq_f32(invln2, arg), vbslq_f32(neg_u, vnegq_f32(half), half));
+    const int32x4_t b_k = vcvtq_s32_f32(kf);
+    const float32x4_t b_t = vcvtq_f32_s32(b_k);
+    const float32x4_t b_hi = vsubq_f32(arg, vmulq_f32(b_t, ln2hi));
+    const float32x4_t b_lo = vmulq_f32(b_t, ln2lo);
+
+    const float32x4_t hi = vbslq_f32(gt_u, vbslq_f32(isA_u, a_hi, b_hi), arg);
+    const float32x4_t lo = vbslq_f32(gt_u, vbslq_f32(isA_u, a_lo, b_lo), vdupq_n_f32(0.0f));
+    const int32x4_t k = vbslq_s32(gt_u, vbslq_s32(isA_u, a_k, b_k), eva_s32_bits(0));
+    const float32x4_t xred = vbslq_f32(gt_u, vsubq_f32(hi, lo), arg);
+    const float32x4_t c = vbslq_f32(gt_u, vsubq_f32(vsubq_f32(hi, xred), lo), vdupq_n_f32(0.0f));
+
+    const float32x4_t hfx = vmulq_f32(half, xred);
+    const float32x4_t hxs = vmulq_f32(xred, hfx);
+    const float32x4_t q1 = eva_f32_bits(0xbd088889u), q2 = eva_f32_bits(0x3ad00d01u);
+    const float32x4_t q3 = eva_f32_bits(0xb8a670cdu), q4 = eva_f32_bits(0x36867e54u), q5 = eva_f32_bits(0xb457edbbu);
+    const float32x4_t r1 = vaddq_f32(one, vmulq_f32(hxs, vaddq_f32(q1, vmulq_f32(hxs,
+        vaddq_f32(q2, vmulq_f32(hxs, vaddq_f32(q3, vmulq_f32(hxs,
+        vaddq_f32(q4, vmulq_f32(hxs, q5))))))))));
+    const float32x4_t three = vdupq_n_f32(3.0f), six = vdupq_n_f32(6.0f);
+    const float32x4_t t2 = vsubq_f32(three, vmulq_f32(r1, hfx));
+    const float32x4_t e = vmulq_f32(hxs, vdivq_f32(vsubq_f32(r1, t2), vsubq_f32(six, vmulq_f32(xred, t2))));
+    const float32x4_t res_k0 = vsubq_f32(xred, vsubq_f32(vmulq_f32(xred, e), hxs));
+    float32x4_t e2 = vsubq_f32(vmulq_f32(xred, vsubq_f32(e, c)), c);
+    e2 = vsubq_f32(e2, hxs);
+
+    const float32x4_t res_m1 = vsubq_f32(vmulq_f32(half, vsubq_f32(xred, e2)), half);
+    const float32x4_t p1_a = vsubq_f32(vdupq_n_f32(0.0f), vmulq_f32(two, vsubq_f32(e2, vaddq_f32(xred, half))));
+    const float32x4_t p1_b = vaddq_f32(one, vmulq_f32(two, vsubq_f32(xred, e2)));
+    const uint32x4_t m_lt = vcltq_f32(xred, vdupq_n_f32(-0.25f));
+    const float32x4_t res_p1 = vbslq_f32(m_lt, p1_a, p1_b);
+
+    const int32x4_t k_top = vshlq_n_s32(k, 23);
+    const float32x4_t ybig = vsubq_f32(one, vsubq_f32(e2, xred));
+    const float32x4_t res_big = vsubq_f32(vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(ybig), k_top)), one);
+
+    const uint32x4_t m_lt23 = vcgtq_s32(vdupq_n_s32(23), k);
+    const uint32x4_t m_kpos = vandq_u32(vcgtq_s32(k, vdupq_n_s32(1)), vcgtq_s32(vdupq_n_s32(57), k));
+    const uint32x4_t tbits_u = vsubq_u32(vdupq_n_u32(0x3f800000u), vshlq_u32(vdupq_n_u32(0x1000000u), vnegq_s32(k)));
+    const float32x4_t ylt = vsubq_f32(vreinterpretq_f32_u32(tbits_u), vsubq_f32(e2, xred));
+    const float32x4_t res_lt = vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(ylt), k_top));
+    const int32x4_t tgbits = vshlq_n_s32(vsubq_s32(vdupq_n_s32(0x7f), k), 23);
+    const float32x4_t yge = vaddq_f32(vsubq_f32(xred, vaddq_f32(e2, vreinterpretq_f32_s32(tgbits))), one);
+    const float32x4_t res_ge = vreinterpretq_f32_s32(vaddq_s32(vreinterpretq_s32_f32(yge), k_top));
+    const float32x4_t res_kpos = vbslq_f32(m_lt23, res_lt, res_ge);
+
+    const uint32x4_t m_km1 = vceqq_s32(k, eva_s32_bits(-1));
+    const uint32x4_t m_kp1 = vceqq_s32(k, eva_s32_bits(1));
+    const uint32x4_t m_kbig = vorrq_u32(vcgtq_s32(eva_s32_bits(-1), k), vcgtq_s32(k, eva_s32_bits(56)));
+    float32x4_t res = res_k0;
+    res = vbslq_f32(m_km1, res_m1, res);
+    res = vbslq_f32(m_kp1, res_p1, res);
+    res = vbslq_f32(m_kbig, res_big, res);
+    res = vbslq_f32(m_kpos, res_kpos, res);
+
+    const float32x4_t denom = vaddq_f32(res, two);
+    const float32x4_t z_ge = vsubq_f32(one, vdivq_f32(two, denom));
+    const float32x4_t z_lt = vdivq_f32(vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(res), signu)), denom);
+    float32x4_t z = vbslq_f32(ge1_u, z_ge, z_lt);
+    z = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(z), vandq_u32(xb, signu)));
+    *out = z;
+    return 1;
+}
+
+static void eva_tanhf_neon_to(float *dst, const float *src, int n)
+{
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        float32x4_t xv = vld1q_f32(src + i), r;
+        if (eva_tanh4_neon(xv, &r)) vst1q_f32(dst + i, r);
+        else { for (int k = 0; k < 4; k++) dst[i + k] = tanhf(src[i + k]); }
+    }
+    for (; i < n; i++) dst[i] = tanhf(src[i]);
+}
+#endif
+
+#if defined(EVA_HAVE_NEON_A64) && defined(__aarch64__)
+static inline float64x2_t eva_expf2_neon(float64x2_t xd)
+{
+    const float64x2_t invln2n = vdupq_n_f64(0x1.71547652b82fep+5);
+    const float64x2_t shift = vdupq_n_f64(0x1.8p+52);
+    const float64x2_t c0 = vdupq_n_f64(0x1.c6af84b912394p-20);
+    const float64x2_t c1 = vdupq_n_f64(0x1.ebfce50fac4f3p-13);
+    const float64x2_t c2 = vdupq_n_f64(0x1.62e42ff0c52d6p-6);
+    const float64x2_t one = vdupq_n_f64(1.0);
+    float64x2_t z = vmulq_f64(invln2n, xd);
+    float64x2_t kdraw = vaddq_f64(z, shift);
+    uint64x2_t ki64 = vreinterpretq_u64_f64(kdraw);
+    float64x2_t kd = vsubq_f64(kdraw, shift);
+    float64x2_t r = vsubq_f64(z, kd);
+    uint64_t k[2];
+    vst1q_u64(k, ki64);
+    uint64_t tb[2] = { EVA_EXPF_TAB[k[0] & 31u] + (k[0] << 47), EVA_EXPF_TAB[k[1] & 31u] + (k[1] << 47) };
+    float64x2_t s = vreinterpretq_f64_u64(vld1q_u64(tb));
+    float64x2_t zz = vaddq_f64(vmulq_f64(c0, r), c1);
+    float64x2_t r2 = vmulq_f64(r, r);
+    float64x2_t y = vaddq_f64(vmulq_f64(c2, r), one);
+    y = vaddq_f64(vmulq_f64(zz, r2), y);
+    return vmulq_f64(y, s);
+}
+
+static inline int eva_expf4_neon(float32x4_t xf, float32x4_t *out)
+{
+    uint32x4_t ix = vreinterpretq_u32_f32(xf);
+    uint32x4_t abstop = vandq_u32(vshrq_n_u32(ix, 20), vdupq_n_u32(0x7ff));
+    if (eva_neon_any_u32(vcgtq_u32(abstop, vdupq_n_u32(0x42a)))) return 0;
+    float64x2_t lo = vcvt_f64_f32(vget_low_f32(xf));
+    float64x2_t hi = vcvt_f64_f32(vget_high_f32(xf));
+    *out = vcombine_f32(vcvt_f32_f64(eva_expf2_neon(lo)), vcvt_f32_f64(eva_expf2_neon(hi)));
+    return 1;
+}
+
+static void eva_sigmf_neon(float *y, int n)
+{
+    const uint32x4_t signu = vdupq_n_u32(0x80000000u);
+    const float32x4_t one = vdupq_n_f32(1.0f);
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        float32x4_t x = vld1q_f32(y + i), e;
+        float32x4_t nx = vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(x), signu));
+        if (eva_expf4_neon(nx, &e)) {
+            vst1q_f32(y + i, vdivq_f32(one, vaddq_f32(e, one)));
+        } else {
+            for (int k = 0; k < 4; k++) y[i + k] = sigm(y[i + k]);
+        }
+    }
+    for (; i < n; i++) y[i] = sigm(y[i]);
+}
+#endif
+
 static void tanh_fwd_to(float *dst, const float *src, int n) {
 #if defined(EVA_HAVE_AVX2)
     if (have_avx2()) { eva_tanhf_avx2_to(dst, src, n); return; }
+#elif defined(EVA_HAVE_NEON_A64)
+    eva_tanhf_neon_to(dst, src, n); return;
 #endif
     for (int i = 0; i < n; i++) dst[i] = tanhf(src[i]);
 }
@@ -786,25 +1162,49 @@ static void tanh_fwd(float *y, int n) {
 /* Independent elementwise gate arithmetic (same per-element rounding as the scalar loops). */
 static void prep_arr(float *restrict dst, const float *restrict g, const float *restrict c,
                      const float *restrict peep, int n) {
+#if defined(EVA_HAVE_NEON_A64)
+    int j = 0;
+    for (; j + 3 < n; j += 4) vst1q_f32(dst + j, vaddq_f32(vld1q_f32(g + j), vmulq_f32(vld1q_f32(c + j), vld1q_f32(peep + j))));
+    for (; j < n; j++) dst[j] = g[j] + c[j] * peep[j];
+#else
     for (int j = 0; j < n; j++) dst[j] = g[j] + c[j] * peep[j];
+#endif
 }
 
 static void cell_update(float *restrict cnew, const float *restrict fg, const float *restrict c,
                         const float *restrict ig, const float *restrict t, int n) {
+#if defined(EVA_HAVE_NEON_A64)
+    int j = 0;
+    for (; j + 3 < n; j += 4) {
+        float32x4_t a = vmulq_f32(vld1q_f32(fg + j), vld1q_f32(c + j));
+        float32x4_t b = vmulq_f32(vld1q_f32(ig + j), vld1q_f32(t + j));
+        vst1q_f32(cnew + j, vaddq_f32(a, b));
+    }
+    for (; j < n; j++) { float a = fg[j] * c[j]; float b = ig[j] * t[j]; cnew[j] = a + b; }
+#else
     for (int j = 0; j < n; j++) {
         float a = fg[j] * c[j];
         float b = ig[j] * t[j];
         cnew[j] = a + b;
     }
+#endif
 }
 
 static void gate_mul(float *restrict dst, const float *restrict a, const float *restrict b, int n) {
+#if defined(EVA_HAVE_NEON_A64)
+    int j = 0;
+    for (; j + 3 < n; j += 4) vst1q_f32(dst + j, vmulq_f32(vld1q_f32(a + j), vld1q_f32(b + j)));
+    for (; j < n; j++) dst[j] = a[j] * b[j];
+#else
     for (int j = 0; j < n; j++) dst[j] = a[j] * b[j];
+#endif
 }
 
 static void sigm_fwd(float *y, int n) {
 #if defined(EVA_HAVE_AVX2)
     if (have_avx2()) { eva_sigmf_avx2(y, n); return; }
+#elif defined(EVA_HAVE_NEON_A64) && defined(__aarch64__)
+    eva_sigmf_neon(y, n); return;
 #endif
     for (int i = 0; i < n; i++) y[i] = sigm(y[i]);
 }
@@ -900,6 +1300,10 @@ static void lstm_fwd(EvaLayer *l, const float *x) {
     memcpy(l->h, l->y, sizeof(float) * (size_t)l->out);
 }
 
+#if defined(EVA_THREADS)
+static struct EvaPool *eva_pool_get(EvaNet *n);
+#endif
+
 /* ---- file ---- */
 
 /* TDAT (FUN_180124b18, FUN_1801249e4 / FUN_180124854 version 3):
@@ -924,6 +1328,10 @@ EvaNet *eva_net_load(const char *path, char *err, int errlen) {
         if (r) { snprintf(err, errlen, "layer %d (type %#x) unsupported", i, type); eva_net_free(n); return NULL; }
     }
     eva_net_reset(n);
+#if defined(EVA_THREADS)
+    /* Create the feed-forward worker pool once per engine, not inside the first utterance. */
+    if (eva_net_is_feedforward(n)) (void)eva_pool_get(n);
+#endif
     return n;
 }
 
@@ -955,14 +1363,32 @@ static void net_forward_rows_one(EvaNet *n, const float *X, int rows, int xstrid
     }
 }
 
+/* Scratch buffers for one feed-forward range.  The per-net pool keeps them across utterances so the
+ * worker path does not allocate on every utterance; the non-pooled fallback passes NULL. */
+typedef struct {
+    float *A, *B;
+    int16_t *q;
+} EvaScratch;
+
+static int eva_scratch_ensure(EvaScratch *s, int row_stride, int qstride) {
+    if (!s->A) s->A = (float *)malloc(sizeof(float) * EVA_BATCH * (size_t)row_stride);
+    if (!s->B) s->B = (float *)malloc(sizeof(float) * EVA_BATCH * (size_t)row_stride);
+    if (!s->q) s->q = (int16_t *)malloc(sizeof(int16_t) * EVA_BATCH * (size_t)qstride);
+    return (s->A && s->B && s->q) ? 0 : -1;
+}
+static void eva_scratch_free(EvaScratch *s) {
+    free(s->A); free(s->B); free(s->q);
+    s->A = NULL; s->B = NULL; s->q = NULL;
+}
+
 /* Feed-forward range [start, end) with private scratch buffers; returns 0 on success, -1 on allocation failure. */
 static int net_forward_range_ff(EvaNet *n, const float *X, float *Y, int start, int end, int xstride, int ystride,
-                                int row_stride, int qstride) {
-    float *bufA = (float *)malloc(sizeof(float) * EVA_BATCH * (size_t)row_stride);
-    float *bufB = (float *)malloc(sizeof(float) * EVA_BATCH * (size_t)row_stride);
-    int16_t *q = (int16_t *)malloc(sizeof(int16_t) * EVA_BATCH * (size_t)qstride);
-    if (!bufA || !bufB || !q) { free(bufA); free(bufB); free(q); return -1; }
-    int rc = 0;
+                                int row_stride, int qstride, EvaScratch *scratch) {
+    EvaScratch local = { NULL, NULL, NULL };
+    EvaScratch *sc = scratch ? scratch : &local;
+    if (eva_scratch_ensure(sc, row_stride, qstride) != 0) { eva_scratch_free(sc); return -1; }
+    float *bufA = sc->A, *bufB = sc->B;
+    int16_t *q = sc->q;
     for (int s = start; s < end; s += EVA_BATCH) {
         int nr = end - s < EVA_BATCH ? end - s : EVA_BATCH;
         const float *cur = X + (size_t)s * (size_t)xstride;
@@ -981,8 +1407,8 @@ static int net_forward_range_ff(EvaNet *n, const float *X, float *Y, int start, 
             memcpy(Y + (size_t)(s + b) * (size_t)ystride, cur + (size_t)b * (size_t)curstride,
                    sizeof(float) * (size_t)n->out);
     }
-    free(bufA); free(bufB); free(q);
-    return rc;
+    if (!scratch) eva_scratch_free(&local);
+    return 0;
 }
 
 #if defined(EVA_THREADS)
@@ -993,13 +1419,90 @@ typedef struct {
     int start, end, xstride, ystride, row_stride, qstride, rc;
 } EvaBatchJob;
 
-static void *eva_batch_worker(void *arg) {
-    EvaBatchJob *j = (EvaBatchJob *)arg;
-    j->rc = net_forward_range_ff(j->n, j->X, j->Y, j->start, j->end, j->xstride, j->ystride, j->row_stride, j->qstride);
+#define EVA_POOL_MAX 3
+typedef struct {
+    struct EvaPool *pool;
+    int idx;
+    pthread_t thread;
+    int started;
+    EvaScratch scratch;
+} EvaPoolSlot;
+
+struct EvaPool {
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+    pthread_cond_t done;
+    int stop;
+    unsigned gen;
+    int pending;
+    int active;
+    int nthreads;
+    EvaScratch main_scratch;
+    EvaBatchJob jobs[EVA_POOL_MAX];
+    EvaPoolSlot slots[EVA_POOL_MAX];
+};
+
+static void *eva_pool_worker(void *arg) {
+    EvaPoolSlot *slot = (EvaPoolSlot *)arg;
+    struct EvaPool *p = slot->pool;
+    int idx = slot->idx;
+    unsigned seen = 0;
+    for (;;) {
+        pthread_mutex_lock(&p->mu);
+        while (!p->stop && (p->gen == seen || idx >= p->active)) pthread_cond_wait(&p->cv, &p->mu);
+        if (p->stop) { pthread_mutex_unlock(&p->mu); break; }
+        seen = p->gen;
+        EvaBatchJob j = p->jobs[idx];
+        pthread_mutex_unlock(&p->mu);
+        j.rc = net_forward_range_ff(j.n, j.X, j.Y, j.start, j.end, j.xstride, j.ystride, j.row_stride, j.qstride,
+                                    &slot->scratch);
+        pthread_mutex_lock(&p->mu);
+        p->jobs[idx].rc = j.rc;
+        if (--p->pending == 0) pthread_cond_signal(&p->done);
+        pthread_mutex_unlock(&p->mu);
+    }
     return NULL;
 }
-#endif
 
+static struct EvaPool *eva_pool_get(EvaNet *n) {
+    if (n->pool) return n->pool;
+    long online = sysconf(_SC_NPROCESSORS_ONLN);
+    int nworkers = online > 4 ? 3 : (online > 1 ? (int)online - 1 : 0);
+    struct EvaPool *p = (struct EvaPool *)calloc(1, sizeof *p);
+    if (!p) return NULL;
+    pthread_mutex_init(&p->mu, NULL);
+    pthread_cond_init(&p->cv, NULL);
+    pthread_cond_init(&p->done, NULL);
+    for (int i = 0; i < nworkers; i++) {
+        p->slots[i].pool = p;
+        p->slots[i].idx = i;
+        if (pthread_create(&p->slots[i].thread, NULL, eva_pool_worker, &p->slots[i]) != 0) break;
+        p->slots[i].started = 1;
+        p->nthreads++;
+    }
+    n->pool = p;
+    return p;
+}
+
+static void eva_pool_destroy(EvaNet *n) {
+    struct EvaPool *p = n->pool;
+    if (!p) return;
+    n->pool = NULL;
+    pthread_mutex_lock(&p->mu);
+    p->stop = 1;
+    pthread_cond_broadcast(&p->cv);
+    pthread_mutex_unlock(&p->mu);
+    for (int i = 0; i < p->nthreads; i++) {
+        if (p->slots[i].started) pthread_join(p->slots[i].thread, NULL);
+        eva_scratch_free(&p->slots[i].scratch);
+    }
+    eva_scratch_free(&p->main_scratch);
+    pthread_cond_destroy(&p->cv);
+    pthread_cond_destroy(&p->done);
+    pthread_mutex_destroy(&p->mu);
+    free(p);
+}
+#endif
 void eva_net_forward_batch(EvaNet *n, const float *X, int rows, int xstride, float *Y, int ystride) {
     if (rows <= 0) return;
     if (!n) return;
@@ -1023,40 +1526,53 @@ void eva_net_forward_batch(EvaNet *n, const float *X, int rows, int xstride, flo
     if (online > 1) ncpu = online > 4 ? 4 : (int)online;
     if (ncpu > rows / 16) ncpu = rows / 16;
     if (ncpu >= 2) {
-        pthread_t th[3];
-        EvaBatchJob jobs[4];
-        int made[4] = {0, 0, 0, 0};
-        for (int i = 0; i < ncpu; i++) {
-            jobs[i].n = n; jobs[i].X = X; jobs[i].Y = Y;
-            jobs[i].start = (int)((long)rows * i / ncpu);
-            jobs[i].end = (int)((long)rows * (i + 1) / ncpu);
-            jobs[i].xstride = xstride; jobs[i].ystride = ystride;
-            jobs[i].row_stride = row_stride; jobs[i].qstride = qstride; jobs[i].rc = 0;
-        }
-        for (int i = 1; i < ncpu; i++) made[i] = pthread_create(&th[i], NULL, eva_batch_worker, &jobs[i]) == 0;
-        jobs[0].rc = net_forward_range_ff(n, X, Y, jobs[0].start, jobs[0].end, xstride, ystride, row_stride, qstride);
-        int failed = jobs[0].rc != 0;
-        for (int i = 1; i < ncpu; i++) {
-            if (made[i]) {
-                pthread_join(th[i], NULL);
-                if (jobs[i].rc != 0) failed = 1;
-            } else {
-                jobs[i].rc = net_forward_range_ff(n, X, Y, jobs[i].start, jobs[i].end, xstride, ystride, row_stride, qstride);
-                if (jobs[i].rc != 0) failed = 1;
+        struct EvaPool *p = eva_pool_get(n);
+        int nw = p ? p->nthreads : 0;
+        if (nw > ncpu - 1) nw = ncpu - 1;
+        if (nw > 0) {
+            int parts = nw + 1;
+            EvaBatchJob j0;
+            j0.n = n; j0.X = X; j0.Y = Y;
+            j0.start = 0;
+            j0.end = (int)((long)rows / parts);
+            j0.xstride = xstride; j0.ystride = ystride;
+            j0.row_stride = row_stride; j0.qstride = qstride; j0.rc = 0;
+            pthread_mutex_lock(&p->mu);
+            for (int i = 0; i < nw; i++) {
+                EvaBatchJob *j = &p->jobs[i];
+                j->n = n; j->X = X; j->Y = Y;
+                j->start = (int)((long)rows * (i + 1) / parts);
+                j->end = (int)((long)rows * (i + 2) / parts);
+                j->xstride = xstride; j->ystride = ystride;
+                j->row_stride = row_stride; j->qstride = qstride; j->rc = 0;
             }
+            p->pending = nw;
+            p->active = nw;
+            p->gen++;
+            pthread_cond_broadcast(&p->cv);
+            pthread_mutex_unlock(&p->mu);
+            j0.rc = net_forward_range_ff(n, X, Y, j0.start, j0.end, xstride, ystride, row_stride, qstride,
+                                         &p->main_scratch);
+            int failed = j0.rc != 0;
+            pthread_mutex_lock(&p->mu);
+            while (p->pending > 0) pthread_cond_wait(&p->done, &p->mu);
+            for (int i = 0; i < nw; i++) if (p->jobs[i].rc != 0) failed = 1;
+            pthread_mutex_unlock(&p->mu);
+            if (!failed) return;
         }
-        if (!failed) return;
-        net_forward_rows_one(n, X, rows, xstride, Y, ystride);
-        return;
+        /* One CPU or pool unavailable: evaluate all rows on this thread. */
     }
 #endif
-    if (net_forward_range_ff(n, X, Y, 0, rows, xstride, ystride, row_stride, qstride) != 0)
+    if (net_forward_range_ff(n, X, Y, 0, rows, xstride, ystride, row_stride, qstride, NULL) != 0)
         net_forward_rows_one(n, X, rows, xstride, Y, ystride);
 }
 
 static void lin_free(EvaLin *L) { free(L->q); free(L->q16); }
 void eva_net_free(EvaNet *n) {
     if (!n) return;
+#if defined(EVA_THREADS)
+    eva_pool_destroy(n);
+#endif
     for (int i = 0; n->L && i < n->nlayers; i++) {
         EvaLayer *l = &n->L[i];
         lin_free(&l->lin); lin_free(&l->U); lin_free(&l->V); lin_free(&l->P);
