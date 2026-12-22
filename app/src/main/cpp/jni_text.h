@@ -5,6 +5,11 @@
 #include <stdint.h>
 #include <stdlib.h>
 
+static void jni_throw_oom(JNIEnv *env, const char *message) {
+    jclass oom = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
+    if (oom) (*env)->ThrowNew(env, oom, message);
+}
+
 /* JNI's modified UTF-8 represents supplementary characters as surrogate pairs;
  * the native frontends instead expect standard UTF-8. */
 static char *jni_text_utf8(JNIEnv *env, jstring text) {
@@ -13,15 +18,13 @@ static char *jni_text_utf8(JNIEnv *env, jstring text) {
     if (!chars) return NULL;
     if ((size_t)len > (SIZE_MAX - 1) / 3) {
         (*env)->ReleaseStringChars(env, text, chars);
-        jclass oom = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
-        if (oom) (*env)->ThrowNew(env, oom, "text is too long");
+        jni_throw_oom(env, "text is too long");
         return NULL;
     }
     char *out = malloc((size_t)len * 3 + 1);
     if (!out) {
         (*env)->ReleaseStringChars(env, text, chars);
-        jclass oom = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
-        if (oom) (*env)->ThrowNew(env, oom, "cannot encode speech text");
+        jni_throw_oom(env, "cannot encode speech text");
         return NULL;
     }
     size_t n = 0;

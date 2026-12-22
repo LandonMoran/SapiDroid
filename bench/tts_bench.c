@@ -9,13 +9,12 @@
  *
  * Voice data is not in the repository. Pass the folders holding it; they are never written.
  *
- *   TTS_BENCH_SAPI4_DIR  folder with msttssyn.dll + *.vce/*.cfg
+ *   TTS_BENCH_SAPI4_DIR  folder with msttssyn.dll and *.vce / *.cfg files
  *   TTS_BENCH_SAPI5_DIR  folder with Sam.spd ... r1033tts.LXA
  *   TTS_BENCH_ANNA_DIR   folder with M1033DSK.*
  *   TTS_BENCH_ONECORE_DIR folder with M1033<Voice>.* and MSTTSLocEnUS.dat
  *
- * Usage: tts_bench <engine> <voice> [text] [rounds]
- *   engine: sapi4 | sapi5 | anna | onecore
+ * Usage: tts_bench <voice> [text] [rounds] (the engine is fixed at compile time)
  *   voice:  sapi4 mode name ("Sam", "Mary in Hall"), sapi5 ("Sam"), anna ("Anna"),
  *           onecore ("David", "Zira", "Mark", "Eva", "Sarah", "Matilda", ...)
  */
@@ -29,7 +28,6 @@
 #include "sapi4tts.h"
 #elif defined(TTS_ENGINE_SAPI5)
 #include "sam_tts.h"
-#define ENGINE_API "app/src/main/cpp/sapi5/sam_tts.c"
 #elif defined(TTS_ENGINE_ANNA)
 #include "anna_tts.h"
 #else
@@ -46,7 +44,7 @@ static double now_s(void)
 typedef struct {
     double call_start, first_pcm, call_end;
     int saw_first;
-    long samples, first_block, blocks;
+    long samples, blocks;
     uint64_t digest;
     int calls;
 } run_t;
@@ -68,18 +66,20 @@ static int on_audio(const int16_t *pcm, size_t n, void *user)
     if (!r->saw_first) {
         r->saw_first = 1;
         r->first_pcm = now_s() - r->call_start;
-        r->first_block = (long)n;
     }
     r->digest = fnv(r->digest, pcm, n * sizeof(*pcm));
     r->samples += (long)n;
     r->blocks++;
     return 0;
 }
-static void on_event(const void *ev, void *user)
-{
-    (void)ev;
-    (void)user;
-}
+#define NOOP_EVENT(fn, type) static void fn(const type *ev, void *user) { (void)ev; (void)user; }
+#if defined(TTS_ENGINE_SAPI5)
+NOOP_EVENT(on_event, sam_event)
+#elif defined(TTS_ENGINE_ANNA)
+NOOP_EVENT(on_event, anna_event)
+#elif defined(TTS_ENGINE_ONECORE)
+NOOP_EVENT(on_event, zira_event)
+#endif
 
 static void sort_d(double *a, int n)
 {

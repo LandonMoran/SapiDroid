@@ -9,10 +9,6 @@
 #include <string.h>
 #include <time.h>
 
-#if defined(__ANDROID__)
-#include <android/log.h>
-#endif
-
 #include "prof.h"
 
 long long prof_now_ns(void)
@@ -25,7 +21,6 @@ long long prof_now_ns(void)
 #if defined(SAPIDROID_PROFILE)
 
 enum { PROF_MAX_ROWS = 48, PROF_NAME = 40 };
-#define PROF_TAG "SapiDroidProf"
 
 typedef struct {
     char name[PROF_NAME];
@@ -148,16 +143,6 @@ void prof_first_block(void)
     unlock_rows();
 }
 
-static void emit(const char *line)
-{
-#if defined(__ANDROID__)
-    __android_log_print(ANDROID_LOG_INFO, PROF_TAG, "%s", line);
-#else
-    printf("%s\n", line);
-    fflush(stdout);
-#endif
-}
-
 /* The one formatter: a ranked table as text, so logcat, the host tests and the exported file all
  * say the same thing. */
 static int render_table(char *buf, int cap, const char *tag)
@@ -213,12 +198,6 @@ int prof_table(char *buf, int cap, const char *tag)
     return render_table(buf, cap, tag);
 }
 
-void prof_dump(const char *tag)
-{
-    char all[8192];
-    if (render_table(all, (int)sizeof all, tag) > 0) emit(all);
-}
-
 void prof_reset(void)
 {
     lock_rows();
@@ -241,7 +220,6 @@ void prof_count_bytes(const char *name, long long bytes)
     (void)name;
     (void)bytes;
 }
-void prof_dump(const char *tag) { (void)tag; }
 int prof_table(char *buf, int cap, const char *tag)
 {
     (void)tag;
