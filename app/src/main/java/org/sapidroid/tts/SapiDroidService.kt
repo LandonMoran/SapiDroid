@@ -7,6 +7,7 @@ import android.speech.tts.TextToSpeech
 import android.speech.tts.TextToSpeechService
 import android.speech.tts.Voice
 import android.util.Log
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -42,7 +43,7 @@ class SapiDroidService : TextToSpeechService() {
     private val fallback by fallbackDelegate
     // A voice's output rate never changes, so remember it after the first
     // lookup and skip a binder round trip on every later utterance.
-    private val rateCache = java.util.concurrent.ConcurrentHashMap<String, Int>()
+    private val rateCache = ConcurrentHashMap<String, Int>()
 
     // ------------------------------------------------------------------
     // Lifecycle
@@ -167,7 +168,6 @@ class SapiDroidService : TextToSpeechService() {
             installedVoices().isEmpty() && !fallback.available() -> TextToSpeech.LANG_MISSING_DATA
             country.equals("US", ignoreCase = true) || country.equals("USA", ignoreCase = true) ->
                 TextToSpeech.LANG_COUNTRY_AVAILABLE
-            country.isNullOrEmpty() -> TextToSpeech.LANG_AVAILABLE
             else -> TextToSpeech.LANG_AVAILABLE
         }
 

@@ -4,9 +4,6 @@ import android.content.Context
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
-import java.net.URL
-import java.util.zip.ZipFile
 
 /**
  * Fetches voice data that Microsoft shipped in an installer and unpacks it into
@@ -15,7 +12,7 @@ import java.util.zip.ZipFile
  */
 object VoiceDataInstaller {
 
-    private const val TAG = "SapiDroidData"
+    private const val TAG = DATA_TAG
 
     /** Microsoft Speech SDK 5.1, as archived by the Internet Archive. */
     const val SAPI5_URL =
@@ -78,7 +75,7 @@ object VoiceDataInstaller {
                 }
             } else if (!exe.exists() || exe.length() < 60_000_000L) {
                 progress("Downloading Microsoft's Speech SDK 5.1 from archive.org…")
-                download(SAPI5_URL, exe, SAPI5_BYTES) { done, total ->
+                downloadResumable(SAPI5_URL, exe, SAPI5_BYTES, 60_000, "download") { done, total ->
                     val pct = if (total > 0) (done * 100 / total) else 0
                     progress("Downloading from archive.org: $pct%")
                 }
@@ -133,7 +130,7 @@ object VoiceDataInstaller {
             }
             dest.delete()
             progress("Downloading $name from GitHub…")
-            download(SAPI4_BASE + name, dest, size) { done, _ ->
+            downloadResumable(SAPI4_BASE + name, dest, size, 60_000, "download") { done, _ ->
                 val pct = ((doneBytes + done) * 100 / SAPI4_BYTES).toInt()
                 progress("Downloading from GitHub: $pct%")
             }
@@ -236,58 +233,6 @@ object VoiceDataInstaller {
             lower.contains("ltts1033.lxa") -> "LTTS1033.LXA"
             lower.contains("r1033tts.lxa") -> "r1033tts.LXA"
             else -> null
-        }
-    }
-
-    /**
-     * Downloads to [dest], resuming a partial file, and fails unless the whole
-     * expected size arrived. archive.org ends long transfers now and then, so
-     * a partial file is kept and picked up again rather than thrown away.
-     */
-    private fun download(url: String, dest: File, expected: Long, progress: (Long, Long) -> Unit) {
-        var attempt = 0
-        while (dest.length() < expected) {
-            if (attempt++ >= 4) {
-                throw java.io.IOException(
-                    "download stopped at ${dest.length()} of $expected bytes"
-                )
-            }
-            var connection: HttpURLConnection? = null
-            try {
-                connection = (URL(url).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    connectTimeout = 30_000
-                    readTimeout = 60_000
-                    setRequestProperty("User-Agent", "SapiDroid")
-                    if (dest.length() > 0) {
-                        setRequestProperty("Range", "bytes=${dest.length()}-")
-                    }
-                }
-                val code = connection.responseCode
-                if (code !in 200..299 && code != 206) {
-                    throw java.io.IOException("download failed: HTTP $code")
-                }
-                val total = if (expected > 0) expected else connection.contentLengthLong
-                var done = dest.length()
-                val append = dest.length() > 0 && code == 206
-                connection.inputStream.use { input ->
-                    FileOutputStream(dest, append).use { output ->
-                        val buf = ByteArray(1 shl 16)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            output.write(buf, 0, n)
-                            done += n
-                            progress(done, total)
-                        }
-                    }
-                }
-            } catch (t: java.io.IOException) {
-                Log.w(TAG, "download attempt $attempt ended: ${t.message}")
-                if (attempt >= 4) throw t
-            } finally {
-                connection?.disconnect()
-            }
         }
     }
 }

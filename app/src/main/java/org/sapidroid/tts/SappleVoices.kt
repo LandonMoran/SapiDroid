@@ -4,7 +4,6 @@ import android.content.Context
 import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
-import java.net.HttpURLConnection
 
 /**
  * Voice data from Sapple, the iPhone app that carries Microsoft's voices as
@@ -17,7 +16,7 @@ import java.net.HttpURLConnection
  */
 object SappleVoices {
 
-    private const val TAG = "SapiDroidData"
+    private const val TAG = DATA_TAG
 
     const val IPA_URL = "https://quintonwilliams.me/sapple/Sapple-1.1.1.ipa"
     const val HOST = "quintonwilliams.me"
@@ -188,7 +187,7 @@ object SappleVoices {
         val dest = File(dir, "Sapple.ipa")
         dest.delete()
         progress("Downloading Sapple's bundle from ${HOST}…")
-        download(dest) { done, total ->
+        downloadResumable(IPA_URL, dest, BYTES, 120_000, "Sapple download") { done, total ->
             val pct = if (total > 0) (done * 100 / total) else 0
             progress("Downloading from $HOST: $pct%")
         }
@@ -203,48 +202,5 @@ object SappleVoices {
             throw java.io.IOException("the bundle did not arrive intact")
         }
         return dest
-    }
-
-    private fun download(dest: File, progress: (Long, Long) -> Unit) {
-        var attempt = 0
-        while (dest.length() < BYTES) {
-            if (attempt++ >= 4) {
-                throw java.io.IOException("download stopped at ${dest.length()} of $BYTES bytes")
-            }
-            var connection: HttpURLConnection? = null
-            try {
-                connection = (java.net.URL(IPA_URL).openConnection() as HttpURLConnection).apply {
-                    instanceFollowRedirects = true
-                    connectTimeout = 30_000
-                    readTimeout = 120_000
-                    setRequestProperty("User-Agent", "SapiDroid")
-                    if (dest.length() > 0) setRequestProperty("Range", "bytes=${dest.length()}-")
-                }
-                val code = connection.responseCode
-                if (code !in 200..299 && code != 206) {
-                    throw java.io.IOException("download failed: HTTP $code")
-                }
-                val total = BYTES
-                var done = dest.length()
-                val append = dest.length() > 0 && code == 206
-                connection.inputStream.use { input ->
-                    FileOutputStream(dest, append).use { output ->
-                        val buf = ByteArray(1 shl 16)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n < 0) break
-                            output.write(buf, 0, n)
-                            done += n
-                            progress(done, total)
-                        }
-                    }
-                }
-            } catch (t: java.io.IOException) {
-                Log.w(TAG, "Sapple download attempt $attempt ended: ${t.message}")
-                if (attempt >= 4) throw t
-            } finally {
-                connection?.disconnect()
-            }
-        }
     }
 }

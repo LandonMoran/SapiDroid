@@ -26,6 +26,7 @@ internal class FallbackSpeech(private val context: Context, private val stopped:
     val voice = Voice(VOICE_NAME, Locale.US, Voice.QUALITY_NORMAL, Voice.LATENCY_NORMAL, false, emptySet())
     @Volatile private var engine: TextToSpeech? = null
 
+    @Suppress("DEPRECATION") // queryIntentServices(Intent, ResolveInfoFlags) needs API 33; minSdk is 26.
     private fun candidates(): List<String> {
         val intent = Intent(TextToSpeech.Engine.INTENT_ACTION_TTS_SERVICE)
         return context.packageManager.queryIntentServices(intent, PackageManager.MATCH_DEFAULT_ONLY)
