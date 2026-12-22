@@ -110,4 +110,14 @@ target_compile_options(sapidroid PRIVATE
     -Wno-unused-parameter
 )
 
+# Per-ABI code generation. arm64-v8a always has Advanced SIMD (NEON), so the exact NEON
+# kernels are compiled there. armeabi-v7a stays on the baseline ARMv7-A ABI without forcing
+# NEON or hard-float flags: devices without NEON keep the scalar/portable fallback. x86_64
+# keeps the default and selects SSE2/AVX2 at run time with CPUID checks.
+if(ANDROID_ABI STREQUAL "arm64-v8a")
+    target_compile_options(sapidroid PRIVATE -march=armv8-a+simd)
+elseif(ANDROID_ABI STREQUAL "armeabi-v7a")
+    target_compile_options(sapidroid PRIVATE -march=armv7-a)
+endif()
+
 target_link_libraries(sapidroid log m)
