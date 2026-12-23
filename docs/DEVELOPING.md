@@ -42,7 +42,7 @@ app/src/test/java/                     JVM unit tests
 app/src/test/native/                   native host tests and one small JVM/native harness
 app/src/androidTest/java/              instrumentation tests (run on an emulator)
 engine/tests/                          native host tests for the OneCore engine
-.github/workflows/android.yml          CI: build, host tests, emulator test
+.github/workflows/android.yml          CI: build, host tests, emulator and opt-in profile jobs
 ```
 
 A rough reading order for the Kotlin side: `SapiDroidService.kt` (what Android
@@ -60,8 +60,10 @@ There are three kinds, and CI runs all of them.
 ```
 
 They cover text splitting, speech-rate mapping, catalog/voice selection, worker
-retry rules, and the cabinet extractor (`StreamingTextTest`, `SpeechRatesTest`,
-`VoiceSelectionTest`, `WorkerRetryTest`, `CabExtractorTest`).
+retry rules, the cabinet extractor, install/download validation and voice-file
+checks (`StreamingTextTest`, `SpeechRatesTest`, `VoiceSelectionTest`,
+`WorkerRetryTest`, `CabExtractorTest`, `VoiceDataCheckTest`, `DownloadCheckTest`).
+The benchmark report parser has its own unit tests: `python3 bench/test_report.py`.
 
 **Native host tests** — the engines compiled on the host with small synthetic
 harnesses. The canonical commands are the `Test native engine fast paths` and
@@ -93,14 +95,19 @@ not need a real second engine installed.
 
 ## CI
 
-`.github/workflows/android.yml` has two jobs:
+`.github/workflows/android.yml` has four jobs:
 
-- **build** — compiles and runs the native host tests, then
-  `:app:testDebugUnitTest :app:assembleDebug`, and uploads the debug APK as an
-  artifact. It runs on every push and pull request and does not need an
-  emulator.
+- **build** — compiles and runs the native host tests and JNI PCM tests, then
+  `:app:testDebugUnitTest :app:assembleDebug` and the profiling APK build, and
+  uploads both artifacts. It runs on every push and pull request and does not
+  need an emulator.
 - **fallback-on-emulator** — boots an API 34 x86_64 AVD and runs
   `connectedDebugAndroidTest -PemulatorTests`.
+- **profile-on-emulator** — opt-in only (Actions dispatch or `[profile-run]` in
+  a commit message). It boots an x86_64 AVD, lets the app download real voice
+  data, profiles David and SAPI 5 Sam, and uploads the profile file and logs.
+- **profile-report** — waits for `profile-on-emulator` and prints the profile
+  tables at the top of a clean log.
 
 A green build job means the project compiles everywhere; it does not mean the
 speech sounds right. Nobody on CI has Microsoft's voice data, so real-voice
@@ -221,6 +228,8 @@ the median, but a single-kernel change still needs a dedicated before/after buil
   round trip. Measure those before claiming an end-to-end improvement.
 - The host numbers come from x86-64 GCC; the app is Clang for ARM. They compare code fairly, they
   are not device timings.
+
+`bench/report.py` has its own unit tests: run `python3 -m unittest bench/test_report.py` after changing the report format.
 
 `bench/latency_bench.c` is the end-to-end counterpart: it opens a real voice pack, runs one sentence
 through the same stages `speak_piece` runs, and prints the time from the engine call to the first

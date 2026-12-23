@@ -1,6 +1,7 @@
 /* SAPI 5 (Sam/Mike/Mary) kernel benchmark: lsf_to_lpc, the excitation's inverse FFT, the period
  * fitter and the all-pole filter that runs over every output sample. Compiled against this
  * repository and against the original SapiDroid checkout by bench/run.sh. */
+#define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

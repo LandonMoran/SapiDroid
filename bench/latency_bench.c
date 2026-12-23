@@ -8,10 +8,12 @@
  *   cc -std=c99 -O3 -fno-math-errno -ffp-contract=off -fno-fast-math -fno-finite-math-only \
  *      -D_DEFAULT_SOURCE -Iengine bench/latency_bench.c engine/zira_tts.c engine/zf1_*.c engine/zf2_*.c \
  *      engine/zb_apm.c engine/zb_dur.c engine/zb_mlpg.c engine/zb_io.c engine/zb_sonic.c engine/zb_wave.c \
- *      engine/zb_ratechg.c engine/zb_vocoder_int.c engine/zb_synth_int.c -lm -o /tmp/latency_bench
+ *      engine/zb_ratechg.c engine/zb_vocoder_int.c engine/zb_synth_int.c engine/eva_nn.c \
+ *      engine/eva_voice.c engine/eva_crf.c -lm -pthread -o /tmp/latency_bench
  *
  * Needs a real voice pack (not in this repository): /tmp/latency_bench <voice-dir> [voice] [sentence] [rounds]
  */
+#define _POSIX_C_SOURCE 200809L
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -225,7 +227,7 @@ static void run_sentence(ZbVoice *vb, zf2_voice *vf, zf1_engine *e, const char *
         for (t = 0; t < T; t++)
             if (lf0[t] != 0.0f) lf0[t] = (float)exp((double)lf0[t]);
         zb_lsf_repair(lsf, T, D);
-        apply_pitch(vb, &u, &sapi, um.dur, ns, lf0, T);
+        zb_apply_pitch(vb, &u, &sapi, um.dur, ns, lf0, T);
         st_acc[ST_EXPORT] += now_s() - t0;
     }
 

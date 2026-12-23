@@ -6,6 +6,7 @@
  * printed so it can compare them. Kernels are called through volatile function pointers so the
  * compiler cannot inline them into the loop with constant arguments the way the app never does.
  */
+#define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

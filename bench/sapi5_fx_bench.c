@@ -1,5 +1,6 @@
-/* SAPI 4 voice effects (sam4fx.c): the allpass chain and FIR the "in Hall"/"in Stadium"/RoboSoft
+/* SAPI 5 voice effects (sam4fx.c): the allpass chain and FIR the "in Hall"/"in Stadium"/RoboSoft
  * voices run over every sample. Separate program because sam4fx.c is its own translation unit. */
+#define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

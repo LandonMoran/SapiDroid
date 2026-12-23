@@ -2,6 +2,7 @@
  * LSP decode/stabilise/poly, the adaptive and fixed codebooks, the synthesis filter, its FIR,
  * the FFTs, both post-filters, the AGC ratio, the transcendental emulations and the bit reader.
  * Compiled against this repository and against the original SapiDroid checkout by bench/run.sh. */
+#define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>

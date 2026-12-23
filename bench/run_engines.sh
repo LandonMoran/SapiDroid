@@ -12,7 +12,11 @@ ROOT=$(cd "$(dirname "$0")/.." && pwd)
 BIN=${BIN_DIR:-${TMPDIR:-/tmp}/sapidroid-bench}
 ROUNDS=${ROUNDS:-15}
 TEXT=${TEXT:-"Hello, this is a latency test."}
-if [ ! -x "$BIN/tts_bench_onecore" ]; then
+missing=0
+for engine in sapi4 sapi5 anna onecore; do
+  [ -x "$BIN/tts_bench_$engine" ] || missing=1
+done
+if [ "$missing" = 1 ]; then
   BENCH_OUT="$BIN" sh "$ROOT/bench/build_engines.sh" >&2
 fi
 

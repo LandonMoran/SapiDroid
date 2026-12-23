@@ -18,6 +18,7 @@
  *   voice:  sapi4 mode name ("Sam", "Mary in Hall"), sapi5 ("Sam"), anna ("Anna"),
  *           onecore ("David", "Zira", "Mark", "Eva", "Sarah", "Matilda", ...)
  */
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -86,6 +87,19 @@ static void sort_d(double *a, int n)
     }
 }
 
+static void close_engine(void *handle)
+{
+#ifdef TTS_ENGINE_SAPI4
+    s4_close(handle);
+#elif defined(TTS_ENGINE_SAPI5)
+    sam_tts_close(handle);
+#elif defined(TTS_ENGINE_ANNA)
+    anna_tts_close(handle);
+#else
+    zira_tts_close(handle);
+#endif
+}
+
 static double pct(const double *sorted, int n, double p)
 {
     int idx = (int)(p * (double)(n - 1) + 0.5);
@@ -148,6 +162,12 @@ int main(int argc, char **argv)
 
     double *ttfp = calloc((size_t)rounds, sizeof(double));
     double *tot = calloc((size_t)rounds, sizeof(double));
+    if (!ttfp || !tot) {
+        fprintf(stderr, "out of memory\n");
+        free(ttfp); free(tot);
+        close_engine(handle);
+        return 1;
+    }
     uint64_t all_digest = 1469598103934665603ull;
     uint64_t ref_digest = 0;
     long ref_samples = 0, ref_blocks = 0;
@@ -185,7 +205,7 @@ int main(int argc, char **argv)
             ref_digest = run.digest;
             ref_samples = run.samples;
             ref_blocks = run.blocks;
-        } else if (run.digest != ref_digest || run.samples != ref_samples) {
+        } else if (run.digest != ref_digest || run.samples != ref_samples || run.blocks != ref_blocks) {
             stable = 0;
         }
         if (r >= warm) {
@@ -194,9 +214,19 @@ int main(int argc, char **argv)
         }
     }
 
-    if (fail) return 1;
+    if (fail) {
+        free(ttfp); free(tot);
+        close_engine(handle);
+        return 1;
+    }
     double *ttfp_s = malloc(sizeof(double) * (size_t)rounds);
     double *tot_s = malloc(sizeof(double) * (size_t)rounds);
+    if (!ttfp_s || !tot_s) {
+        fprintf(stderr, "out of memory\n");
+        free(ttfp); free(tot); free(ttfp_s); free(tot_s);
+        close_engine(handle);
+        return 1;
+    }
     memcpy(ttfp_s, ttfp, sizeof(double) * (size_t)rounds);
     memcpy(tot_s, tot, sizeof(double) * (size_t)rounds);
     sort_d(ttfp_s, rounds);
@@ -216,14 +246,6 @@ int main(int argc, char **argv)
     free(tot);
     free(ttfp_s);
     free(tot_s);
-#ifdef TTS_ENGINE_SAPI4
-    s4_close(handle);
-#elif defined(TTS_ENGINE_SAPI5)
-    sam_tts_close(handle);
-#elif defined(TTS_ENGINE_ANNA)
-    anna_tts_close(handle);
-#else
-    zira_tts_close(handle);
-#endif
+    close_engine(handle);
     return 0;
 }

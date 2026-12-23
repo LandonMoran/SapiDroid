@@ -5,6 +5,7 @@
  *
  * cc -std=c99 -O3 -ffp-contract=off -fno-math-errno -Iengine bench/zf2_bench.c \
  *    engine/zf2_feat.c engine/zf2_tree.c engine/zf2_units.c engine/zb_apm.c -lm -o zf2_bench */
+#define _POSIX_C_SOURCE 200809L
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>

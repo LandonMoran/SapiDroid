@@ -51,7 +51,10 @@ fun main() {
     SapiDroidWorkers.current = binder as org.sapidroid.tts.IZiraWorker
     val service = SapiDroidService()
     service.onCreate()
-    Thread.sleep(150) // let the service's background worker-warmup thread finish
+    // Let the service's background worker-warmup thread finish; do not depend on a fixed sleep.
+    val warmDeadline = System.nanoTime() + 5_000_000_000L
+    while (SapiDroidWorkers.acquires == 0 && System.nanoTime() < warmDeadline) Thread.sleep(5)
+    if (SapiDroidWorkers.acquires == 0) throw RuntimeException("service did not request a worker")
 
     val text = "Hello, this is a latency test."
     // Over 350 characters and several sentences, so StreamingText splits it into chunks.
@@ -115,6 +118,7 @@ fun main() {
         val t0 = System.nanoTime()
         val rec = Recorder(t0)
         service.onSynthesizeText(req, rec)
+        if (rec.bytes <= 0 || rec.errorNs >= 0 || rec.doneNs < 0) throw RuntimeException("long request failed")
         longFirstAudio[i] = rec.firstAudioNs.toDouble() / 1e6
     }
 

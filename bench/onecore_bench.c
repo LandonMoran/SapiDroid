@@ -1,6 +1,7 @@
 /* OneCore (David/Zira/Mark) kernel benchmark: excitation generation, the floating and fixed-point
  * all-pole vocoders, the "valid" FIR and the Sonic time-scale modifier. Compiled against this
  * repository's engine/ and against upstream ms-david-zira-decomp (SRC_DIR). */
+#define _POSIX_C_SOURCE 200809L
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
