@@ -1,6 +1,6 @@
 # SapiDroid latency benchmarks
 
-Measured 2026-12-22 on the Linux cloud sandbox (x86_64, shared 2-vCPU, AVX2/SSE4.1 present,
+Measured 2026-12-22 and re-verified 2026-12-23 on the Linux cloud sandbox (x86_64, shared 2-vCPU, AVX2/SSE4.1 present,
 `cc` = GCC 13). The goal is the shortest time to first speech without changing any
 synthesized sample. AArch64 NEON code was cross-compiled with `aarch64-linux-musl-gcc`
 11.2.1 (`-O3 -ffp-contract=off -fno-fast-math`) and checked under `qemu-aarch64-static`
@@ -69,26 +69,26 @@ used the extracted folders under `/tmp/sd-voices`:
 
 | Engine | Voice | Baseline ttfp (ms) | Final ttfp (ms) | Speed-up | Baseline total (ms) | Final total (ms) | Baseline cold ttfp (ms) | Final cold ttfp (ms) | Baseline cold total (ms) | Final cold total (ms) | PCM identical |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
-| SAPI 4 | Sam | 1.073 | 0.945 | **1.14x** | 3.770 | 3.522 | 1.158 | 1.025 | 3.873 | 3.714 | yes |
-| SAPI 4 | Mike | 1.073 | 0.941 | **1.14x** | 4.080 | 3.830 | 1.145 | 1.042 | 4.197 | 4.037 | yes |
-| SAPI 4 | Mary | 1.057 | 0.936 | **1.13x** | 3.992 | 3.755 | 1.120 | 1.035 | 4.186 | 3.897 | yes |
-| SAPI 5 | Sam | 0.292 | 0.217 | **1.35x** | 2.538 | 1.939 | 0.375 | 0.390 | 2.710 | 2.775 | yes |
-| SAPI 5 | Mike | 0.761 | 0.493 | **1.54x** | 2.804 | 1.808 | 0.880 | 0.936 | 2.970 | 3.150 | yes |
-| SAPI 5 | Mary | 0.732 | 0.448 | **1.63x** | 2.580 | 1.647 | 0.860 | 0.934 | 2.762 | 2.945 | yes |
-| Anna | Anna | 1.863 | 0.528 | **3.53x** | 14.828 | 2.064 | 2.250 | 1.976 | 15.763 | 12.106 | yes |
-| OneCore | David | 0.818 | 0.807 | **1.01x** | 2.918 | 2.789 | 1.177 | 1.166 | 3.362 | 3.240 | yes |
-| OneCore (synthetic) | Zira | 3.615 | 0.936 | **3.86x** | 3.734 | 3.411 | 4.030 | 1.285 | 4.144 | 3.832 | yes |
-| OneCore (synthetic) | Mark | 3.608 | 0.918 | **3.93x** | 3.718 | 3.404 | 4.024 | 1.246 | 4.136 | 3.782 | yes |
-| OneCore (neural) | Eva | 40.972 | 10.398 | **3.94x** | 41.066 | 13.602 | 40.576 | 10.902 | 40.670 | 14.109 | yes |
-| OneCore (neural) | Sarah | 19.414 | 8.022 | **2.42x** | 19.534 | 11.409 | 20.546 | 8.732 | 20.667 | 12.130 | yes |
-| OneCore (neural) | Matilda | 16.867 | 6.283 | **2.68x** | 16.983 | 8.478 | 17.322 | 7.931 | 17.439 | 10.156 | yes |
-| OneCore (synthetic) | George | 3.893 | 0.929 | **4.19x** | 4.010 | 3.599 | 4.467 | 1.296 | 4.583 | 4.013 | yes |
-| OneCore (synthetic) | Susan | 4.167 | 0.994 | **4.19x** | 4.299 | 3.821 | 4.592 | 1.329 | 4.733 | 4.229 | yes |
-| OneCore | Hazel | 0.899 | 0.886 | **1.01x** | 3.194 | 2.980 | 1.237 | 1.271 | 3.521 | 3.498 | yes |
-| OneCore | James | 0.827 | 0.811 | **1.02x** | 2.993 | 2.789 | 1.148 | 1.148 | 3.315 | 3.180 | yes |
-| OneCore | Linda | 0.834 | 0.814 | **1.02x** | 2.867 | 2.727 | 1.170 | 1.150 | 3.236 | 3.102 | yes |
-| OneCore | Richard | 0.794 | 0.784 | **1.01x** | 2.764 | 2.642 | 1.129 | 1.115 | 3.159 | 3.034 | yes |
-| OneCore | Catherine | 0.845 | 0.834 | **1.01x** | 2.932 | 2.801 | 1.214 | 1.205 | 3.384 | 3.243 | yes |
+| SAPI 4 | Sam | 1.057 | 0.943 | **1.12x** | 3.776 | 3.525 | 1.286 | 1.039 | 4.165 | 3.655 | yes |
+| SAPI 4 | Mike | 1.104 | 0.946 | **1.17x** | 4.314 | 3.869 | 1.187 | 1.063 | 4.329 | 4.057 | yes |
+| SAPI 4 | Mary | 1.041 | 0.949 | **1.10x** | 3.983 | 3.814 | 1.104 | 1.070 | 4.097 | 4.060 | yes |
+| SAPI 5 | Sam | 0.294 | 0.220 | **1.34x** | 2.562 | 1.930 | 0.364 | 0.420 | 2.690 | 2.955 | yes |
+| SAPI 5 | Mike | 0.765 | 0.492 | **1.55x** | 2.814 | 1.802 | 0.931 | 0.988 | 3.098 | 3.337 | yes |
+| SAPI 5 | Mary | 0.738 | 0.448 | **1.65x** | 2.599 | 1.652 | 0.933 | 0.970 | 2.851 | 3.052 | yes |
+| Anna | Anna | 1.897 | 0.536 | **3.54x** | 15.168 | 2.062 | 2.345 | 1.962 | 15.801 | 12.065 | yes |
+| OneCore | David | 0.814 | 0.813 | **1.00x** | 2.913 | 2.806 | 1.215 | 1.177 | 3.401 | 3.231 | yes |
+| OneCore (synthetic) | Zira | 3.627 | 0.941 | **3.85x** | 3.742 | 3.408 | 4.086 | 1.276 | 4.201 | 3.810 | yes |
+| OneCore (synthetic) | Mark | 3.640 | 0.927 | **3.93x** | 3.751 | 3.432 | 4.061 | 1.265 | 4.171 | 3.812 | yes |
+| OneCore (neural) | Eva | 40.153 | 10.975 | **3.66x** | 40.253 | 14.196 | 40.531 | 11.450 | 40.628 | 14.687 | yes |
+| OneCore (neural) | Sarah | 18.577 | 7.020 | **2.65x** | 18.700 | 10.420 | 18.893 | 7.591 | 19.014 | 11.109 | yes |
+| OneCore (neural) | Matilda | 16.475 | 7.351 | **2.24x** | 16.592 | 9.560 | 16.897 | 7.902 | 17.016 | 10.115 | yes |
+| OneCore (synthetic) | George | 3.852 | 0.939 | **4.10x** | 3.970 | 3.620 | 4.330 | 1.288 | 4.447 | 4.031 | yes |
+| OneCore (synthetic) | Susan | 4.063 | 1.001 | **4.06x** | 4.196 | 3.835 | 4.555 | 1.338 | 4.686 | 4.248 | yes |
+| OneCore | Hazel | 0.895 | 0.889 | **1.01x** | 3.101 | 2.994 | 1.255 | 1.214 | 3.573 | 3.389 | yes |
+| OneCore | James | 0.822 | 0.817 | **1.01x** | 2.934 | 2.817 | 1.184 | 1.154 | 3.375 | 3.212 | yes |
+| OneCore | Linda | 0.817 | 0.814 | **1.00x** | 2.827 | 2.720 | 1.173 | 1.172 | 3.238 | 3.148 | yes |
+| OneCore | Richard | 0.789 | 0.789 | **1.00x** | 2.761 | 2.660 | 1.132 | 1.129 | 3.163 | 3.066 | yes |
+| OneCore | Catherine | 0.847 | 0.869 | **0.97x** | 2.937 | 2.914 | 1.192 | 1.182 | 3.358 | 3.231 | yes |
 
 David/Hazel/James/Linda/Richard/Catherine paths are HMM/synthetic engines that were mostly
 unchanged (AVX2 LSP-to-LPC and byte-sized mark buffers gave a small total-time gain). Zira,
@@ -192,26 +192,26 @@ costs not present here.
 
 | Engine | Voice | Open baseline (ms) | Open current (ms) | Cold ttfp baseline (ms) | Cold ttfp current (ms) | Cold total baseline (ms) | Cold total current (ms) |
 |---|---|---:|---:|---:|---:|---:|---:|
-| SAPI 4 | Sam | 3.28 | 3.31 | 1.16 | 1.02 | 3.87 | 3.71 |
-| SAPI 4 | Mike | 3.66 | 3.83 | 1.15 | 1.04 | 4.20 | 4.04 |
-| SAPI 4 | Mary | 3.69 | 3.76 | 1.12 | 1.03 | 4.19 | 3.90 |
-| SAPI 5 | Sam | 1.18 | 1.23 | 0.38 | 0.39 | 2.71 | 2.77 |
-| SAPI 5 | Mike | 1.23 | 1.34 | 0.88 | 0.94 | 2.97 | 3.15 |
-| SAPI 5 | Mary | 1.29 | 1.51 | 0.86 | 0.93 | 2.76 | 2.94 |
-| Anna | Anna | 6.48 | 5.65 | 2.25 | 1.98 | 15.76 | 12.11 |
-| OneCore | David | 13.29 | 12.87 | 1.18 | 1.17 | 3.36 | 3.24 |
-| OneCore | Zira | 10.98 | 11.47 | 4.03 | 1.28 | 4.14 | 3.83 |
-| OneCore | Mark | 10.90 | 10.41 | 4.02 | 1.25 | 4.14 | 3.78 |
-| OneCore | Eva | 10.86 | 10.18 | 40.58 | 10.90 | 40.67 | 14.11 |
-| OneCore | Sarah | 10.77 | 9.81 | 20.55 | 8.73 | 20.67 | 12.13 |
-| OneCore | Matilda | 10.65 | 9.91 | 17.32 | 7.93 | 17.44 | 10.16 |
-| OneCore | George | 10.88 | 10.25 | 4.47 | 1.30 | 4.58 | 4.01 |
-| OneCore | Susan | 11.02 | 10.34 | 4.59 | 1.33 | 4.73 | 4.23 |
-| OneCore | Hazel | 12.01 | 11.64 | 1.24 | 1.27 | 3.52 | 3.50 |
-| OneCore | James | 11.59 | 11.19 | 1.15 | 1.15 | 3.31 | 3.18 |
-| OneCore | Linda | 12.50 | 12.16 | 1.17 | 1.15 | 3.24 | 3.10 |
-| OneCore | Richard | 11.85 | 11.46 | 1.13 | 1.11 | 3.16 | 3.03 |
-| OneCore | Catherine | 12.08 | 11.45 | 1.21 | 1.21 | 3.38 | 3.24 |
+| SAPI 4 | Sam | 3.74 | 3.41 | 1.29 | 1.04 | 4.17 | 3.65 |
+| SAPI 4 | Mike | 6.64 | 3.79 | 1.19 | 1.06 | 4.33 | 4.06 |
+| SAPI 4 | Mary | 3.66 | 3.94 | 1.10 | 1.07 | 4.10 | 4.06 |
+| SAPI 5 | Sam | 1.13 | 1.22 | 0.36 | 0.42 | 2.69 | 2.96 |
+| SAPI 5 | Mike | 1.41 | 1.33 | 0.93 | 0.99 | 3.10 | 3.34 |
+| SAPI 5 | Mary | 1.44 | 1.39 | 0.93 | 0.97 | 2.85 | 3.05 |
+| Anna | Anna | 9.11 | 5.75 | 2.35 | 1.96 | 15.80 | 12.06 |
+| OneCore | David | 13.48 | 12.95 | 1.22 | 1.18 | 3.40 | 3.23 |
+| OneCore (synthetic) | Zira | 11.22 | 10.37 | 4.09 | 1.28 | 4.20 | 3.81 |
+| OneCore (synthetic) | Mark | 10.96 | 10.26 | 4.06 | 1.26 | 4.17 | 3.81 |
+| OneCore (neural) | Eva | 10.68 | 9.87 | 40.53 | 11.45 | 40.63 | 14.69 |
+| OneCore (neural) | Sarah | 10.25 | 9.95 | 18.89 | 7.59 | 19.01 | 11.11 |
+| OneCore (neural) | Matilda | 10.32 | 9.71 | 16.90 | 7.90 | 17.02 | 10.12 |
+| OneCore (synthetic) | George | 10.80 | 9.91 | 4.33 | 1.29 | 4.45 | 4.03 |
+| OneCore (synthetic) | Susan | 10.94 | 10.02 | 4.55 | 1.34 | 4.69 | 4.25 |
+| OneCore | Hazel | 11.89 | 10.99 | 1.25 | 1.21 | 3.57 | 3.39 |
+| OneCore | James | 11.74 | 12.36 | 1.18 | 1.15 | 3.38 | 3.21 |
+| OneCore | Linda | 12.37 | 11.73 | 1.17 | 1.17 | 3.24 | 3.15 |
+| OneCore | Richard | 12.04 | 11.09 | 1.13 | 1.13 | 3.16 | 3.07 |
+| OneCore | Catherine | 11.68 | 11.04 | 1.19 | 1.18 | 3.36 | 3.23 |
 
 ### Cross-build and ARM verification limits
 
@@ -224,6 +224,10 @@ costs not present here.
 * **Not measured:** native phone speed of the NEON paths, audio callback/binder timing on
   Android, bionic-vs-glibc math edge cases, and an actual arm64-v8a APK build. QEMU proves
   bit equality only.
+
+## Cleanup and bug-audit status
+
+The cleanup and full bug hunt are recorded in `docs/BUGS.md`. All fixed corrupt-input and lifecycle defects keep the same PCM; the final host and AArch64 qemu 80-case comparisons match baseline (`20 voices x 4 texts`), and the tables above are the final rerun. The remaining open items are listed in `docs/BUGS.md`.
 
 ## What changed and why it is safe
 
