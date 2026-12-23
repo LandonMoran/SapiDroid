@@ -464,6 +464,7 @@ int sam_word_lookup_pos(const sam_lexicon *lex, const sam_lts *lts, const char *
 {
     sam_lookup_entry e[MAXE];
     int n = 0;
+    if (!word || !out) return 0;
     memset(out, 0, sizeof *out);
     if (pos) { /* a forced part of speech first looks for a list that has it */
         n = vendor(lex, word, e);

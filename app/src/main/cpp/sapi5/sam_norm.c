@@ -3225,6 +3225,7 @@ static int emit_sentence(sam_norm *nm, sam_sentence *o)
 int sam_norm_next(sam_norm *nm, const sam_lexicon *lex, const sam_lts *lts, sam_sentence *out)
 {
     int count = 0, sent_end = 0, r;
+    if (!nm || !lex || !lts || !out) return -1;
     if (!nm->frag) return 0;
     arena_reset(nm);
     nm->npn = 0;
@@ -3241,9 +3242,12 @@ int sam_norm_next(sam_norm *nm, const sam_lexicon *lex, const sam_lts *lts, sam_
 
 sam_norm *sam_norm_new(const char *utf8)
 {
-    sam_norm *nm = calloc(1, sizeof *nm);
-    size_t i = 0, len = strlen(utf8);
+    sam_norm *nm;
+    size_t i = 0, len;
     int n = 0;
+    if (!utf8) return NULL;
+    nm = calloc(1, sizeof *nm);
+    len = strlen(utf8);
     if (!nm) return NULL;
     nm->buf = malloc(sizeof(wc) * (len + 2));
     if (!nm->buf) {
@@ -3297,6 +3301,7 @@ void sam_norm_free(sam_norm *nm)
 
 void sam_sentence_free(sam_sentence *s)
 {
+    if (!s) return;
     free(s->nodes);
     free(s->e);
     s->nodes = NULL;

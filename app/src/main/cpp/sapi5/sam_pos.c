@@ -104,6 +104,7 @@ static void set_pron(sam_tag_entry *e, int slot, const char *ascii)
 void sam_pos_entry_from_lookup(sam_tag_entry *e, const sam_lookup *r)
 {
     int k;
+    if (!e || !r) return;
     memcpy(e->pron[0], r->pron, sizeof(uint16_t) * (size_t)r->n);
     e->npron[0] = r->n;
     memcpy(e->pron[1], r->alt, sizeof(uint16_t) * (size_t)r->nalt);
@@ -146,6 +147,7 @@ static void change_tag(sam_tag_entry *e, uint32_t to)
 void sam_pos_tag(sam_tag_entry *e, int n)
 {
     int r, i;
+    if (!e || n <= 0) return;
 #define TAG(j) (e[j].pos)
 #define WORD(j, w) ((j) >= 0 && (j) < n && !icmp(e[j].text, (w)))
     for (r = 0; r < (int)(sizeof POS_RULES / sizeof *POS_RULES); r++) {
@@ -541,6 +543,7 @@ static void post_read(const special_word *s, sam_node *nodes, int nn, int ci, sa
 int sam_pos_process(const sam_lexicon *lex, const sam_lts *lts, sam_node *nodes, int nn, sam_tag_entry *e)
 {
     int i, k, k2, n = 0;
+    if (!lex || !lts || !nodes || !e || nn < 0) return -1;
     for (i = 0; i < nn; i++) {
         if ((nodes[i].type == SAM_NODE_ABBREV || nodes[i].type == SAM_NODE_ABBREV2) && nodes[i].ti && nodes[i].count) {
             /* FUN_5ed4b6e0: abbreviation records are fixed or go through a tag-time handler */

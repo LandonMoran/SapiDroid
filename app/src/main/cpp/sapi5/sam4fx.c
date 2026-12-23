@@ -154,6 +154,7 @@ float sam4fx_default_trim_db(int preset)
 void sam4fx_process(sam4fx *fx, float *x, int n)
 {
     int i, k;
+    if (!fx || !x || n <= 0) return;
     if (fx->in_gain != 1.0f)
         for (i = 0; i < n; i++) x[i] *= fx->in_gain;
     if (fx->nfir) fir(fx, x, n); /* the engine's FIR stage runs before the effect */
@@ -178,8 +179,10 @@ void sam4fx_process(sam4fx *fx, float *x, int n)
 void sam4fx_process_s16(sam4fx *fx, int16_t *x, int n)
 {
     float local[BLOCK];
-    float *buf = n > 0 && n <= BLOCK ? local : n > 0 ? malloc(sizeof(float) * (size_t)n) : NULL;
+    float *buf;
     int i;
+    if (!fx || !x || n <= 0) return;
+    buf = n <= BLOCK ? local : malloc(sizeof(float) * (size_t)n);
     if (!buf) return;
     for (i = 0; i < n; i++) buf[i] = x[i];
     sam4fx_process(fx, buf, n);
@@ -211,6 +214,7 @@ int sam4fx_lookup(const char *name, int *preset, int *monotone, int *whisper)
         {"robot", 7, 1, 0},     {"monotone", 0, 1, 0},
     };
     size_t i;
+    if (!name || !preset || !monotone || !whisper) return -1;
     for (i = 0; i < sizeof T / sizeof *T; i++)
         if (!strcmp(name, T[i].name)) {
             *preset = T[i].preset;

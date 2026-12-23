@@ -17,13 +17,20 @@ static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
 static uint8_t *slurp(const char *path, size_t *size)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f;
     uint8_t *d;
     long n;
+    if (!path) return NULL;
+    f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    n = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    if ((uint64_t)n + 1u > (uint64_t)SIZE_MAX) {
+        fclose(f);
+        return NULL;
+    }
     d = malloc((size_t)n + 1);
     if (d && fread(d, 1, (size_t)n, f) != (size_t)n) {
         free(d);
@@ -57,13 +64,19 @@ struct sam_lexicon {
     uint32_t empty;
 };
 
-static void huff_init(huff *h, const uint8_t *p)
+static int huff_init(huff *h, const uint8_t *p, size_t avail)
 {
+    uint64_t need;
+    if (avail < 12) return -1;
     h->nsym = rd32(p);
     h->nnodes = rd32(p + 4);
     h->root = rd32(p + 8);
+    if (h->nsym == 0) return -1;
+    need = 12u + 2u * (uint64_t)h->nsym + 4u * (uint64_t)h->nnodes;
+    if (need > avail) return -1;
     h->sym = p + 12;
-    h->nodes = p + 12 + 2 * h->nsym;
+    h->nodes = p + 12 + 2 * (size_t)h->nsym;
+    return 0;
 }
 
 static int lex_bit(const sam_lexicon *x, uint32_t pos)
@@ -87,12 +100,14 @@ static int huff_decode(const sam_lexicon *x, const huff *h, uint32_t *pos, uint1
 
 static int huff_string(const sam_lexicon *x, const huff *h, uint32_t *pos, uint16_t *out, int max)
 {
-    int n = 0;
+    int n = 0, guard = 0;
+    if (max <= 0) return -1;
     for (;;) {
         uint16_t s;
         if (huff_decode(x, h, pos, &s) != 0) return -1;
         if (s == 0) break;
         if (n < max - 1) out[n++] = s;
+        if (++guard > 65536) return -1;
     }
     out[n] = 0;
     return n;
@@ -100,9 +115,11 @@ static int huff_string(const sam_lexicon *x, const huff *h, uint32_t *pos, uint1
 
 static uint8_t *dupmem(const void *p, size_t n)
 {
-    uint8_t *d = malloc(n + 1);
+    uint8_t *d;
+    if (!p || n == SIZE_MAX) return NULL;
+    d = malloc(n + 1);
     if (!d) return NULL;
-    memcpy(d, p, n);
+    if (n) memcpy(d, p, n);
     d[n] = 0;
     return d;
 }
@@ -112,7 +129,7 @@ static sam_lexicon *lexicon_from(uint8_t *d, size_t size)
 {
     sam_lexicon *x = calloc(1, sizeof *x);
     uint32_t s1, s2, s3;
-    size_t off;
+    uint64_t o1, o2, o3, o4, hashbytes;
     if (!x) {
         free(d);
         return NULL;
@@ -127,15 +144,19 @@ static sam_lexicon *lexicon_from(uint8_t *d, size_t size)
     s2 = rd32(x->d + 0x40);
     s3 = rd32(x->d + 0x44);
     if (x->slot_bits == 0 || x->slot_bits > 31 || x->slots == 0) goto fail;
-    huff_init(&x->letters, x->d + 0x48);
-    huff_init(&x->phones, x->d + 0x48 + s1);
-    huff_init(&x->pos, x->d + 0x48 + s1 + s2);
-    off = 0x48 + (size_t)s1 + s2 + s3;
-    x->hash = x->d + off;
-    off += ((size_t)x->slots * x->slot_bits + 7) >> 3;
-    if (off > x->size) goto fail;
-    x->data = x->d + off;
-    x->data_words = (x->size - off) >> 2;
+    o1 = 0x48u;
+    o2 = o1 + s1;
+    o3 = o2 + s2;
+    o4 = o3 + s3;
+    if (o1 > size || o2 > size || o3 > size || o4 > size) goto fail;
+    if (huff_init(&x->letters, x->d + (size_t)o1, s1) != 0 ||
+        huff_init(&x->phones, x->d + (size_t)o2, s2) != 0 ||
+        huff_init(&x->pos, x->d + (size_t)o3, s3) != 0) goto fail;
+    hashbytes = ((uint64_t)x->slots * (uint64_t)x->slot_bits + 7u) / 8u;
+    if (hashbytes > (uint64_t)(size - (size_t)o4)) goto fail;
+    x->hash = x->d + (size_t)o4;
+    x->data = x->hash + (size_t)hashbytes;
+    x->data_words = (size - (size_t)o4 - (size_t)hashbytes) >> 2;
     x->empty = (1u << x->slot_bits) - 1;
     return x;
 fail:
@@ -164,6 +185,7 @@ int sam_lexicon_lookup(const sam_lexicon *x, const char *word, sam_pron *out, in
     uint16_t w[128], letters[128];
     int n = 0, i, count = 0;
     uint32_t h, prev, k, probes;
+    if (!x || !word || !out || max <= 0) return 0;
     for (i = 0; word[i] && n < 127; i++) w[n++] = (uint16_t)lower_ascii((unsigned char)word[i]);
     w[n] = 0;
     if (!n) return 0;
@@ -231,7 +253,9 @@ int sam_lexicon_lookup(const sam_lexicon *x, const char *word, sam_pron *out, in
 /* letter to sound                                                                             */
 
 typedef struct {
-    const uint8_t *nodes, *dist, *expr;
+    const uint8_t *nodes, *nodes_end;
+    const uint8_t *dist, *dist_end;
+    const uint8_t *expr, *expr_end;
 } lts_tree;
 
 typedef struct {
@@ -261,10 +285,16 @@ static const char *LETTER_NAMES[52] = {
     "D AH B AX L Y UW Z", "EH K S AX Z", "W AY Z", "Z IY Z"};
 
 
+static int lts_need(size_t off, size_t n, size_t size)
+{
+    return off <= size && n <= size - off;
+}
+
 static sam_lts *lts_from(uint8_t *d, size_t size)
 {
     sam_lts *m = calloc(1, sizeof *m);
     const uint8_t *p, *end, *t;
+    size_t pos;
     int k;
     if (!m) {
         free(d);
@@ -302,61 +332,103 @@ static sam_lts *lts_from(uint8_t *d, size_t size)
         }
         p = nl + 1;
     }
-    p = end + 1;
-#define NEED(n) \
-    if ((size_t)(p - m->d) + (n) > m->size) goto fail
+    pos = (size_t)(end - m->d) + 1;
     /* letter symbols */
-    NEED(4);
-    m->n_letters = (int)rd32(p);
+    if (!lts_need(pos, 4, m->size)) goto fail;
+    m->n_letters = (int)rd32(m->d + pos);
+    pos += 4;
     if (m->n_letters <= 0 || m->n_letters > 63) goto fail;
-    NEED(8 + 4 * (size_t)m->n_letters);
     {
-        const uint8_t *offs = p + 4, *base = p + 8 + 4 * m->n_letters;
-        uint32_t tsize = rd32(p + 4 + 4 * m->n_letters);
+        const uint8_t *offs;
+        uint32_t tsize;
+        size_t baseoff;
+        if ((uint64_t)m->n_letters * 4u + 4u > (uint64_t)(m->size - pos)) goto fail;
+        offs = m->d + pos;
+        tsize = rd32(offs + 4 * (size_t)m->n_letters);
+        baseoff = pos + 4 * (size_t)m->n_letters + 4;
+        if (!lts_need(baseoff, tsize, m->size)) goto fail;
         for (k = 0; k < m->n_letters; k++) {
-            int c = base[rd32(offs + 4 * k)];
+            uint32_t o = rd32(offs + 4 * (size_t)k);
+            int c;
+            if (o >= tsize) goto fail;
+            c = m->d[baseoff + o];
             m->letter_char[k] = (char)lower_ascii(c);
         }
-        p = base + tsize;
+        pos = baseoff + tsize;
     }
     /* output symbols */
-    NEED(4);
-    m->n_outputs = (int)rd32(p);
+    if (!lts_need(pos, 4, m->size)) goto fail;
+    m->n_outputs = (int)rd32(m->d + pos);
+    pos += 4;
     if (m->n_outputs <= 0 || m->n_outputs > 255) goto fail;
     m->out_names = calloc((size_t)m->n_outputs, sizeof(char *));
     if (!m->out_names) goto fail;
     {
-        const uint8_t *offs = p + 4, *base = p + 8 + 4 * m->n_outputs;
-        uint32_t tsize = rd32(p + 4 + 4 * m->n_outputs);
-        for (k = 0; k < m->n_outputs; k++) m->out_names[k] = (const char *)base + rd32(offs + 4 * k);
-        p = base + tsize;
+        const uint8_t *offs;
+        uint32_t tsize;
+        size_t baseoff;
+        if ((uint64_t)m->n_outputs * 4u + 4u > (uint64_t)(m->size - pos)) goto fail;
+        offs = m->d + pos;
+        tsize = rd32(offs + 4 * (size_t)m->n_outputs);
+        baseoff = pos + 4 * (size_t)m->n_outputs + 4;
+        if (!lts_need(baseoff, tsize, m->size)) goto fail;
+        for (k = 0; k < m->n_outputs; k++) {
+            uint32_t o = rd32(offs + 4 * (size_t)k);
+            const uint8_t *nm;
+            if (o >= tsize) goto fail;
+            nm = m->d + baseoff + o;
+            if (!memchr(nm, 0, (size_t)tsize - o)) goto fail;
+            m->out_names[k] = (const char *)nm;
+        }
+        pos = baseoff + tsize;
     }
     for (k = 0; k < 2; k++) {
-        NEED(8);
-        m->nq[k] = (int)rd32(p);
-        m->qwords[k] = (int)rd32(p + 4);
-        m->q[k] = p + 8;
-        p += 8 + 4 * (size_t)m->nq[k] * m->qwords[k];
+        uint32_t nq, qw;
+        uint64_t qbytes;
+        if (!lts_need(pos, 8, m->size)) goto fail;
+        nq = rd32(m->d + pos);
+        qw = rd32(m->d + pos + 4);
+        if (nq > 0x7fffffffu || qw > 0x7fffffffu) goto fail;
+        qbytes = 4u * (uint64_t)nq * (uint64_t)qw;
+        if (qbytes > (uint64_t)(m->size - pos - 8)) goto fail;
+        m->nq[k] = (int)nq;
+        m->qwords[k] = (int)qw;
+        m->q[k] = m->d + pos + 8;
+        pos += 8 + (size_t)qbytes;
     }
     m->trees = calloc((size_t)m->n_letters, sizeof *m->trees);
     if (!m->trees) goto fail;
     for (k = 1; k < m->n_letters; k++) {
-        uint32_t n, ds, es;
-        NEED(4);
-        n = rd32(p);
-        m->trees[k].nodes = p + 4;
-        p += 4 + 8 * (size_t)n;
-        NEED(4);
-        ds = rd32(p);
-        m->trees[k].dist = p + 4;
-        p += 4 + ds;
-        NEED(4);
-        es = rd32(p);
-        p += 4;
-        m->trees[k].expr = (int32_t)es > 0 ? p : NULL;
-        if ((int32_t)es > 0) p += es;
+        uint32_t n, ds;
+        int32_t es;
+        if (!lts_need(pos, 4, m->size)) goto fail;
+        n = rd32(m->d + pos);
+        pos += 4;
+        if ((uint64_t)n > (uint64_t)((m->size - pos) / 8u)) goto fail;
+        m->trees[k].nodes = m->d + pos;
+        m->trees[k].nodes_end = m->d + pos + 8u * (size_t)n;
+        pos += 8u * (size_t)n;
+        if (!lts_need(pos, 4, m->size)) goto fail;
+        ds = rd32(m->d + pos);
+        pos += 4;
+        if (!lts_need(pos, ds, m->size)) goto fail;
+        m->trees[k].dist = m->d + pos;
+        m->trees[k].dist_end = m->d + pos + ds;
+        pos += ds;
+        if (!lts_need(pos, 4, m->size)) goto fail;
+        es = (int32_t)rd32(m->d + pos);
+        pos += 4;
+        if (es > 0) {
+            uint32_t ues = (uint32_t)es;
+            if (!lts_need(pos, ues, m->size)) goto fail;
+            m->trees[k].expr = m->d + pos;
+            m->trees[k].expr_end = m->d + pos + ues;
+            pos += ues;
+        } else {
+            m->trees[k].expr = NULL;
+            m->trees[k].expr_end = NULL;
+        }
     }
-#undef NEED
     return m;
 fail:
     sam_lts_free(m);
@@ -400,21 +472,35 @@ static int lts_term(const sam_lts *m, int code, const lts_ctx *cl, const lts_ctx
         pos += kind == 2 ? -1 : 1;
     }
     v = c->buf[pos];
-    if (q >= m->nq[t]) return 0;
+    if (q < 0 || q >= m->nq[t] || m->qwords[t] <= 0 || !m->q[t]) return 0;
     bits = m->q[t] + 4 * (size_t)q * m->qwords[t];
     if ((v >> 5) >= m->qwords[t]) return 0;
     return (int)((rd32(bits + 4 * (v >> 5)) >> (v & 31)) & 1);
 }
 
 /* FUN_5bd463a6: OR of AND-terms; returns value, *next = next clause or NULL */
-static int lts_expr(const sam_lts *m, const uint8_t *p, const lts_ctx *cl, const lts_ctx *co, const uint8_t **next)
+static int lts_expr(const sam_lts *m, const uint8_t *p, const uint8_t *end, const lts_ctx *cl, const lts_ctx *co,
+                    const uint8_t **next)
 {
+    if (!p || !end || p > end) {
+        *next = NULL;
+        return 0;
+    }
     for (;;) {
-        int code = rd16(p), neg = (code & 0x8000) ? 1 : 0;
+        int code, neg, w;
+        if ((size_t)(end - p) < 2) {
+            *next = NULL;
+            return 0;
+        }
+        code = rd16(p);
+        neg = (code & 0x8000) ? 1 : 0;
         code &= 0x7FFF;
         if (lts_term(m, code, cl, co) ^ neg) {
-            int w;
             p += 2;
+            if ((size_t)(end - p) < 2) {
+                *next = NULL;
+                return 0;
+            }
             w = rd16(p);
             if (w == 0xFFFF) {
                 *next = NULL;
@@ -427,7 +513,11 @@ static int lts_expr(const sam_lts *m, const uint8_t *p, const lts_ctx *cl, const
             continue;
         }
         for (;;) {
-            int w = rd16(p);
+            if ((size_t)(end - p) < 2) {
+                *next = NULL;
+                return 0;
+            }
+            w = rd16(p);
             if (w == 0xFFFE) {
                 *next = p + 2;
                 return 0;
@@ -444,19 +534,42 @@ static int lts_expr(const sam_lts *m, const uint8_t *p, const lts_ctx *cl, const
 static const uint8_t *lts_dist(const sam_lts *m, int letter, const lts_ctx *cl, const lts_ctx *co)
 {
     const lts_tree *t = &m->trees[letter];
-    const uint8_t *node = t->nodes;
+    const uint8_t *node = t->nodes, *nodes_end = t->nodes_end;
+    int guard = 0;
+    if (!node || !nodes_end || node > nodes_end) return NULL;
     for (;;) {
-        int skip = rd16(node), val = 0;
-        const uint8_t *e;
+        int skip, val = 0;
+        if ((size_t)(nodes_end - node) < 8) return NULL;
+        skip = rd16(node);
         if (skip == 0) break;
-        e = t->expr ? t->expr + rd32(node + 4) : NULL;
-        while (e) {
-            val = lts_expr(m, e, cl, co, &e);
-            if (val) break;
+        {
+            const uint8_t *e = NULL;
+            if (t->expr) {
+                uint32_t eo = rd32(node + 4);
+                if (!t->expr_end || (size_t)(t->expr_end - t->expr) <= eo) return NULL;
+                e = t->expr + eo;
+            }
+            while (e) {
+                if (e > t->expr_end) return NULL;
+                val = lts_expr(m, e, t->expr_end, cl, co, &e);
+                if (val) break;
+            }
         }
-        node = val ? node + skip * 8 : node + skip * 8 + 8;
+        {
+            size_t off = (size_t)skip * 8u + (val ? 0u : 8u);
+            if (off > (size_t)(nodes_end - node)) return NULL;
+            node += off;
+        }
+        if (++guard > 100000) return NULL;
     }
-    return t->dist + rd32(node + 4);
+    {
+        uint32_t doff = rd32(node + 4);
+        size_t dlen;
+        if (!t->dist || !t->dist_end || t->dist_end < t->dist) return NULL;
+        dlen = (size_t)(t->dist_end - t->dist);
+        if (dlen < 4 || doff > dlen - 4) return NULL;
+        return t->dist + doff;
+    }
 }
 
 typedef struct {
@@ -488,7 +601,8 @@ static int lts_expand(const sam_lts *m, const uint8_t *letters, int nl, int i, u
 {
     lts_ctx cl, co;
     const uint8_t *dist;
-    int n, k, total = 0, last = i == nl;
+    long long total = 0;
+    int n, k, last = i == nl;
     double ftot;
     outs[no] = 1;
     outs[no + 1] = 0;
@@ -496,9 +610,16 @@ static int lts_expand(const sam_lts *m, const uint8_t *letters, int nl, int i, u
     cl.pos = i;
     co.buf = outs;
     co.pos = no;
-    dist = lts_dist(m, letters[i], &cl, &co);
-    n = (int)rd32(dist);
-    for (k = 0; k < n; k++) total += (int16_t)rd16(dist + 4 + 4 * k + 2);
+    {
+        const lts_tree *tr = &m->trees[letters[i]];
+        dist = lts_dist(m, letters[i], &cl, &co);
+        if (!dist || !tr->dist_end || dist > tr->dist_end || (size_t)(tr->dist_end - dist) < 4) return -1;
+        n = (int)rd32(dist);
+        if (n < 0 || (size_t)n > ((size_t)(tr->dist_end - dist) - 4u) / 4u) return -1;
+        if (n == 0) return 0;
+        for (k = 0; k < n; k++) total += (int16_t)rd16(dist + 4 + 4 * k + 2);
+        if (total <= 0 || total > 1000000000LL) return -1;
+    }
     ftot = (double)(float)total;
     for (k = 0; k < n; k++) {
         int sym = (int16_t)rd16(dist + 4 + 4 * k) & 0xFF, cnt = (int16_t)rd16(dist + 4 + 4 * k + 2);
@@ -663,6 +784,7 @@ int sam_lts_pronounce(const sam_lts *m, const char *word, sam_pron *out, int max
     uint8_t letters[132], outs[SAM_MAX_PRON + 2];
     int n = 0, i, has_vowel = 0, all_upper = 1, count = 0;
     size_t wl = 0;
+    if (!m || !word || !out || max <= 0) return 0;
     while (*word == ' ' || *word == '\t' || *word == '\n') word++;
     while (word[wl] && word[wl] != ' ' && word[wl] != '\t' && word[wl] != '\n' && wl < 127) {
         w[wl] = word[wl];

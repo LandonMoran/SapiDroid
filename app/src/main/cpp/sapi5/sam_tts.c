@@ -69,7 +69,7 @@ sam_speech *sam_tts_open(const char *dir, const char *voice, char *err, size_t e
     char sdf[1024];
     FILE *f;
     if (!t) {
-        snprintf(err, errlen, "out of memory");
+        if (err && errlen) snprintf(err, errlen, "out of memory");
         return NULL;
     }
     if (!dir || !*dir) dir = ".";

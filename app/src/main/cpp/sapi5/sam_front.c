@@ -17,6 +17,7 @@
 #include "sam_norm_types.h"
 
 #include <ctype.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -697,8 +698,13 @@ static int tree_leaf(const sam_tts *t, int phone, int left, int right, int posbi
     }
     lb = vr32(s2, size, 0x1C, &ok);
     if (!ok || lb < 0 || lb > 100000000) return -1;
-    lb += 4 + left;
-    rb = lb - left + right; /* same as base + 4 + right */
+    {
+        long long lb64 = (long long)lb + 4 + left;
+        long long rb64 = (long long)lb + 4 + right;
+        if (lb64 < 0 || rb64 < 0 || lb64 > INT_MAX || rb64 > INT_MAX) return -1;
+        lb = (int32_t)lb64;
+        rb = (int32_t)rb64;
+    }
     half = vr32(s2, size, 4, &ok);
     if (!ok || half <= 0) return -1;
     qbase_off = vr32(s2, size, 0x338, &ok);
@@ -733,7 +739,7 @@ static int tree_leaf(const sam_tts *t, int phone, int left, int right, int posbi
                 if (!se_range(row_off, row_size, size)) return -1;
                 qb = s2 + row_off;
                 if (((uint32_t)r32(qb) & (uint32_t)posbits) == (uint32_t)posbits &&
-                    lb / 32 < qwords && half + rb / 32 < qwords &&
+                    lb / 32 < qwords && rb / 32 < qwords && half < qwords - rb / 32 &&
                     (((uint32_t)r32(qb + 4 * (lb / 32)) >> (lb % 32)) & 1) &&
                     (((uint32_t)r32(qb + 4 * (half + rb / 32)) >> (rb % 32)) & 1)) {
                     nxt = yes;
@@ -2063,11 +2069,11 @@ static sam_tts *tts_finish(sam_tts *t, const sam_params *p, char *err, size_t er
 {
     if (!t->voice) goto fail;
     if (!t->lex) {
-        snprintf(err, errlen, "cannot load lexicon (LTTS1033.LXA)");
+        if (err && errlen) snprintf(err, errlen, "cannot load lexicon (LTTS1033.LXA)");
         goto fail;
     }
     if (!t->lts) {
-        snprintf(err, errlen, "cannot load letter-to-sound model (r1033tts.LXA)");
+        if (err && errlen) snprintf(err, errlen, "cannot load letter-to-sound model (r1033tts.LXA)");
         goto fail;
     }
     t->synth = sam_synth_new(t->voice, p);

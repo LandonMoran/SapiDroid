@@ -139,13 +139,17 @@ static sam_voice *voice_from(uint8_t *file, size_t size, char *err, size_t errle
 
 sam_voice *sam_voice_load(const char *path, char *err, size_t errlen)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f;
     uint8_t *d;
     long size;
+    if (!path) { fail(err, errlen, "cannot open voice file"); return NULL; }
+    f = fopen(path, "rb");
     if (!f) { fail(err, errlen, "cannot open voice file"); return NULL; }
-    fseek(f, 0, SEEK_END);
-    size = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_END) != 0 || (size = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        fail(err, errlen, "cannot read voice file");
+        return NULL;
+    }
     d = size > 0 ? malloc((size_t)size) : NULL;
     if (!d || fread(d, 1, (size_t)size, f) != (size_t)size) {
         fclose(f);
@@ -159,9 +163,11 @@ sam_voice *sam_voice_load(const char *path, char *err, size_t errlen)
 
 sam_voice *sam_voice_load_mem(const void *data, size_t size, char *err, size_t errlen)
 {
-    uint8_t *d = malloc(size ? size : 1);
+    uint8_t *d;
+    if (!data) { fail(err, errlen, "cannot read voice file"); return NULL; }
+    d = malloc(size ? size : 1);
     if (!d) { fail(err, errlen, "out of memory"); return NULL; }
-    memcpy(d, data, size);
+    if (size) memcpy(d, data, size);
     return voice_from(d, size, err, errlen);
 }
 
@@ -263,7 +269,7 @@ void sam_voice_free(sam_voice *v)
     free(v);
 }
 
-int sam_voice_rate(const sam_voice *v) { return v->rate; }
+int sam_voice_rate(const sam_voice *v) { return v ? v->rate : 0; }
 
 const uint8_t *sam_voice_section(const sam_voice *v, int index, uint32_t *size)
 {
@@ -276,7 +282,7 @@ const uint8_t *sam_voice_section(const sam_voice *v, int index, uint32_t *size)
     if (size) *size = sz;
     return v->file + off;
 }
-int sam_voice_units(const sam_voice *v) { return v->n_units; }
+int sam_voice_units(const sam_voice *v) { return v ? v->n_units : 0; }
 
 /* ------------------------------------------------------------------------------------------ */
 /* unit decoding                                                                                */
@@ -548,7 +554,7 @@ static int unit_decode_uncached(const sam_voice *v, int index, int *noise_pos, s
             double g = (double)u->gains[f] * (double)0.02f;
             int i;
             if (!v->noise || v->rate <= 0) goto fail;
-            if (*noise_pos < 0 || *noise_pos + n >= v->rate) *noise_pos = 0;
+            if (*noise_pos < 0 || (long long)*noise_pos + n >= v->rate) *noise_pos = 0;
             if ((long long)*noise_pos + n > v->rate) goto fail;
             for (i = 0; i < n; i++) out[i] = (float)(g * v->noise[*noise_pos + i]);
             *noise_pos += n;
@@ -654,7 +660,7 @@ static int unit_decode(const sam_voice *v, int index, int *noise_pos, sam_unit *
             double g = (double)u->gains[f] * (double)0.02f;
             int i;
             if (!v->noise || v->rate <= 0) { sam_unit_free(u); return -1; }
-            if (*noise_pos < 0 || *noise_pos + n >= v->rate) *noise_pos = 0;
+            if (*noise_pos < 0 || (long long)*noise_pos + n >= v->rate) *noise_pos = 0;
             if ((long long)*noise_pos + n > v->rate) { sam_unit_free(u); return -1; }
             for (i = 0; i < n; i++) u->exc[pos + i] = (float)(g * v->noise[*noise_pos + i]);
             *noise_pos += n;
@@ -887,8 +893,8 @@ static int place_marks(sam_synth *s, const sam_segment *g, const sam_unit *u, fl
 }
 
 /* samples rendered since the engine's last 5000-sample output flush (Synth_RenderChunk) */
-int sam_synth_chunk_pos(const sam_synth *s) { return s->chunk_pos; }
-void sam_synth_chunk_reset(sam_synth *s) { s->chunk_pos = 0; }
+int sam_synth_chunk_pos(const sam_synth *s) { return s ? s->chunk_pos : 0; }
+void sam_synth_chunk_reset(sam_synth *s) { if (s) s->chunk_pos = 0; }
 
 /* Speak_NextSentence + Synth_RenderChunk (FUN_5ed42f7f / FUN_5ed43499). */
 int sam_synth_segment(sam_synth *s, const sam_segment *g_in, sam_pcm_cb cb, void *user)
@@ -908,6 +914,7 @@ int sam_synth_segment(sam_synth *s, const sam_segment *g_in, sam_pcm_cb cb, void
     if (!(sr > 0.0) || !isfinite(sr)) return -1;
     g = *g_in;
     if (!isfinite(g.dur) || g.dur < 0.0f || g.dur > 3600.0f) return -1;
+    if (g.n_knots < 0 || g.n_knots > SAM_MAX_KNOTS) return -1;
     memset(&u, 0, sizeof u);
 
     if (s->p.speed > 0.0f && s->p.speed != 1.0f) {
@@ -932,7 +939,7 @@ int sam_synth_segment(sam_synth *s, const sam_segment *g_in, sam_pcm_cb cb, void
         emit(out, n, cb, user);
         return 0;
     }
-    if (g.n_knots < 2 || g.n_knots > SAM_MAX_KNOTS) return -1;
+    if (g.n_knots < 2) return -1;
     if (unit_decode(v, g.unit, &s->noise_pos, &u, s->p.whisper) != 0) return -1;
     if (u.total <= 0 || u.nframes <= 0) { sam_unit_free(&u); return -1; }
 
