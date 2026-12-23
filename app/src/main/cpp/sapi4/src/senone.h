@@ -57,6 +57,8 @@ typedef struct SenoneTree {
 int32_t senone_header_load(void *stm, SenoneTree *t, GPTR(SenoneHeader) *out);
 // @0x63673312 (via 0x636732fa) stdcall: the senone trees from a TreeImage stream of the storage
 int32_t senone_tree_load(void *stg, const char *name, const PhoneSet *ps, GPTR(SenoneTree) *out);
+// Free a tree loaded by senone_tree_load (its header, tree block, strings and arrays).
+void senone_tree_free(SenoneTree *t);
 
 // @0x63674184 stdcall: senone of phone `cur` between `left` and `right` in HMM state `state`; `pos` is
 // the position in the word ('b'egin, 'e'nd, 's'ingle, 0 = middle; either case). -2 for bad arguments,

@@ -938,7 +938,10 @@ int32_t words_continue(int32_t idx, int32_t *consumed, int32_t *last) {
         vc_free(GP(char, GP(WordInput, *slot)->out[0]));
         GP(WordInput, *slot)->out[0] = 0;
     }
-    for (int k = 1; k < 9; k++) vc_free(GP(char, GP(WordInput, *slot)->out[k]));
+    for (int k = 1; k < 9; k++) {
+        if (GP(WordInput, *slot)->out[k]) vc_free(GP(char, GP(WordInput, *slot)->out[k]));
+        GP(WordInput, *slot)->out[k] = 0;
+    }
     WordInput *in = GP(WordInput, *slot);
     in->len = (int32_t)(GP(char, in->wr) - GP(char, in->rd));
     vc_EnterCriticalSection(DLLVAR(uint8_t, 0x63738b90));

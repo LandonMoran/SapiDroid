@@ -134,7 +134,7 @@ bad:
 static int load_books(void *stm, int32_t n, GPTR(GPTR(const Codebook)) *out) {
     if (!n) return 1;
     if (n < 0 || n > 64) return 0;
-    GPTR(const Codebook) *a = vc_malloc((size_t)(uint32_t)n * sizeof(GPTR(const Codebook)));
+    GPTR(const Codebook) *a = vc_calloc((size_t)(uint32_t)n, sizeof(GPTR(const Codebook)));
     GPSET(*out, a);
     if (!a) return 0;
     for (int32_t i = 0; i < n; i++) {
@@ -144,21 +144,46 @@ static int load_books(void *stm, int32_t n, GPTR(GPTR(const Codebook)) *out) {
     return 1;
 }
 
+static void free_books(GPTR(GPTR(const Codebook)) arr, int32_t n) {
+    if (!arr) return;
+    GPTR(const Codebook) *a = GP(GPTR(const Codebook), arr);
+    if (a && n > 0) {
+        for (int32_t i = 0; i < n; i++) {
+            const Codebook *cb = GP(const Codebook, a[i]);
+            if (!cb) continue;
+            if (cb->data) vc_free(GP(void, cb->data));
+            vc_free(GP(void, a[i]));
+        }
+    }
+    vc_free(GP(void, arr));
+}
+
+static void voc_inventory_free(VocVoice *v) {
+    if (!v) return;
+    free_books(v->lsf, v->n_lsf);
+    free_books(v->exc, v->n_exc);
+    free_books(v->dexc, v->n_dexc);
+    if (v->sine) vc_free(GP(void, v->sine));
+    if (v->window) vc_free(GP(void, v->window));
+    if (v->noise) vc_free(GP(void, v->noise));
+    vc_free(v);
+}
+
 VocVoice *voc_inventory_load(void *stm) {
     VocVoice *v = voc_header_load(stm);
     if (!v) return NULL;
     v->_00 = 0;
-    if (!load_books(stm, v->n_lsf, &v->lsf)) return NULL;
-    if (!load_books(stm, v->n_exc, &v->exc)) return NULL;
-    if (!load_books(stm, v->n_dexc, &v->dexc)) return NULL;
+    if (!load_books(stm, v->n_lsf, &v->lsf)) goto bad;
+    if (!load_books(stm, v->n_exc, &v->exc)) goto bad;
+    if (!load_books(stm, v->n_dexc, &v->dexc)) goto bad;
     uint32_t got = 0, size = 0;
-    if (vc_stm_read(stm, &v->_20, 4, &got) < 0 || got != 4) return NULL;
-    if (vc_stm_read(stm, &size, 4, &got) < 0 || got != 4) return NULL;
-    if (v->_20 < 0 || v->_20 > 100000 || size == 0 || size > 128u * 1024u * 1024u) return NULL;
-    if ((uint64_t)(uint32_t)v->_20 * 4u + 4u > size) return NULL;
+    if (vc_stm_read(stm, &v->_20, 4, &got) < 0 || got != 4) goto bad;
+    if (vc_stm_read(stm, &size, 4, &got) < 0 || got != 4) goto bad;
+    if (v->_20 < 0 || v->_20 > 100000 || size == 0 || size > 128u * 1024u * 1024u) goto bad;
+    if ((uint64_t)(uint32_t)v->_20 * 4u + 4u > size) goto bad;
     uint8_t *blob = vc_malloc(size);
-    if (!blob) return NULL;
-    if (vc_stm_read(stm, blob, size, &got) < 0 || got != size) { vc_free(blob); return NULL; }
+    if (!blob) goto bad;
+    if (vc_stm_read(stm, blob, size, &got) < 0 || got != size) { vc_free(blob); goto bad; }
     // count + 1 offsets, relative to the end of the offset table, become pointers
     uint32_t base_off = (uint32_t)v->_20 * 4u + 4u;
     uint8_t *base = blob + base_off;
@@ -168,16 +193,19 @@ VocVoice *voc_inventory_load(void *stm) {
 #else
     // (a portable build keeps the offsets and makes a separate table of host pointers)
     const uint8_t **u = vc_malloc(((size_t)(uint32_t)v->_20 + 1) * sizeof(*u));
-    if (!u) { vc_free(blob); return NULL; }
+    if (!u) { vc_free(blob); goto bad; }
     for (int32_t i = 0; i <= v->_20; i++) {
         uint32_t off;
         memcpy(&off, blob + (size_t)i * 4u, 4);
-        if (off > size - base_off) { vc_free(u); vc_free(blob); return NULL; }
+        if (off > size - base_off) { vc_free(u); vc_free(blob); goto bad; }
         u[i] = base + off;
     }
     v->units = u;
 #endif
     return v;
+bad:
+    voc_inventory_free(v);
+    return NULL;
 }
 
 int32_t voc_setup(VocSynthState *s, const VocVoice *v, int32_t unused) {
@@ -305,8 +333,9 @@ void voc_init(VocEngine *v, int32_t style) {
                     Effect *e2 = GP(Effect, s->effect);
                     if (e2) {
                         effect_free(e2);
-                        vc_free(e2);     // (the pointer is kept)
+                        vc_free(e2);
                     }
+                    GPSET(s->effect, (Effect *)(void *)0);
                 }
             }
             s->flags |= 8;
@@ -319,6 +348,30 @@ void voc_init(VocEngine *v, int32_t style) {
         }
 #undef ARG
     }
+}
+
+void voc_engine_free(VocEngine *v) {
+    if (!v) return;
+    VocSynthState *s = &v->st;
+    if (s->effect) {
+        Effect *ef = GP(Effect, s->effect);
+        if (ef) {
+            effect_free(ef);
+            vc_free(ef);
+        }
+        GPSET(s->effect, (Effect *)(void *)0);
+    }
+    if (s->unit) {
+        voc_unit_free(GP(VocUnit, s->unit));
+        GPSET(s->unit, (VocUnit *)(void *)0);
+    }
+    if (s->out) vc_free(GP(void, s->out));
+    if (s->fmem) vc_free(GP(void, s->fmem));
+    if (s->mem) vc_free(GP(void, s->mem));
+    if (s->last_lpc) vc_free(GP(void, s->last_lpc));
+    vc_event_close(v->ev_stop);
+    vc_event_close(v->ev_done);
+    vc_free(v);
 }
 
 VocSynthState *voc_state_ctor(VocSynthState *s) {

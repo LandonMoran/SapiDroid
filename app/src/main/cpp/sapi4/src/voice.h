@@ -198,3 +198,5 @@ void *empty_ctor(void *self);
 // @0x63681401 thiscall: the synthesis thread object's constructor: no converters, a lock, the stop and
 // done events, the current thread's handle, the table of thread priorities per level (level 3)
 VocEngine *voc_engine_ctor(VocEngine *v);
+// Free a synthesizer and everything its constructor/init allocated in it.
+void voc_engine_free(VocEngine *v);

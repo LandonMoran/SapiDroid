@@ -64,10 +64,10 @@ int s4_list_modes(const char *voice_dir, s4_mode *modes, int max);
  * a user lexicon (<voice_dir>/Lex/User.lex), loaded by the first engine of the process. NULL on failure
  * (with a message in err, if given). */
 s4_engine *s4_open(const char *voice_dir, const char *mode_name, char *err, size_t errlen);
-/* Closing releases the engine's queues and events. The engine's own teardown is not part of the
- * decompiled code, so some of its inner buffers stay allocated (tens of kilobytes per engine), and a
- * process can open at most 127 engines over its lifetime (the engine's table of word objects). The
- * voice data shared by engines of the same voice is loaded once and kept, as in the original. */
+/* Closing releases the engine's queues, events, front-end, unit-stage and synthesizer buffers and its
+ * word-object slot. A process can have at most 127 engines open at once (the engine's table of word
+ * objects); closing one releases its slot for reuse. The voice data and lexicons shared by engines of
+ * the same voice, and the DLL image, stay loaded once per process as in the original. */
 void s4_close(s4_engine *e);
 
 const s4_mode *s4_mode_info(const s4_engine *e);

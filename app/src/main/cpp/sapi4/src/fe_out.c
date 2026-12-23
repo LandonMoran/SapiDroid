@@ -327,6 +327,7 @@ void fe_text_item(FrontEnd *fe, FeThreadFrame *f) {
         }
         if (GP(char, fe->next) > GP(char, fe->text_last) + 1) {
             vc_free(GP(char, fe->text));
+            GPSET(fe->text, NULL);
             return;
         }
         if (f->res != 0x6f) {

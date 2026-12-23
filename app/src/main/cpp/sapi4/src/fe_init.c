@@ -3,6 +3,7 @@
 #include "fe_init.h"
 #include "fe_input.h"
 #include "fe_phrase.h"
+#include "fe_phones.h"
 #include "fe_word.h"
 #include "fe_lexer.h"
 #include "crt_vc.h"
@@ -192,6 +193,8 @@ int32_t words_open(int32_t mode, char *data) {
     WordInput *S = vc_malloc(sizeof(WordInput));
     GPSET(*slot, S);
     S = GP(WordInput, *slot);
+    if (!S) return -0x64;
+    memset(S, 0, sizeof *S);
     S->buf = 0;
     S->_04 = idx;
     S->rd = 0;
@@ -261,12 +264,56 @@ int32_t words_open(int32_t mode, char *data) {
     }
 }
 
+void words_close(int32_t idx) {
+    if (idx < 1 || idx > 0x80) return;
+    GPTR(WordInput) *slot = DLLPTR(WordInput, 0x63738968) + idx;
+    WordInput *in = GP(WordInput, *slot);
+    if (in) {
+        phrase_free(&in->p, in->p.mode);
+        if (in->buf) vc_free(GP(char, in->buf));
+        if (in->marks) vc_free(GP(int32_t, in->marks));
+        for (int k = 0; k < 9; k++)
+            if (in->out[k]) vc_free(GP(char, in->out[k]));
+        vc_free(in);
+        GPSET(*slot, (WordInput *)(void *)0);
+    }
+    GPTR(uint8_t) *w = WOBJS + idx;
+    if (*w) {
+        vc_free(GP(uint8_t, *w));
+        (*w) = 0;
+    }
+    if (*DLLVAR(int32_t, 0x63738b78) > 0) (*DLLVAR(int32_t, 0x63738b78))--;
+}
+
 void fe_entries_init(FrontEnd *fe) {
     fe->cap = 0x32;
     FeEntry *e = vc_malloc((size_t)(uint32_t)fe->cap * sizeof(FeEntry));
     fe->last = -1;
     GPSET(fe->entries, e);
     e[fe->cap - 1].pos = 2000000000;
+}
+
+void fe_free(FrontEnd *fe) {
+    if (!fe) return;
+    if (fe->words > 0) words_close(fe->words);
+    if (fe->entries) {
+        fe_entries_clear(fe);
+        vc_free(GP(FeEntry, fe->entries));
+        GPSET(fe->entries, (FeEntry *)(void *)0);
+    }
+    if (fe->text) vc_free(GP(char, fe->text));
+    vc_event_close(fe->abort_event);
+    vc_event_close(fe->done_event);
+    int32_t *ref = DLLVAR(int32_t, 0x63738bcc);
+    if (*ref > 0) {
+        (*ref)--;
+        if (*ref == 0) {
+            int32_t shared = *DLLVAR(int32_t, 0x63738bd0);
+            if (shared > 0) words_close(shared);
+            *DLLVAR(int32_t, 0x63738bd0) = 0;
+        }
+    }
+    vc_free(fe);
 }
 
 FrontEnd *fe_ctor(FrontEnd *fe) {

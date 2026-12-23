@@ -93,6 +93,7 @@ static void wide_to_char(char *out, size_t cap, const uint16_t *w) {
 }
 
 static void list_free(ModeList *l) {
+    if (!l) return;
     for (uint32_t i = 0; i < l->count; i++) vc_free(GP(void, GP(ListItem, l->items)[i].data));
     if (l->items) vc_free(GP(void, l->items));
     vc_free(l);
@@ -100,9 +101,10 @@ static void list_free(ModeList *l) {
 
 typedef struct Voices { ModeList *paths, *hdrs, *infos; } Voices;
 static void voices_load(Voices *vs, const char *voice_dir) {
-    vs->paths = list_ctor(vc_malloc(sizeof(ModeList)));
-    vs->hdrs = list_ctor(vc_malloc(sizeof(ModeList)));
-    vs->infos = list_ctor(vc_malloc(sizeof(ModeList)));
+    vs->paths = vc_malloc(sizeof(ModeList)); if (vs->paths) list_ctor(vs->paths);
+    vs->hdrs = vc_malloc(sizeof(ModeList)); if (vs->hdrs) list_ctor(vs->hdrs);
+    vs->infos = vc_malloc(sizeof(ModeList)); if (vs->infos) list_ctor(vs->infos);
+    if (!vs->paths || !vs->hdrs || !vs->infos) return;
     voices_enum(voice_dir ? voice_dir : "baked", vs->paths, vs->hdrs, vs->infos);
 }
 static void voices_free(Voices *vs) {
@@ -288,6 +290,28 @@ static int run_text(s4_engine *e, const char *text, unsigned flags, s4_pcm_fn fn
 
 // ---------------------------------------------------------------- engines
 
+// Release everything an engine owns, including a partially constructed one after a failed s4_open.
+// Shared process-wide data (voice tables, lexicons and the DLL image) stays loaded, as in the original.
+static void engine_free(s4_engine *e) {
+    if (!e) return;
+    Queue *qs[4] = { e->q_text, e->q_phones, e->q_units, e->q_audio };
+    for (int k = 0; k < 4; k++) {
+        Queue *q = qs[k];
+        if (!q) continue;
+        queue_drop(q);
+        vc_event_close(q->ev_nonempty);
+        vc_event_close(q->ev_full);
+        vc_event_close(q->ev_empty);
+        vc_event_close(q->ev_room);
+        if (q->items) vc_free(GP(void, q->items));
+        vc_free(q);
+    }
+    if (e->u) unit_free(e->u);
+    if (e->v) voc_engine_free(e->v);
+    if (e->fe) fe_free(e->fe);
+    free(e);
+}
+
 s4_engine *s4_open(const char *voice_dir, const char *mode_name, char *err, size_t errlen) {
     pthread_mutex_lock(&g_lock);
     s4_engine *e = NULL;
@@ -332,7 +356,6 @@ s4_engine *s4_open(const char *voice_dir, const char *mode_name, char *err, size
     queue_set_high(e->q_phones, 0x7fffffff);
     queue_set_high(e->q_units, 0x7fffffff);
     queue_set_high(e->q_audio, 0x7fffffff);
-    g_engines++;
     e->fe = fe_ctor(vc_calloc(1, sizeof(FrontEnd)));
     e->u = unit_ctor(vc_calloc(1, sizeof(UnitStage)));
     e->v = voc_engine_ctor(vc_calloc(1, sizeof(VocEngine)));
@@ -377,10 +400,11 @@ s4_engine *s4_open(const char *voice_dir, const char *mode_name, char *err, size
     unit_set_rate(e->u, e->lim.speed_default);
     e->pitch = e->lim.pitch_default;
     e->speed = e->lim.speed_default;
+    g_engines++;    // one active engine (the slot is released by s4_close)
     goto out;
 fail:
     vc_rand_use(NULL);
-    free(e);        // (the engine objects made so far are not torn down: see s4_close)
+    engine_free(e);
     e = NULL;
 out:
     if (have_voices) voices_free(&vs);
@@ -391,26 +415,9 @@ out:
 void s4_close(s4_engine *e) {
     if (!e) return;
     pthread_mutex_lock(&g_lock);
-    // The original's teardown (the engine object's destructor and the stages' own) is not part of the
-    // decompiled code: what is released here is what this library made and can account for - the
-    // queued items, the queues, the events. The stage objects' inner buffers, the word object's slot
-    // (128 per process) and the voice's share of the voice table stay allocated.
-    Queue *qs[4] = { e->q_text, e->q_phones, e->q_units, e->q_audio };
-    for (int k = 0; k < 4; k++) {
-        queue_drop(qs[k]);
-        vc_event_close(qs[k]->ev_nonempty);
-        vc_event_close(qs[k]->ev_full);
-        vc_event_close(qs[k]->ev_empty);
-        vc_event_close(qs[k]->ev_room);
-    }
-    vc_event_close(e->fe->abort_event);
-    vc_event_close(e->fe->done_event);
-    vc_event_close(e->u->ev_stop);
-    vc_event_close(e->u->ev_done);
-    vc_event_close(e->v->ev_stop);
-    vc_event_close(e->v->ev_done);
+    engine_free(e);
+    if (g_engines > 0) g_engines--;
     pthread_mutex_unlock(&g_lock);
-    free(e);
 }
 
 const s4_mode *s4_mode_info(const s4_engine *e) { return e ? &e->mode : NULL; }

@@ -27,8 +27,12 @@ void read_line(char *dst, int32_t n, char **src);       // @0x63676e8c stdcall
 void words_set_f624(int32_t idx, int32_t v);            // @0x63677ae1 stdcall
 // @0x63677045 stdcall: a word module for a voice (mode 0: the alternative prosody, its data text); the index
 int32_t words_open(int32_t mode, char *data);
+// Release one words_open slot (its word object, input buffers and tape copies).
+void words_close(int32_t idx);
 void fe_entries_init(FrontEnd *fe);                     // @0x636803b5 thiscall
 FrontEnd *fe_ctor(FrontEnd *fe);                        // @0x636834d4 thiscall
+// Free a front end and everything fe_ctor/fe_setup allocated in it.
+void fe_free(FrontEnd *fe);
 // @0x636835bc thiscall: queues, the voice description (+0x8d8 its pitch), window and message; 1
 int32_t fe_setup(FrontEnd *fe, uint8_t *queue_in, uint8_t *queue_out, const uint8_t *voice, int32_t voice_idx,
                  int32_t f50, int32_t unused, uint32_t hwnd, uint32_t msg, int32_t f8c);

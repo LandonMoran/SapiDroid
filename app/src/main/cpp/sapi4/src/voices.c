@@ -29,7 +29,7 @@ ModeList *list_ctor(ModeList *l) {
     return l;
 }
 
-uint32_t list_count(const ModeList *l) { return l->count; }
+uint32_t list_count(const ModeList *l) { return l ? l->count : 0; }
 
 int32_t list_grow(ModeList *l, uint32_t n) {
     uint32_t bytes = n * (uint32_t)sizeof(ListItem);

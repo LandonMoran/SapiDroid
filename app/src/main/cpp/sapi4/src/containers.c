@@ -376,6 +376,28 @@ static void scan_phone_line(const char *p, char *tok, int32_t *v[4]) {
     }
 }
 
+void phoneset_free(NamedTable *ps) {
+    if (!ps) return;
+    if (ps->items) {
+        GPTR(void) *items = GP(GPTR(void), ps->items);
+        for (int32_t i = 0; i < ps->count; i++)
+            if (items[i]) vc_free(GP(void, items[i]));
+        vc_free(GP(void, ps->items));
+    }
+    if (ps->names) {
+        HashTable *h = GP(HashTable, ps->names);
+        if (h->entries) vc_free(GP(void, h->entries));
+        vc_free(h);
+    }
+    if (ps->base) vc_free(GP(void, ps->base));
+    if (ps->left) vc_free(GP(void, ps->left));
+    if (ps->right) vc_free(GP(void, ps->right));
+    if (ps->ctx) vc_free(GP(void, ps->ctx));
+    if (ps->nparts) vc_free(GP(void, ps->nparts));
+    if (ps->kind) vc_free(GP(void, ps->kind));
+    vc_free(ps);
+}
+
 int32_t phoneset_load(void *stg, const char *name, GPTR(NamedTable) *out) {
     size_t n = strlen(name) + 1;
     uint16_t *w = vc_malloc(2 * n);

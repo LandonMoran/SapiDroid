@@ -284,6 +284,7 @@ int voc_synth_unit(VocSynthState *s, VocRequest *req) {
     vc_free(frames);
     vc_free(signs);
     voc_unit_free(GP(VocUnit, s->unit));
+    GPSET(s->unit, (VocUnit *)(void *)0);
     return ok;
 }
 

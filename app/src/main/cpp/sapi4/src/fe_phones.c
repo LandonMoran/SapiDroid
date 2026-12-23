@@ -458,7 +458,10 @@ void words_abort(int32_t idx) {
         vc_free(GP(char, S->out[0]));
         S->out[0] = 0;
     }
-    for (int k = 1; k < 9; k++) vc_free(GP(char, S->out[k]));
+    for (int k = 1; k < 9; k++) {
+        if (S->out[k]) vc_free(GP(char, S->out[k]));
+        S->out[k] = 0;
+    }
 }
 
 // the phone list as text, the floats exactly (for comparing builds; not part of the engine)

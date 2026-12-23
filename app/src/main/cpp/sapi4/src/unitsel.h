@@ -180,3 +180,5 @@ void unit_select(UnitStage *u, const char *ph, int n);
 // @0x636851da thiscall: constructor: no voice, no statistics, a lock, the stop and done events,
 // room for 10 units
 UnitStage *unit_ctor(UnitStage *u);
+// Free a unit stage and everything unit_ctor/unit_init allocated in it.
+void unit_free(UnitStage *u);

@@ -492,5 +492,18 @@ int32_t senone_tree_load(void *stg, const char *name, const PhoneSet *ps, GPTR(S
 bad:
     if (stm) vc_com_release(stm);
     GPSET(*out, (SenoneTree *)(void *)0);
+    senone_tree_free(t);
     return (int32_t)0x80004005u;
+}
+
+void senone_tree_free(SenoneTree *t) {
+    if (!t) return;
+    if (t->hdr) vc_free(GP(void, t->hdr));
+    if (t->phone_units) vc_free(GP(void, t->phone_units));
+    if (t->str_a) vc_free(GP(void, t->str_a));
+    if (t->roots) vc_free(GP(void, t->roots));
+    if (t->qbits) vc_free(GP(void, t->qbits));
+    if (t->nodes) vc_free(GP(void, t->nodes));
+    if (t->qlists) vc_free(GP(void, t->qlists));
+    vc_free(t);
 }

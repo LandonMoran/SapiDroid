@@ -49,6 +49,8 @@ int32_t phoneset_nparts(const NamedTable *ps, int32_t i);       // @0x6367fb77 s
 int32_t phone_spec_split(const char *s, char *a, char *b, char *c, char *d);
 // @0x6367f73d stdcall: the phone set from a stream of lines "name kind a base b" (see the code)
 int32_t phoneset_load(void *stg, const char *name, GPTR(NamedTable) *out);
+// Free a phone set loaded by phoneset_load (the table, its arrays, hash table and name copies).
+void phoneset_free(NamedTable *ps);
 // @0x6367fb1e stdcall: index of a name, or -1
 int named_index(const NamedTable *t, const char *key);
 // @0x6367fb43 stdcall: item i

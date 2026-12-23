@@ -271,6 +271,38 @@ int32_t unit_init(UnitStage *u, uint8_t *qin, uint8_t *qout, void *stg, const ui
     return 1;
 }
 
+void unit_free(UnitStage *u) {
+    if (!u) return;
+    if (u->lattice) {
+        AltRules *r = GP(AltRules, u->lattice);
+        int n = u->senone_base;
+        if (n < 0) n = 0;
+        if (n > 256) n = 256;
+        for (int i = 0; i < n; i++) alt_clear_bucket((GPTR(AltBucket) *)(void *)&r->bucket[i]);
+        vc_free(r);
+    }
+    if (u->tree) {
+        SenoneTree *t = GP(SenoneTree, u->tree);
+        senone_tree_free(t);
+        GPSET(u->tree, (SenoneTree *)(void *)0);
+    }
+    if (u->phone_names) {
+        NamedTable *ps = GP(NamedTable, u->phone_names);
+        phoneset_free(ps);
+        GPSET(u->phone_names, (NamedTable *)(void *)0);
+    }
+    for (int i = 0; i < 150; i++) {
+        if (u->stats[i]) vc_free(GP(void, u->stats[i]));
+        u->stats[i] = 0;
+    }
+    if (u->recs) vc_free(GP(void, u->recs));
+    if (u->ids) vc_free(GP(void, u->ids));
+    if (u->senones) vc_free(GP(void, u->senones));
+    vc_event_close(u->ev_stop);
+    vc_event_close(u->ev_done);
+    vc_free(u);
+}
+
 UnitStage *unit_ctor(UnitStage *u) {
     u->out = 0;
     u->in = 0;
