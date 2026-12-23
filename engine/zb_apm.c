@@ -98,8 +98,8 @@ static uint8_t *zb_apm_map(const char *path, size_t *n, int *mapped)
         int fd = open(path, O_RDONLY);
         if (fd >= 0) {
             struct stat st;
-            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
-                (uint64_t)st.st_size <= (uint64_t)SIZE_MAX) {
+            int regular = fstat(fd, &st) == 0 && S_ISREG(st.st_mode);
+            if (regular && st.st_size > 0 && (uint64_t)st.st_size <= (uint64_t)SIZE_MAX) {
                 void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
                 if (m != MAP_FAILED) {
                     close(fd);
@@ -109,6 +109,8 @@ static uint8_t *zb_apm_map(const char *path, size_t *n, int *mapped)
                 }
             }
             close(fd);
+            /* A FIFO or other non-regular path must not be reopened: readfile() would block. */
+            if (!regular) return NULL;
         }
     }
 #endif
