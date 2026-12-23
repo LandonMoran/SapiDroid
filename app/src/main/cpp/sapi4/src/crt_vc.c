@@ -280,6 +280,21 @@ static void find_fill(void *data, const char *name) {
     *(uint32_t *)data = 0x20;       // FILE_ATTRIBUTE_ARCHIVE
     snprintf((char *)data + 0x2c, 260, "%s", name);
 }
+static void find_clear(VcFind *f) {
+    for (int i = 0; i < f->count; i++) free(f->names[i]);
+    free(f->names);
+    memset(f, 0, sizeof *f);
+}
+static int find_add(VcFind *f, const char *name) {
+    if (f->count < 0 || (size_t)f->count >= ((size_t)-1) / sizeof(char *) - 1) return 0;
+    char **names = realloc(f->names, sizeof(char *) * (size_t)(f->count + 1));
+    if (!names) return 0;
+    f->names = names;
+    char *copy = strdup(name);
+    if (!copy) return 0;
+    f->names[f->count++] = copy;
+    return 1;
+}
 uint32_t vc_FindFirstFileA(const char *pattern, void *data) {
     char dir[1024], pat[260];
     const char *bs = strrchr(pattern, '\\');
@@ -290,11 +305,11 @@ uint32_t vc_FindFirstFileA(const char *pattern, void *data) {
     while (slot < 8 && vc_finds[slot].names) slot++;
     if (slot == 8) return 0xffffffffu;
     VcFind *f = &vc_finds[slot];
+    memset(f, 0, sizeof *f);
     if (vc_files) {
         for (int i = 0; i < vc_nfiles; i++) {
             if (!wild(pat, vc_files[i].name)) continue;
-            f->names = realloc(f->names, sizeof(char *) * (size_t)(f->count + 1));
-            f->names[f->count++] = strdup(vc_files[i].name);
+            if (!find_add(f, vc_files[i].name)) { find_clear(f); return 0xffffffffu; }
         }
     } else {
         DIR *d = opendir(dir);
@@ -302,8 +317,7 @@ uint32_t vc_FindFirstFileA(const char *pattern, void *data) {
         struct dirent *de;
         while ((de = readdir(d))) {
             if (de->d_name[0] == '.' || !wild(pat, de->d_name)) continue;
-            f->names = realloc(f->names, sizeof(char *) * (size_t)(f->count + 1));
-            f->names[f->count++] = strdup(de->d_name);
+            if (!find_add(f, de->d_name)) { closedir(d); find_clear(f); return 0xffffffffu; }
         }
         closedir(d);
     }

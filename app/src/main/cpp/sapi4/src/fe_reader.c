@@ -823,13 +823,16 @@ uint8_t phone_code(const char *name) {
 }
 
 char *phones_to_codes(const char *pron) {
+    if (!pron) return NULL;
     char *b = vc_malloc(strlen(pron) + 1);
+    if (!b) return NULL;
     strcpy(b, pron);
     size_t n = strlen(b);
     char *end = b + n;
     for (char *p = b; p <= end; p++)
         if (*p == ' ') *p = 0;
     char *out = vc_malloc(n + 10), *o = out;
+    if (!out) { vc_free(b); return NULL; }
     out[0] = 0;
     char *s = b;
     while (s < end) {
@@ -882,6 +885,7 @@ static int key_cmp(const void *a, const void *b) {
 }
 
 GPTR(char) user_lex_find(const char *word, const UserLex *t) {
+    if (!word || !t || !t->entries || t->count <= 0) return 0;
     char *k = vc_malloc(strlen(word) + 1);
     if (!k) return 0;
     strcpy(k, word);
@@ -913,6 +917,7 @@ int32_t user_lex_word(char *word, GPTR(char) *out) {
     if (*s) return 0;
     size_t n = (size_t)(wend - start);
     char *key = vc_malloc(n + 1);
+    if (!key) return 0;
     memcpy(key, start, n);
     key[n] = 0;
     GPTR(char) pron = user_lex_find(key, GP(UserLex, *DLLPTR(UserLex, 0x63738b74)));
@@ -923,6 +928,7 @@ int32_t user_lex_word(char *word, GPTR(char) *out) {
     if (!codes) return 0;
     size_t pre = (size_t)(start - word);
     char *res = vc_malloc(strlen(wend) + pre + strlen(codes) + 7);
+    if (!res) { vc_free(codes); return 0; }
     memcpy(res, word, pre);
     sprintf(res + pre, DLLVAR(const char, 0x6371da20), 0x10, codes, 0x10, wend);     // " %c %s %c %s"
     GPSET(*out, res);

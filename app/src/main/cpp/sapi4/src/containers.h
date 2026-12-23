@@ -71,7 +71,7 @@ IntVec *intvec_ctor(IntVec *v);
 // @0x63688165 thiscall: free the data (the vector itself is freed by the caller)
 void intvec_free_data(IntVec *v);
 // @0x63688175 thiscall: make room for n (realloc when n > cap), set the growth step (<= 0: 10)
-void intvec_reserve(IntVec *v, int n, int step);
+int intvec_reserve(IntVec *v, int n, int step);
 
 typedef struct VecArray {
     float beam;             // 0x00 prune candidates scoring above this (0: off)

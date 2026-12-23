@@ -73,13 +73,18 @@ void wstr_copy(uint16_t *dst, const uint16_t *src) {
 
 // the path as the wide string StgOpenStorage takes (MultiByteToWideChar, ANSI code page)
 static uint16_t *wide_path(const char *path) {
-    uint16_t *w = vc_malloc(strlen(path) * 2 + 2);
-    vc_MultiByteToWideChar_cp1252((const uint8_t *)path, (int)strlen(path) + 1, w);
+    if (!path) return NULL;
+    size_t len = strlen(path);
+    if (len > (SIZE_MAX - 2) / 2) return NULL;
+    uint16_t *w = vc_malloc(len * 2 + 2);
+    if (!w) return NULL;
+    vc_MultiByteToWideChar_cp1252((const uint8_t *)path, (int)len + 1, w);
     return w;
 }
 
 static int32_t open_storage(const char *path, void **stg) {
     uint16_t *w = wide_path(path);
+    if (!w) return (int32_t)0x8007000eu;
     vc_EnterCriticalSection(CS);
     int32_t hr = vc_StgOpenStorage(w, 0x20, stg);
     vc_LeaveCriticalSection(CS);

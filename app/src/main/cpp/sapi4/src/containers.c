@@ -73,12 +73,17 @@ void intvec_free_data(IntVec *v) {
     if (v->data) vc_free(GP(void, v->data));
 }
 
-void intvec_reserve(IntVec *v, int n, int step) {
+int intvec_reserve(IntVec *v, int n, int step) {
+    if (!v) return -1;
     if (n > v->cap) {
-        GPSET(v->data, (int32_t *)vc_realloc(GP(void, v->data), (size_t)(uint32_t)(n * 4)));
+        if (n < 0 || (uint64_t)(uint32_t)n * 4u > SIZE_MAX) return -1;
+        void *np = vc_realloc(GP(void, v->data), (size_t)(uint32_t)n * 4u);
+        if (!np) return -1;
+        GPSET(v->data, (int32_t *)np);
         v->cap = n;
     }
     v->step = step > 0 ? step : 10;
+    return 0;
 }
 
 VecArray *vecarray_ctor(VecArray *a) {
@@ -98,10 +103,12 @@ void vecarray_destroy(VecArray *a) {
 }
 
 int vecarray_init(VecArray *a, int n, int cap, int step) {
+    if (!a) return -1;
     a->count = n;
-    GPTR(IntVec) *items = vc_malloc((size_t)(uint32_t)n * sizeof(GPTR(IntVec)));
+    if (n < 0) { a->count = 0; return -1; }
+    GPTR(IntVec) *items = n ? vc_malloc((size_t)(uint32_t)n * sizeof(GPTR(IntVec))) : NULL;
     GPSET(a->items, items);
-    if (!items) return -1;
+    if (n && !items) { a->count = 0; return -1; }
     for (int i = 0; i < a->count; i++) {
         IntVec *v = vc_malloc(sizeof(IntVec));
         GPSET(items[i], v ? intvec_ctor(v) : NULL);
@@ -109,32 +116,42 @@ int vecarray_init(VecArray *a, int n, int cap, int step) {
             a->count = i;
             return -1;
         }
-        intvec_reserve(GP(IntVec, items[i]), cap, step);
+        if (intvec_reserve(GP(IntVec, items[i]), cap, step) < 0) {
+            a->count = i + 1;
+            return -1;
+        }
     }
     return 0;
 }
 
 int blob_copy80(const void *src, Blob *out) {
-    out->bytes = 0x50;
+    if (!src || !out) return 0;
     void *d = vc_malloc(0x50);
     GPSET(out->data, d);
+    if (!d) { out->bytes = 0; out->type = 4; return 0; }
+    out->bytes = 0x50;
     memcpy(d, src, (size_t)out->bytes);
     out->type = 4;
     return 1;
 }
 
 int32_t intvec_append(IntVec *v, int32_t x) {
+    if (!v || v->count < 0) return -1;
     if (v->count >= v->cap) {
-        v->cap += v->step;
-        GPSET(v->data, (int32_t *)vc_realloc(GP(void, v->data), (size_t)(uint32_t)(v->cap * 4)));
+        int add = v->step > 0 ? v->step : 10;
+        if (v->cap > INT32_MAX - add) return -1;
+        if (intvec_reserve(v, v->cap + add, v->step) < 0) return -1;
     }
+    if (!GP(int32_t, v->data)) return -1;
     GP(int32_t, v->data)[v->count] = x;
     return v->count++;
 }
 
 int32_t vecarray_append(VecArray *a, int32_t i, int32_t x) {
-    if (i > a->count || i < 0) return -1;
-    intvec_append(GP(IntVec, GP(GPTR(IntVec), a->items)[i]), x);
+    if (!a || !a->items || i > a->count || i < 0) return -1;
+    IntVec *v = GP(IntVec, GP(GPTR(IntVec), a->items)[i]);
+    if (!v) return -1;
+    if (intvec_append(v, x) < 0) return -1;
     return 0;
 }
 

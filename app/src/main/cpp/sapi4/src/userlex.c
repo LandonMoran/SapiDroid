@@ -34,6 +34,8 @@ uint8_t old_code(const char *s) {
 }
 
 int32_t old_codes(const char *pron, GPTR(char) *out) {
+    int32_t flag = 0;
+    if (!pron) { GPSET(*out, (char *)NULL); return flag; }
     if (*DLLVAR(int32_t, 0x6373850c) == 0) {
         static const uint32_t names[11] = { 0x6371c0b0, 0x6371c0ac, 0x6371c0a8, 0x6371c0a4, 0x6371c0a0, 0x6371c09c,
                                             0x6371c098, 0x6371c094, 0x6371c090, 0x6371c08c, 0x6371c088 };
@@ -45,9 +47,15 @@ int32_t old_codes(const char *pron, GPTR(char) *out) {
             *DLLVAR(uint8_t, dest[k]) = v;
         }
     }
-    int32_t flag = 0;
     signed char st = 0;
-    char *b = vc_malloc(strlen(pron) * 2 + 2), *o0 = vc_malloc(strlen(pron) * 2 + 2), *o = o0;
+    size_t plen = strlen(pron);
+    char *b = vc_malloc(plen * 2 + 2), *o0 = vc_malloc(plen * 2 + 2), *o = o0;
+    if (!b || !o0) {
+        vc_free(b);
+        vc_free(o0);
+        GPSET(*out, (char *)NULL);
+        return flag;
+    }
     strcpy(b, pron);
     b[strlen(b) + 1] = 0;
     char *s = b;
@@ -142,6 +150,12 @@ done:
         *dst = dl;
     }
     char *r = vc_malloc(strlen(b) + 1);
+    if (!r) {
+        GPSET(*out, (char *)NULL);
+        vc_free(b);
+        vc_free(o0);
+        return flag;
+    }
     GPSET(*out, r);
     strcpy(r, b);
     vc_free(b);
@@ -152,8 +166,10 @@ done:
 int32_t lex_pron_convert(const char *src, GPTR(char) *out) {
     char *d = vc_malloc(strlen(src) + 1), *o = d;
     GPSET(*out, d);
+    if (!d) return 1;
     *o = 0;
     char *w = vc_malloc(strlen(src) + 1), *t = w;
+    if (!w) { GPSET(*out, (char *)NULL); vc_free(d); return 1; }
     strcpy(w, src);
     for (;;) {
         char *sp = strchr(t, ' ');
@@ -184,10 +200,13 @@ int32_t lex_pron_convert(const char *src, GPTR(char) *out) {
 
 int32_t lex_pron_names(char *s0, GPTR(char) *out) {
     GPTR(char) sg;
+    if (!s0) { GPSET(*out, (char *)NULL); return 1; }
     int32_t r = old_codes(s0, &sg);
     char *s = GP(char, sg);
+    if (!s) { GPSET(*out, (char *)NULL); return 1; }
     char *d = vc_malloc(strlen(s) * 4 + 1), *o = d;
     GPSET(*out, d);
+    if (!d) { vc_free(s); return 1; }
     signed char st = 0;
     const char *tab = DLLVAR(const char, 0x6369e3f8);
     for (const char *p = s; *p; p++) {
@@ -236,10 +255,10 @@ int32_t user_lex_load(UserLex *t) {
         return (int32_t)e;
     }
     uint32_t size = vc_GetFileSize(h);
-    if (size == 0xffffffffu) return (int32_t)0x80004005;
+    if (size == 0xffffffffu) { vc_CloseHandle(h); return (int32_t)0x80004005; }
     size++;
     char *buf = vc_malloc(size);
-    if (!buf) return (int32_t)0x8007000e;
+    if (!buf) { vc_CloseHandle(h); return (int32_t)0x8007000e; }
     uint32_t got;
     if (!vc_ReadFile(h, buf, size - 1, &got)) {
         uint32_t e = vc_GetLastError();
@@ -255,25 +274,33 @@ int32_t user_lex_load(UserLex *t) {
     int32_t lines = -1;
     for (char *p = strchr(buf, '\r'); p; p = strchr(p + 1, '\r')) lines++;
     char *s = buf + strlen(hdr);
+    if (lines < 0) lines = 0;
     t->_0c = 0;
     t->count = lines;
     t->cap = lines;
     GPTR(LexEntry) *ents = vc_realloc(GP(void, t->entries), (size_t)(uint32_t)lines * sizeof(GPTR(LexEntry)));
+    if (!ents && lines > 0) {
+        vc_free(GP(void, t->entries));
+        GPSET(t->entries, (GPTR(LexEntry) *)NULL);
+        t->count = 0;
+        t->cap = 0;
+        vc_free(buf);
+        return (int32_t)0x8007000e;
+    }
     GPSET(t->entries, ents);
-    if (!ents) goto oom;
     const char *prev = DLLVAR(const char, 0x6373851c);
     int32_t i = 0;
     LexEntry *e = NULL;
     for (; i < t->count; i++) {
         e = vc_malloc(sizeof(LexEntry));
-        if (!e) goto oom;
+        if (!e) goto oom_e;
         memset(e, 0, sizeof *e);
         char *tab = strchr(s, '\t');
         if (!tab) goto check;
         size_t l = (size_t)(tab - s);
         char *w = vc_malloc(l + 1);
         GPSET(e->word, w);
-        if (!w) goto oom;
+        if (!w) goto oom_e;
         memcpy(w, s, l);
         w[l] = 0;
         if (lex_word_bad(w)) goto check;
@@ -285,13 +312,14 @@ int32_t user_lex_load(UserLex *t) {
         l = (size_t)(cr - s);
         char *pr = vc_malloc(l + 1);
         GPSET(e->pron, pr);
-        if (!pr) goto oom;
+        if (!pr) goto oom_e;
         memcpy(pr, s, l);
         pr[l] = 0;
         GPTR(char) t1;
         GPTR(char) t2;
-        lex_pron_convert(pr, &t1);
-        int32_t bad = lex_pron_names(GP(char, t1), &t2);
+        int32_t bad = lex_pron_convert(pr, &t1);
+        if (!bad) bad = lex_pron_names(GP(char, t1), &t2);
+        else GPSET(t2, (char *)NULL);
         free_if_a(GPN(char, t1));
         free_if_b(GPN(char, t2));
         if (bad) goto check;
@@ -311,18 +339,37 @@ check:
     }
     while (--i >= 0) {
         LexEntry *x = GP(LexEntry, GP(GPTR(LexEntry), t->entries)[i]);
+        if (!x) continue;
         vc_free(GPN(char, x->word));
         vc_free(GPN(char, x->pron));
         vc_free(x);
     }
+    vc_free(GP(void, t->entries));
+    GPSET(t->entries, (GPTR(LexEntry) *)NULL);
     t->count = 0;
-    GPSET(t->entries, (GPTR(LexEntry) *)vc_realloc(GP(void, t->entries), (size_t)(uint32_t)t->cap * sizeof(GPTR(LexEntry))));
+    t->cap = 0;
     vc_free(buf);
     return (int32_t)0x80004005;
+oom_e:
+    if (e) {
+        vc_free(GPN(char, e->word));
+        vc_free(GPN(char, e->pron));
+        vc_free(e);
+    }
+    while (--i >= 0) {
+        LexEntry *x = GP(LexEntry, GP(GPTR(LexEntry), t->entries)[i]);
+        if (!x) continue;
+        vc_free(GPN(char, x->word));
+        vc_free(GPN(char, x->pron));
+        vc_free(x);
+    }
+    vc_free(GP(void, t->entries));
+    GPSET(t->entries, (GPTR(LexEntry) *)NULL);
+    t->count = 0;
+    t->cap = 0;
+    vc_free(buf);
+    return (int32_t)0x8007000e;
 bad_file:
     vc_free(buf);
     return (int32_t)0x80004005;
-oom:
-    vc_free(buf);
-    return (int32_t)0x8007000e;
 }

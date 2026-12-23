@@ -121,22 +121,40 @@ int32_t word_set_rate(int32_t idx, int32_t v) {
 
 void user_lex_builtin(GPTR(UserLex) *out) {
     vc_EnterCriticalSection(CS);
+    if (!out) { vc_LeaveCriticalSection(CS); return; }
     if (*DLLVAR(int32_t, 0x63738518) == 0) {
+        GPSET(*out, (UserLex *)(void *)0);
+        int32_t count = *DLLVAR(int32_t, 0x6371d780);
         UserLex *t = vc_malloc(sizeof(UserLex));
-        GPSET(*out, t);
+        if (!t) { vc_LeaveCriticalSection(CS); return; }
         t->_0c = 0;
-        t->count = *DLLVAR(int32_t, 0x6371d780);
-        t->cap = t->count;
-        GPSET(t->entries, (GPTR(LexEntry) *)vc_malloc((size_t)(uint32_t)t->count * sizeof(GPTR(LexEntry))));
+        t->count = count;
+        t->cap = count;
+        GPTR(LexEntry) *entries = count > 0 ?
+            (GPTR(LexEntry) *)vc_malloc((size_t)(uint32_t)count * sizeof(GPTR(LexEntry))) : NULL;
+        if (count > 0 && !entries) {
+            vc_free(t);
+            vc_LeaveCriticalSection(CS);
+            return;
+        }
+        GPSET(t->entries, entries);
         char *p = DLLVAR(char, 0x6371c5e8);     // word, pronunciation, word, ...
-        for (int32_t i = 0; i < t->count; i++) {
+        for (int32_t i = 0; i < count; i++) {
             LexEntry *e = vc_malloc(sizeof(LexEntry));
-            GPSET(GP(GPTR(LexEntry), t->entries)[i], e);
+            if (!e) {
+                for (int32_t j = 0; j < i; j++) vc_free(GP(LexEntry, entries[j]));
+                vc_free(entries);
+                vc_free(t);
+                vc_LeaveCriticalSection(CS);
+                return;
+            }
+            GPSET(entries[i], e);
             GPSET(e->word, p);
             p += strlen(p) + 1;
-            GPSET(GP(LexEntry, GP(GPTR(LexEntry), t->entries)[i])->pron, p);
+            GPSET(e->pron, p);
             p += strlen(p) + 1;
         }
+        GPSET(*out, t);
     }
     (*DLLVAR(int32_t, 0x63738518))++;
     vc_LeaveCriticalSection(CS);
@@ -144,14 +162,21 @@ void user_lex_builtin(GPTR(UserLex) *out) {
 
 void user_lex_file(GPTR(UserLex) *out) {
     vc_EnterCriticalSection(CS);
+    if (!out) { vc_LeaveCriticalSection(CS); return; }
     if (*DLLVAR(int32_t, 0x63738514) == 0) {
+        GPSET(*out, (UserLex *)(void *)0);
         UserLex *t = vc_malloc(sizeof(UserLex));
-        GPSET(*out, t);
+        if (!t) { vc_LeaveCriticalSection(CS); return; }
         t->_0c = 0;
         t->count = 0;
         t->cap = 0;
-        GPSET(t->entries, (GPTR(LexEntry) *)vc_malloc(0));
-        user_lex_load(t);
+        GPSET(t->entries, (GPTR(LexEntry) *)NULL);
+        if (user_lex_load(t) < 0) {
+            vc_free(t);
+            vc_LeaveCriticalSection(CS);
+            return;
+        }
+        GPSET(*out, t);
     }
     (*DLLVAR(int32_t, 0x63738514))++;
     vc_LeaveCriticalSection(CS);

@@ -106,7 +106,7 @@ int unit_prosody(UnitStage *u, const PhoneIn *ph, int n, int32_t *last, int next
     const double K = 0.0;
     float scale = (float)((double)u->amp * (double)1.5259021893143654e-05f);
     UnitRec *recs = GP(UnitRec, u->recs);
-    if (!recs || !GP(void, u->senones)) return -1;
+    if (!recs || !GP(void, u->senones) || u->cap < 0 || n > u->cap) return -1;
     for (int i = 0; i < n; i++) {
         UnitRec *r = recs + i;
         if (ph[i].nstates < 0 || ph[i].nstates > 5) return -1;
@@ -162,7 +162,7 @@ int unit_prosody(UnitStage *u, const PhoneIn *ph, int n, int32_t *last, int next
     out->bytes *= 0x50;
     UnitOut *o = vc_malloc((size_t)(uint32_t)out->bytes);
     GPSET(out->units, o);
-    if (!o) return -1;
+    if (!o) { out->bytes = 0; return -1; }
     recs = GP(UnitRec, u->recs);
     const SenoneTree *tree = GP(const SenoneTree, u->tree);
     const NamedTable *pet = GP(const NamedTable, u->phone_names);
@@ -592,7 +592,12 @@ void unit_send(UnitStage *u, UnitOutBuf *units) {
     Blob *blobs = vc_malloc((size_t)n * sizeof(Blob));
     if (!blobs) return;
     memset(blobs, 0, (size_t)n * sizeof(Blob));
-    for (int32_t i = 0; i < (int32_t)n; i++) blob_copy80(src + i, blobs + i);
+    for (int32_t i = 0; i < (int32_t)n; i++)
+        if (!blob_copy80(src + i, blobs + i)) {
+            for (int32_t j = 0; j < i; j++) vc_free(GP(void, blobs[j].data));
+            vc_free(blobs);
+            return;
+        }
     int drop = locked_get_2cc(u) != 0;
     if (!drop) {
         if (vc_WaitForMultipleObjects(2, u->wait_out, 0, 0xffffffffu) == 0) drop = 1;
@@ -744,8 +749,10 @@ int lattice_match(const char *key, const int16_t *sen, int32_t n_rest, int32_t *
         if (len < 0 || len > n_rest) continue;
         uint8_t fl = GP(const uint8_t, b->flags)[r];
         if (fl & 0xc) {
+            if (!b->nleft || !b->nright || !b->left || !b->right) continue;
             int32_t nl = GP(const uint8_t, b->nleft)[r];
             int32_t nr = GP(const uint8_t, b->nright)[r];
+            if (nl < 0 || nr < 0) continue;
             const int16_t *la = GP(const int16_t, GP(GPTR(const int16_t), b->left)[r]);
             const int16_t *ra = GP(const int16_t, GP(GPTR(const int16_t), b->right)[r]);
             if (nl > 0 && (!la || array_lacks(sen[i], nl, la))) continue;
@@ -756,7 +763,7 @@ int lattice_match(const char *key, const int16_t *sen, int32_t n_rest, int32_t *
         if (!(fl & 2)) l2--;
         for (; k < l2; k++) {
             if (k < 0 || k >= n_rest) break;
-            vecarray_append(va, i + k, b->first_id + r + 1);
+            if (vecarray_append(va, i + k, b->first_id + r + 1) < 0) return 0;
         }
         *pos = r + 1;
         return 1;
@@ -832,6 +839,8 @@ int32_t unit_lattice_apply(UnitStage *u, GPTR(PhoneIn) *php, int32_t *n, int32_t
     const int32_t *res = GP(const int32_t, va->result);
     if (!res) return m;
     if (!GP(const AltRules, u->lattice)) return m;
+    if (!GP(UnitRec, u->recs) || !GP(int16_t, u->ids) || !GP(int16_t, u->senones) || u->cap <= 0)
+        return m;
 #define PH GP(PhoneIn, *php)
 #define SKIP_MARKS() while (pi < *n && PH && is_mark_ph(PH + pi)) pi++
     const NamedTable *pet = GP(const NamedTable, u->phone_names);
@@ -897,9 +906,29 @@ int32_t unit_lattice_apply(UnitStage *u, GPTR(PhoneIn) *php, int32_t *n, int32_t
                     drop = 1;
                 } else {
                     int32_t oldn = *n;
-                    if (oldn <= 0 || oldn > (INT32_MAX / 100) - 1) break;
+                    if (oldn <= 0 || oldn > (INT32_MAX / 100) - 1 || k < 0) return m;
+                    /* Grow the tables first.  A failed realloc leaves the old logical size intact
+                     * (a pointer that moved is kept so there is no leak and u->cap still matches
+                     * every array within its old limit). */
+                    int32_t new_limit = limit + 1;
+                    int32_t need = new_limit > k + 2 ? new_limit : k + 2;
+                    if (u->cap < need) {
+                        int32_t newcap = delta + m + 4;
+                        if (newcap < need) newcap = need;
+                        if (newcap <= u->cap || newcap > 0x100000) return m;
+                        UnitRec *nr = (UnitRec *)vc_realloc(GP(void, u->recs), (size_t)(uint32_t)newcap * 0x4cu);
+                        if (!nr) return m;
+                        GPSET(u->recs, nr);
+                        int16_t *ni = (int16_t *)vc_realloc(GP(void, u->ids), (size_t)(uint32_t)newcap * 2u);
+                        if (!ni) return m;
+                        GPSET(u->ids, ni);
+                        int16_t *ns = (int16_t *)vc_realloc(GP(void, u->senones), (size_t)(uint32_t)newcap * 2u);
+                        if (!ns) return m;
+                        GPSET(u->senones, ns);
+                        u->cap = newcap;
+                    }
                     PhoneIn *nph = (PhoneIn *)vc_realloc(GP(void, *php), (size_t)(uint32_t)(oldn + 1) * 100u);
-                    if (!nph) break;
+                    if (!nph) return m;
                     GPSET(*php, nph);
                     *n = oldn + 1;
                     memmove(PH + pi + 1, PH + pi, (size_t)(uint32_t)(oldn - pi) * 100u);
@@ -911,23 +940,16 @@ int32_t unit_lattice_apply(UnitStage *u, GPTR(PhoneIn) *php, int32_t *n, int32_t
                     copy_name16(PH[pi].name, nm);
                     delta++;
                     limit++;
-                    if (u->cap < limit) {
-                        int32_t newcap = delta + m + 3;
-                        if (newcap <= u->cap || newcap > 0x100000) break;
-                        UnitRec *nr = (UnitRec *)vc_realloc(GP(void, u->recs), (size_t)(uint32_t)newcap * 0x4cu);
-                        if (!nr) break;
-                        GPSET(u->recs, nr);
-                        int16_t *ni = (int16_t *)vc_realloc(GP(void, u->ids), (size_t)(uint32_t)newcap * 2u);
-                        if (!ni) break;
-                        GPSET(u->ids, ni);
-                        int16_t *ns = (int16_t *)vc_realloc(GP(void, u->senones), (size_t)(uint32_t)newcap * 2u);
-                        if (!ns) break;
-                        GPSET(u->senones, ns);
-                        u->cap = newcap;
-                    }
                     UnitRec *r = GP(UnitRec, u->recs);
                     int16_t *ids = GP(int16_t, u->ids), *sen = GP(int16_t, u->senones);
-                    if (!r || !ids || !sen || k < 0 || k + 1 >= u->cap) break;
+                    if (!r || !ids || !sen || k + 1 >= u->cap) {
+                        /* The phone array changed but the unit tables did not: undo the count
+                         * mismatch and stop this edit safely. */
+                        *n = oldn;
+                        delta--;
+                        limit--;
+                        return m;
+                    }
                     memmove(r + k + 1, r + k, (size_t)(uint32_t)(u->cap - (k + 1)) * 0x4cu);
                     memmove(ids + k + 1, ids + k, (size_t)(uint32_t)(u->cap - (k + 1)) * 2u);
                     memmove(sen + k + 1, sen + k, (size_t)(uint32_t)(u->cap - (k + 1)) * 2u);

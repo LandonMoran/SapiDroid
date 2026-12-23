@@ -360,6 +360,7 @@ s4_engine *s4_open(const char *voice_dir, const char *mode_name, char *err, size
     e->u = unit_ctor(vc_calloc(1, sizeof(UnitStage)));
     e->v = voc_engine_ctor(vc_calloc(1, sizeof(VocEngine)));
     uint16_t *wpath = vc_malloc(2 * (strlen(vpath) + 1));
+    if (!wpath) { err_set(err, errlen, "out of memory"); goto fail; }
     vc_MultiByteToWideChar_cp1252((const uint8_t *)vpath, (int)strlen(vpath) + 1, wpath);
     void *stg = NULL;
     int32_t hr = vc_StgOpenStorage(wpath, 0x20, &stg);
