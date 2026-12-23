@@ -72,6 +72,8 @@ static void ruletab_init(ruletab *t, const uint8_t *b, size_t n)
     npar = zf_rd32(b + 4); nwords = zf_rd32(b + 8);
     po = zf_rd32(b + 0xc); wo = zf_rd32(b + 0x10);
     if (npar > 0x10000u || nwords > n / 16 || po > n || wo > n) return;
+    if ((uint64_t)po + 4u * (uint64_t)npar > (uint64_t)n ||
+        (uint64_t)wo + 16u * (uint64_t)nwords > (uint64_t)n) return;
     t->b = b; t->n = n;
     t->npar = (int)npar; t->nwords = (int)nwords;
     t->ptype = b + po; t->words = b + wo;
@@ -165,9 +167,11 @@ static int pcmp(const zf_char *a, const zf_char *b)
  * pronunciation or insert it sorted (u16 compare), make it current; set pron source */
 void zf1_pron_set(const zf1_phoneset *ps, zf_word *w, const uint16_t *ids, int n, int source)
 {
-    zf_char *s = (zf_char *)malloc(sizeof(zf_char) * (size_t)(n + 1));
+    zf_char *s;
     int i, at;
-    if (w->i278 == 0x14) { free(s); return; }
+    if (w->i278 == 0x14 || n < 0) return;
+    s = (zf_char *)malloc(sizeof(zf_char) * (size_t)(n + 1));
+    if (!s) return;
     for (i = 0; i < n; i++) s[i] = ids[i];
     s[n] = 0;
     for (at = 0; at < w->nprons; at++) {
@@ -176,7 +180,9 @@ void zf1_pron_set(const zf1_phoneset *ps, zf_word *w, const uint16_t *ids, int n
         if (c < 0) break;
     }
     if (s) {
-        w->prons = (zf_char **)realloc(w->prons, sizeof(zf_char *) * (size_t)(w->nprons + 1));
+        zf_char **np = (zf_char **)realloc(w->prons, sizeof(zf_char *) * (size_t)(w->nprons + 1));
+        if (!np) { free(s); return; }
+        w->prons = np;
         memmove(w->prons + at + 1, w->prons + at, sizeof(zf_char *) * (size_t)(w->nprons - at));
         w->prons[at] = s;
         w->nprons++;
@@ -332,7 +338,7 @@ static int param_eval(pctx *c, int id, pval *v)
     }
 }
 
-static int op_eval(int op, const pval *pv, const uint8_t *base, int32_t cval)
+static int op_eval(int op, const pval *pv, const uint8_t *base, size_t n, int32_t cval)
 {
     const zf_char *P = pv->s, *V;
     zf_char vb[2048];
@@ -347,8 +353,10 @@ static int op_eval(int op, const pval *pv, const uint8_t *base, int32_t cval)
         default: return cval <= a;
         }
     }
+    if (cval < 0 || (size_t)cval > n || n - (size_t)cval < 2) return 0;
     lv = zf_rd16(base + cval);
     if (lv > 2047) lv = 2047;
+    if ((uint64_t)lv * 2 + 2 > (uint64_t)(n - (size_t)cval)) return 0;
     for (i = 0; i < lv; i++) vb[i] = zf_rd16(base + cval + 2 + 2 * i);
     vb[lv] = 0;
     V = vb;
@@ -375,8 +383,13 @@ static int find_word(const ruletab *pd, const zf_char *t)
     int lo = 0, hi = pd->nwords - 1, n = wl16(t);
     while (lo <= hi) {
         int mid = (lo + hi) / 2, c, i, m;
-        const uint8_t *e = pd->b + zf_rd32(pd->words + 16 * mid + 4);
-        int el = zf_rd16(e);
+        uint32_t eo = zf_rd32(pd->words + 16 * mid + 4);
+        const uint8_t *e;
+        int el;
+        if (eo > pd->n || pd->n - eo < 2) return -1;
+        e = pd->b + eo;
+        el = zf_rd16(e);
+        if ((uint64_t)el * 2 + 2 > (uint64_t)(pd->n - eo)) return -1;
         c = n - el;
         m = n < el ? n : el;
         for (i = 0; i < m; i++) {
@@ -401,7 +414,11 @@ static int poly_word_rt(const zf1_pos *p, polydata *pdx, const ruletab *pd, zf_w
     k = find_word(pd, w->text);
     if (k < 0) return 1;
     nr = (int)zf_rd32(pd->words + 16 * k + 8);
-    rules = pd->b + zf_rd32(pd->words + 16 * k + 12);
+    {
+        uint32_t ro = zf_rd32(pd->words + 16 * k + 12);
+        if (nr < 0 || ro > pd->n || (uint64_t)nr * 16 > (uint64_t)(pd->n - ro)) return 1;
+        rules = pd->b + ro;
+    }
     c.p = p; c.pd = pdx; c.wl = wl; c.cur = wi;
     if (npar <= 0 || npar > 0x10000) return 1;
     cache = (pval *)malloc(sizeof(pval) * (size_t)npar);
@@ -410,7 +427,10 @@ static int poly_word_rt(const zf1_pos *p, polydata *pdx, const ruletab *pd, zf_w
     for (r = 0; r < nr; r++) {
         const uint8_t *ru = rules + 16 * r;
         int nc = (int)zf_rd32(ru + 8), j, ok = 1;
-        const uint8_t *cd = pd->b + zf_rd32(ru + 12);
+        uint32_t cdo = zf_rd32(ru + 12);
+        const uint8_t *cd;
+        if (nc < 0 || cdo > pd->n || (uint64_t)nc * 16 > (uint64_t)(pd->n - cdo)) continue;
+        cd = pd->b + cdo;
         for (j = 0; j < nc && ok; j++) {
             int par = (int)zf_rd32(cd + 16 * j), op = (int)zf_rd32(cd + 16 * j + 4);
             int32_t val = (int32_t)zf_rd32(cd + 16 * j + 12);
@@ -421,7 +441,7 @@ static int poly_word_rt(const zf1_pos *p, polydata *pdx, const ruletab *pd, zf_w
             if (v->type == 3 && param_eval(&c, par, v) < 0) { v->type = 3; ok = 0; break; }
             want = (int)zf_rd32(pd->b + zf_rd32(pd->b + 0xc) + 4 * par);
             if (v->type == 0 ? want != 0 : want != 1) { ok = 0; break; }
-            ok = op_eval(op, v, pd->b, val);
+            ok = op_eval(op, v, pd->b, pd->n, val);
         }
         if (ok) {
             uint16_t ids[0x182];
@@ -430,9 +450,14 @@ static int poly_word_rt(const zf1_pos *p, polydata *pdx, const ruletab *pd, zf_w
             { char *u = zf_to_utf8(w->text, -1); fprintf(stderr, "POLY %s rule %d/%d\n", u, r, nr); free(u); }
 #endif
             if (zf_rd32(ru) == 1) {
-                const uint8_t *s = pd->b + zf_rd32(ru + 4);
-                int sl = zf_rd16(s), i;
+                uint32_t so = zf_rd32(ru + 4);
+                const uint8_t *s;
+                int sl, i;
                 zf_char tmp[1024];
+                if (so > pd->n || pd->n - so < 2) { free(cache); return 1; }
+                s = pd->b + so;
+                sl = zf_rd16(s);
+                if ((uint64_t)sl * 2 + 2 > (uint64_t)(pd->n - so)) { free(cache); return 1; }
                 if (sl > 1023) sl = 1023;
                 for (i = 0; i < sl; i++) tmp[i] = zf_rd16(s + 2 + 2 * i);
                 n = str_to_ids(&pdx->ps, tmp, sl, ids, 0x181);

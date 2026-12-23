@@ -1649,13 +1649,22 @@ int zf1_net_category_supported(zf1_net *n, const zf_char *name, int mode)
     if (!n || !n->nsym) return 0;
     R0 = &n->rules[0];
     if (!R0->catflag || R0->name == 1) {
-        const uint8_t *st = n->B + 12 * (size_t)R0->bstate;
-        uint32_t so = zf_rd32(st + 4);
-        int cnt = zf_rd16(st + 8), i;
-        const uint8_t *lst = n->b3 + so + 4;
+        const uint8_t *st, *lst;
+        uint32_t so;
+        int cnt, i;
+        if (R0->bstate >= n->nB) return 0;
+        st = n->B + 12 * (size_t)R0->bstate;
+        so = zf_rd32(st + 4);
+        if (so > n->n3 || n->n3 - so < 2) return 0;
+        cnt = zf_rd16(n->b3 + so);
+        if (n->n3 - so < 4 || (uint64_t)cnt * 4 > (uint64_t)(n->n3 - so - 4)) return 0;
+        lst = n->b3 + so + 4;
         for (i = 0; i < cnt; i++) {
-            const uint8_t *a = ARC(n, R0->cbase + zf_rd16(lst + 4 * i));
+            uint64_t ai = (uint64_t)R0->cbase + zf_rd16(lst + 4 * i);
+            const uint8_t *a;
             uint16_t sym;
+            if (ai >= n->nC) continue;
+            a = ARC(n, (uint32_t)ai);
             if (zf_rd16(a + 12) == 0xFFFF) continue;
             sym = zf_rd16(a + 8);
             if (sym >= n->nsym) return 0;
