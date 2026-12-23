@@ -4,8 +4,8 @@ Audit date: 2026-12-23. Scope: every tracked source, test, build and documentati
 file. The audit used parallel file-by-file reviews, ASan/UBSan runs, randomized
 corrupt-input tests, a scalar-vs-SIMD kernel test, and the existing native and JVM
 test suites. PCM digests stayed identical on all 20 voices and four texts on x86
-and on AArch64 under qemu-user (80/80). The new ARMv7 qemu run matched 76/80; all four
-OneCore Eva texts differ at baseline too (see open items).
+and on AArch64 under qemu-user (80/80). The ARMv7 qemu run now matches 80/80 after the
+Eva ARMv7 `tanhf` rounding fix (it matched 76/80 before that fix; see the fixed table).
 
 ## Fixed bugs (proved or high-confidence)
 
@@ -58,6 +58,8 @@ OneCore Eva texts differ at baseline too (see open items).
 | FST/poly loader | Unchecked allocations and corrupt indices could null-deref or read past tables | `zf1_loader_hardening_host_test` ASan/UBSan (2 OOM + 5 corrupt cases) | Check `zf1_pron_set`, rule/word tables, network category/state/arc bounds and allocation failures |
 | FST/poly parser (residual) | Runtime parse growth (`ht_grow`/`ht_set`, `list_add`, `new_edge`, `ag_alloc`, `poslist`, `map_list`/`map_add`, tree/result allocations) and CRF template args/acronym temporary allocations leaked or crashed on OOM; corrupt bstate/arc/DLIST/label/trie/weight indices read past tables | `zf1_loader_hardening_host_test` ASan/UBSan/LSan: before fix `net_parse_bstate_oob` heap-buffer-overflow, `net_parse_arc_oob` SEGV, `net_parse_oom_sweep` null store, `poly_crf_zero_labels` SEGV, `poly_crf_trie_oob` heap-buffer-overflow, `poly_crf_oom` 90 bytes/6 allocations leaked; all 13 cases pass after | Transactional growth and OOM propagation through parser; checked rule/B/arc/DLIST/label/trie/weight reads; clean partial CRF args; hardened acronym tokens |
 | OneCore SIMD | Noise excitation loops were scalar; output had to stay bit-identical | `zb_noise_simd_host_test` (x86 and qemu AArch64), 20-voice PCM digests | Exact SSE2/NEON signed-multiply/truncating-shift kernel; scalar tail and fallback |
+| APM mmap fallback | `zb_apm_map` opened a FIFO once (unblocking the test writer) and then reopened it with `readfile()` after the writer closed, blocking forever | `onecore_bounds_host_test` FIFO `.APM` case hung before; passes after | Return NULL after the first open for non-regular paths; only fall back to `readfile()` for regular files (`engine/zb_apm.c:112`) |
+| Eva ARMv7 math | ARMv7 musl `tanhf` differs from glibc 2.39 `tanhf` by 1 ULP on about 0.8% of inputs (3,128 of 400,001 grid values); the scalar Eva fallback called libm `tanhf`, so all four ARMv7 Eva texts differed from x86/AArch64 | `eva_dot_host_test` fixed-bit and random glibc checks; ARMv7 qemu 80/80 matched after fix | `eva_tanhf_scalar()` reproduces glibc `tanhf` rounding without libm (`engine/eva_nn.c:869`), used by the scalar path and SIMD reject paths (`tanh_fwd_to`, `engine/eva_nn.c:1312-1318`) |
 
 ### Anna engine
 
@@ -117,28 +119,35 @@ OneCore Eva texts differ at baseline too (see open items).
   two threads were slower than scalar (avg 4.66/4.81/4.45 ms vs 4.03/4.03/4.13 ms per open,
   100 opens; PCM David digest `3e7398a9456c3545` unchanged). Rejected and reverted; a real
   >2-core device was not available to test.
-* **ARMv7 Eva numeric difference**: qemu-arm-static 7.2.0 is installed and the 20x4 run
-  matched 76/80 cases; the four OneCore Eva texts differ. Baseline d56a82e ARMv7 and a
-  VFPv3 scalar ARMv7 build produce the same Eva digest, so this is pre-existing 32-bit ARM
-  arithmetic/libm behavior, not a regression. It needs a fix or explicit limitation before
-  claiming bit-exact armeabi-v7a PCM.
 * **SAPI 4 remaining notes**: shared voice/lexicon data and the DLL image are intentionally
   process-lifetime; UBSan reports pre-existing packed/misaligned SAPI 4 structures on voice
   loads. Early-OOM helpers and unitsel residual sites are fixed.
 * **Sapple / device verification**: Sapple cache hash logic is covered by a local JUnit test
   with stubs; the full Gradle test, APK build and bionic `libm` edge cases were not run.
 * **Untested safe avenues**: scatter pool on real >2-core hardware (lost on 2 vCPUs);
-  Eva recurrent LSTM rows are single-threaded and memory-bound (~0.65 MB V matrix per
-  step), so an exact pooled output-row split or compression scheme remains untested.
-  Device timing (binder/AudioTrack/NDK/APK) remains untested.
+  device timing (binder/AudioTrack/NDK/APK) and bionic `libm` edge cases remain untested.
+  A smaller David first block is not safe without changing PCM (see rejected below).
 * **Rejected (measured / proof)**: linked-list FST adjacency (saves scatter but adds ~1 MB
   per voice and slows FST matching/ttfp); two-pass arc parse (+~1.1 ms); branchless varint
   decode (slower than branchy); scatter pool on 2 vCPUs (slower, see above); SAPI 4
   `dsp_allpole` and SAPI 5 `lpc_filter` (each tap rounds to float in order, so samples/taps
   cannot be lane-parallel); Anna lags 1–3 and OneCore/David all-pole recurrence (serial
-  rounding dependency); Android per-chunk `setRate`/`setPitch`/`toByteArray` setup (handles
-  already cached; no measurable gain); Eva weight layout change (weights already contiguous
-  row-major; gathers would not help).
+  rounding dependency; only fixed-order unrolling is safe); Android per-chunk
+  `setRate`/`setPitch`/`toByteArray` setup (handles already cached; no measurable gain);
+  Eva recurrent row split across two threads (slower: 2000-frame forward median
+  130.9 -> 153.9 us/frame; full benchmark ttfp 11.105 -> 16.439 ms, total
+  14.306 -> 19.657 ms; PCM same); Eva state pointer swap (ttfp 10.929 -> 11.049 ms,
+  total 14.156 -> 14.264 ms); Eva per-utterance scratch reuse (ttfp 10.935 -> 10.936 ms,
+  total 14.144 -> 14.160 ms); David flat MLPG state-chain copy (ttfp 0.818 -> 0.892 ms,
+  total 2.798 -> 2.876 ms); David tree bounds hoisting (ttfp 0.795 -> 0.797 ms, cold
+  total 3.027 -> 2.996 ms, noise); David question-result cache (ttfp 0.802 -> 0.798 ms,
+  total 2.549 -> 2.539 ms, noise plus allocations); David MLPG stack scratch (ttfp
+  0.796 -> 0.799 ms, total 2.540 -> 2.536 ms, noise); David first block of one phone
+  (PCM changed, digest 3e7398a9456c3545 -> 97f6414c48b4dcad, because wave-stage block
+  grouping affects redistribution/smoothing). Kept: Eva V-row compaction (ttfp
+  11.442 -> 11.073 ms, total 14.659 -> 14.325 ms, PCM same) and David exact-order 24-tap
+  unroll plus float softclip fast path (final ttfp 0.808 -> 0.795 ms, total
+  2.904 -> 2.539 ms, PCM same).
 
 ## Rerun
 

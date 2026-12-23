@@ -60,8 +60,8 @@ used the extracted folders under `/tmp/sd-voices`:
   text differs between glibc and musl `libm` (see below); SAPI 5, Anna and OneCore matched
   the glibc baseline/current directly. The same 80 cases were also cross-compiled static for
   ARMv7 (`arm-linux-musleabihf-gcc`, `-march=armv7-a -mfpu=neon -mfloat-abi=hard`) and run
-  under `qemu-arm-static` 7.2.0: 76/80 match; the four OneCore Eva texts differ on ARMv7 at
-  baseline too (details below).
+  under `qemu-arm-static` 7.2.0: 80/80 match after the Eva `tanhf` fix (this was 76/80
+  before the fix; details in the final rerun below).
 * `tts_bench` records an FNV-1a digest of every utterance's PCM and `all_digest` over the
   whole call sequence. SAPI 4 and SAPI 5 use a continuing RNG, so their per-call digest
   changes between calls by design (`stable=false`); baseline and final match per call and
@@ -177,12 +177,12 @@ measured in this sandbox.
 ### Eva weight layout and threading
 
 Eva's TDAT weights are already stored as contiguous row-major rows per output neuron. The
-SIMD paths read each weight row sequentially once per batch group, so reordering into a
-column-major/gathered layout would add gathers and break the existing row addressing with
-no cache benefit; no layout change was kept. Eva's recurrent LSTM layers remain sequential
-(each step depends on the previous hidden state) and still stream the ~0.65 MB V matrix per
-step; splitting or compressing that stream safely needs an exact arithmetic design and is
-left as future work.
+SIMD paths read each weight row sequentially once per batch group, so column-major gathers
+would add overhead with no cache benefit. The V matrix rows are now compacted to `inpad`
+at load (`EVA_COMPACT_V`, on by default; 1.05 MB -> 0.65 MB working set, identical integer
+dot products). A two-thread recurrent-row split and state/scratch buffer experiments were
+slower or neutral and were reverted; the exact V-row compaction is kept (final measurements
+below).
 
 Sarah and Matilda are feed-forward and use the batched path. `engine/eva_nn.c` now has a
 persistent per-engine worker pool (`EvaPool`) created in `eva_net_load` for feed-forward
@@ -230,10 +230,9 @@ costs not present here.
   under `qemu-aarch64-static` 7.2.0.
 * ARMv7 check: `arm-linux-musleabihf-gcc` 11.2.1 built all four engine harnesses static
   with `-march=armv7-a -mfpu=neon -mfloat-abi=hard`, and all 20 voices x 4 texts ran under
-  `qemu-arm-static` 7.2.0 (installed from the multiarch 7.2.0-1 release). 76/80 cases
-  match baseline; all four OneCore Eva texts differ. The same Eva digest is produced by
-  the baseline d56a82e ARMv7 build and by a VFPv3 scalar-only ARMv7 build, so the mismatch
-  is pre-existing 32-bit ARM numeric behavior, not this tree's changes.
+  `qemu-arm-static` 7.2.0 (installed from the multiarch 7.2.0-1 release). 80/80 cases
+  match baseline after the Eva `tanhf` fix; before that fix 76/80 matched and all four
+  OneCore Eva texts differed because ARMv7 musl `tanhf` differed from glibc by 1 ULP.
 * **Not measured:** native phone speed of the NEON paths, audio callback/binder timing on
   Android, bionic-vs-glibc math edge cases, and an actual arm64-v8a or armeabi-v7a APK
   build. QEMU proves bit equality only.
@@ -326,13 +325,13 @@ The cleanup and full bug hunt are recorded in `docs/BUGS.md`. All fixed corrupt-
 ## What is left to try
 
 * **ARM/NEON on-device measurement and APK build**: the NEON ports are cross-compiled and
-  qemu-verified bit-exact on AArch64; ARMv7 ran under qemu and matched 76/80 (the four
-  OneCore Eva texts differ at baseline too). Native phone speed, arm64-v8a/armeabi-v7a APK
-  packaging and Android bionic math edge cases still need a CI/NDK build and a real device.
-* **Eva recurrent weight stream**: Eva's per-step V matvec reads ~0.65 MB of int8 weights
-  per LSTM step (~83 MB per utterance) and is L2/L3-bandwidth bound; rows are already
-  contiguous, and the recurrent layers remain single-threaded. An exact multi-thread or
-  compression scheme for that V stream is still open.
+  qemu-verified bit-exact on AArch64 and ARMv7 (both 80/80 after the Eva `tanhf` fix).
+  Native phone speed, arm64-v8a/armeabi-v7a APK packaging and Android bionic `libm` edge
+  cases still need a CI/NDK build and a real device.
+* **Eva recurrent weight stream**: V-row compaction is kept (final working set 0.65 MB);
+  a two-thread recurrent-row split was slower and reverted. Further bit-exact fusion of
+  the recurrent dot/accumulate order would need a new arithmetic proof; nothing safe is
+  left there without device-level measurement.
 * **More exact neural/vocoder vector work**: exact vector double `cos` in the vocoder,
   MLPG smoothing, and synthetic `zb_synth_int`/`eva_voice.c` self-time remain; those files
   have no new SIMD path and keep their serial rounding order. Each is smaller than the work
@@ -458,12 +457,96 @@ both passed (host x86 also passed).
 
 Rebuilt static ARMv7 musl binaries (`arm-linux-musleabihf-gcc` 11.2.1, `-march=armv7-a
 -mfpu=neon -mfloat-abi=hard`) and ran the same 80 cases under `qemu-arm-static` 7.2.0:
-**76/80 match**, with 4 mismatches all in OneCore Eva (text 0: baseline `a7661151a3c4fe46`
-vs ARMv7 `62fa770d67ce56e3`, same 37,826 samples; text 1: `72010d714bf21430` vs
-`5b4fa93cce534699`, same 79,813; text 2: `a167fae760368aae` vs `7b1dbf4a8ece5975`,
-30,849 vs 30,859 samples; text 3: `1a800b3812d6e3d9` vs `b0152b50685220e8`, same 94,641).
-The baseline d56a82e ARMv7 build reproduces the same Eva digest (`62fa770d67ce56e3`) and a
-VFPv3 scalar-only ARMv7 build also produces it, so the difference predates this turn and
-is not caused by NEON flags or the hardening changes. All other 76 cases (SAPI 4, SAPI 5,
-Anna and the other 15 OneCore voices) match baseline. Fixing the Eva ARMv7 numeric
-difference remains open.
+**80/80 match**, 0 mismatches and identical sample counts. Before the fix the run matched
+76/80, with all 4 mismatches in OneCore Eva: ARMv7 musl `tanhf` differs from glibc 2.39
+`tanhf` by 1 ULP on about 0.8% of inputs (3,128 of 400,001 grid values), and the scalar
+Eva fallback called libm `tanhf`. `eva_tanhf_scalar()` now reproduces glibc `tanhf`
+rounding without libm (`engine/eva_nn.c:869`, used by `tanh_fwd_to` at
+`engine/eva_nn.c:1312-1318`), so ARMv7 Eva now produces host digest
+`a7661151a3c4fe46` for text 0 and matches all four texts.
+
+## Final rerun — 2026-12-23 (ARMv7 Eva fix, Eva V compaction, David all-pole unroll)
+
+This is the final baseline-vs-current table after the ARMv7 Eva `tanhf` fix (`2211338`),
+Eva V-row compaction (`65b1657`) and David exact-order 24-tap all-pole unroll plus float
+`softclip` fast path (`6a94191`). Same method as above: 3 interleaved baseline/final
+repetitions of `ROUNDS=15`, fixed text, median of the three repetition medians. All 20
+voices had identical sample counts, per-call digests and `all_digest` (`MISMATCHES 0`).
+
+| Engine | Voice | Baseline ttfp (ms) | Final ttfp (ms) | Speed-up | Baseline total (ms) | Final total (ms) | Baseline open (ms) | Final open (ms) | Baseline cold ttfp (ms) | Final cold ttfp (ms) | Baseline cold total (ms) | Final cold total (ms) | PCM same |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| SAPI 4 | Sam | 1.072 | 0.933 | 1.15x | 3.764 | 3.537 | 3.445 | 3.473 | 1.148 | 1.026 | 3.933 | 3.657 | yes |
+| SAPI 4 | Mike | 1.048 | 0.932 | 1.12x | 4.058 | 3.830 | 3.645 | 3.658 | 1.127 | 1.008 | 4.204 | 3.948 | yes |
+| SAPI 4 | Mary | 1.055 | 0.933 | 1.13x | 4.010 | 3.770 | 3.731 | 3.740 | 1.172 | 1.017 | 4.203 | 3.897 | yes |
+| SAPI 5 | Sam | 0.295 | 0.220 | 1.34x | 2.543 | 1.932 | 1.231 | 1.182 | 0.391 | 0.415 | 2.732 | 2.897 | yes |
+| SAPI 5 | Mike | 0.764 | 0.490 | 1.56x | 2.819 | 1.804 | 1.386 | 1.264 | 1.038 | 0.981 | 3.169 | 3.261 | yes |
+| SAPI 5 | Mary | 0.732 | 0.447 | 1.64x | 2.585 | 1.647 | 1.375 | 1.284 | 0.873 | 0.956 | 2.757 | 3.035 | yes |
+| Anna | Anna | 1.864 | 0.538 | 3.46x | 14.881 | 2.064 | 6.807 | 5.720 | 2.358 | 1.899 | 15.556 | 11.842 | yes |
+| OneCore | David | 0.808 | 0.795 | 1.02x | 2.904 | 2.539 | 13.284 | 5.515 | 1.187 | 1.289 | 3.406 | 3.102 | yes |
+| OneCore | Zira | 3.601 | 0.932 | 3.86x | 3.715 | 3.394 | 10.907 | 5.436 | 4.126 | 1.374 | 4.240 | 3.892 | yes |
+| OneCore | Mark | 3.612 | 0.921 | 3.92x | 3.726 | 3.415 | 10.887 | 5.450 | 4.047 | 1.314 | 4.164 | 3.868 | yes |
+| OneCore | Eva | 40.092 | 10.854 | 3.69x | 40.187 | 14.098 | 10.455 | 6.004 | 40.730 | 11.602 | 40.827 | 14.928 | yes |
+| OneCore | Sarah | 18.501 | 8.199 | 2.26x | 18.628 | 11.715 | 10.382 | 5.637 | 18.942 | 8.026 | 19.063 | 11.537 | yes |
+| OneCore | Matilda | 16.129 | 7.368 | 2.19x | 16.249 | 9.455 | 10.490 | 5.615 | 16.776 | 7.941 | 16.903 | 10.020 | yes |
+| OneCore | George | 3.807 | 0.931 | 4.09x | 3.927 | 3.607 | 10.562 | 5.470 | 4.243 | 1.303 | 4.366 | 4.034 | yes |
+| OneCore | Susan | 4.067 | 0.996 | 4.08x | 4.198 | 3.817 | 10.580 | 5.443 | 4.476 | 1.399 | 4.617 | 4.356 | yes |
+| OneCore | Hazel | 0.890 | 0.861 | 1.03x | 3.098 | 2.687 | 11.533 | 5.593 | 1.233 | 1.321 | 3.521 | 3.223 | yes |
+| OneCore | James | 0.814 | 0.797 | 1.02x | 2.916 | 2.537 | 11.266 | 5.514 | 1.160 | 1.211 | 3.328 | 3.006 | yes |
+| OneCore | Linda | 0.818 | 0.791 | 1.03x | 2.825 | 2.453 | 12.106 | 5.437 | 1.156 | 1.271 | 3.234 | 2.974 | yes |
+| OneCore | Richard | 0.791 | 0.769 | 1.03x | 2.765 | 2.397 | 11.489 | 5.489 | 1.127 | 1.188 | 3.156 | 2.870 | yes |
+| OneCore | Catherine | 0.844 | 0.818 | 1.03x | 2.933 | 2.545 | 11.631 | 5.451 | 1.185 | 1.272 | 3.347 | 3.047 | yes |
+
+### Final digests and qemu summary
+
+* Host final PCM digests are unchanged from baseline for all 20 voices; the per-call
+  digest for David text 0 is `3e7398a9456c3545` (49,120 samples) and Eva text 0 is
+  `a7661151a3c4fe46` (37,826 samples). All 20-voice baseline/final runs matched.
+* AArch64 qemu (`qemu-aarch64-static` 7.2.0): **80 cases (20 voices x 4 texts), 0
+  mismatches**, same sample counts/digests as host/baseline; SAPI 4 compared with x86 musl.
+* ARMv7 qemu (`qemu-arm-static` 7.2.0): **80 cases, 0 mismatches** after the Eva `tanhf`
+  fix (previously 76/80, with four Eva texts differing).
+* Tests: native host tests, `eva_dot_host_test`, `zb_voc_stream_host_test`, `zb_apm`
+  bounds tests, `bench/test_report.py` unit tests pass; ASan/UBSan runs of
+  `zb_voc_stream_host_test`, `eva_dot_host_test` and `onecore_bounds_host_test` pass.
+
+### Experiments kept and rejected in this round
+
+* **Kept — Eva V compaction (`EVA_COMPACT_V`):** pack int8 V rows to `inpad` at load
+  (`engine/eva_nn.c:1449-1460`); V working set 1.05 MB -> 0.65 MB. 5 interleaved host reps:
+  ttfp 11.442 -> 11.073 ms, total 14.659 -> 14.325 ms, open 6.276 -> 6.077 ms; PCM
+  identical. Final table Eva ttfp 40.092 -> 10.854 ms, total 40.187 -> 14.098 ms (includes
+  earlier neural work plus this compaction).
+* **Kept — David exact-order all-pole unroll + float `softclip` fast path:** fixed 24-tap
+  statement sequence preserves every multiply-subtract rounding order (`zb_vocoder.c:512`);
+  `softclip` compares in float on the common path (`zb_vocoder.c:478-482`). Final table
+  David ttfp 0.808 -> 0.795 ms (1.02x), total 2.904 -> 2.539 ms (12.6% faster), cold total
+  3.406 -> 3.102 ms; last paired 7-rep A/B before the full table: ttfp 0.812 -> 0.790 ms,
+  total 2.792 -> 2.531 ms; PCM identical.
+* **Rejected — Eva recurrent-row two-thread split:** 2000-frame forward median 130.9 ->
+  153.9 us/frame; full benchmark ttfp 11.105 -> 16.439 ms, total 14.306 -> 19.657 ms; PCM
+  identical. Reverted.
+* **Rejected — Eva state pointer swap / per-utterance scratch reuse:** 5-rep compact
+  reference ttfp 10.929 ms, total 14.156 ms vs swap 11.049/14.264 ms; scratch reuse
+  ttfp 10.935 -> 10.936 ms, total 14.144 -> 14.160 ms (open 5.964 -> 5.895 ms); PCM
+  identical. Reverted.
+* **Rejected — David flat MLPG state-chain copy:** ttfp 0.818 -> 0.892 ms, total
+  2.798 -> 2.876 ms (copy/allocation cost larger than any cache gain); PCM identical.
+* **Rejected — David tree bounds hoisting, question-result cache, MLPG stack scratch:**
+  all PCM-identical but within noise (tree hoist ttfp 0.795 -> 0.797 ms; q cache
+  0.802 -> 0.798 ms; stack 0.796 -> 0.799 ms); extra code/allocations not kept.
+* **Rejected — David first block of one phone:** PCM changed (`3e7398a9456c3545` ->
+  `97f6414c48b4dcad`), because the wave stage's block grouping feeds `redistribute()` and
+  smoothing; not bit-exact, so reverted and left as an open limitation.
+* **Fixed — APM non-regular path reopen:** `zb_apm_map` reopened non-regular paths and
+  hung `onecore_bounds_host_test`; fixed in `c8c37d2` so the bounds suite completes.
+
+## What is left untested
+
+* Real Android device/emulator timing (binder, `AudioTrack`, first-chunk scheduling,
+  native ARM/NEON speed), an APK/NDK build, and bionic `libm` edge cases were not run here
+  (no SDK/NDK/Gradle/device in this sandbox; APK and Gradle were intentionally not built).
+* Scatter pool on real >2-core hardware (lost on this 2-vCPU VM).
+* Further bit-exact vector work in David's `cos`/MLPG/vocoder or synthetic fixed-point
+  paths remains possible but each needs an exact libm/rounding proof and was not attempted.
+* Eva recurrent LSTM dot/accumulate order is serial and single-threaded; only the V-row
+  compaction was safe here. No other safe avenue was left untested in this round.
