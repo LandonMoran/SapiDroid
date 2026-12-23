@@ -5,6 +5,11 @@
  * (GCC 14 and later) rejects this file. */
 #define _POSIX_C_SOURCE 200809L
 #include "eva_nn.h"
+
+/* Pack V rows to inpad: less L2/L3 footprint, same integer dot products (1 = on, 0 = off). */
+#ifndef EVA_COMPACT_V
+#define EVA_COMPACT_V 1
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1441,6 +1446,19 @@ static int lstm_init(EvaLayer *l, const uint8_t *h, size_t avail) {
         return -1;
     }
     if (lin_init(&l->V, (int)gtype, h + Vw, vs, h + bias, l->rankpad, (int)ng, vrp)) return -1;
+#if EVA_COMPACT_V
+    if (gtype == EVA_LIN_INT8 && l->V.inpad < l->V.stride) {
+        size_t nb = (size_t)l->V.out * (size_t)l->V.inpad;
+        int8_t *p = (int8_t *)malloc(nb ? nb : 1);
+        if (!p) return -1;
+        for (int j = 0; j < l->V.out; j++)
+            memcpy(p + (size_t)j * (size_t)l->V.inpad,
+                   l->V.W + (size_t)j * (size_t)l->V.stride, (size_t)l->V.inpad);
+        l->vpack = p;
+        l->V.W = p;
+        l->V.stride = l->V.inpad;
+    }
+#endif
     if (lin_init(&l->P, (int)ptype, h + Pw, ps, (const uint8_t *)zeros, l->cell, l->out, prp)) return -1;
     l->peep_i = (const float *)(h + pi);
     l->peep_f = (const float *)(h + pf);
@@ -1791,6 +1809,7 @@ void eva_net_free(EvaNet *n) {
         EvaLayer *l = &n->L[i];
         lin_free(&l->lin); lin_free(&l->U); lin_free(&l->V); lin_free(&l->P);
         if (l->kind == 1) free((void *)l->U.bias);
+        free(l->vpack);
         free(l->c); free(l->h); free(l->cat); free(l->urank); free(l->gates); free(l->tmp); free(l->ig); free(l->fg);
         free(l->og); free(l->cnew); free(l->m); free(l->y);
     }

@@ -52,6 +52,7 @@ typedef struct {
     float c0, h0;          /* initial state (header 0x18 / 0x1c; 0.1 in Eva) */
     float *c, *h, *cat, *urank, *gates, *tmp, *ig, *fg, *og, *cnew, *m;
     float *y;              /* output buffer (out, padded) */
+    int8_t *vpack;         /* compacted V rows (EVA_COMPACT_V, on by default) */
 } EvaLayer;
 
 typedef struct {
