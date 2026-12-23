@@ -380,7 +380,7 @@ class MainActivity : Activity() {
         val oneCore = java.io.File(store, "voice")
         val s4 = java.io.File(store, "sapi4")
         val s5 = java.io.File(store, "sapi5")
-        fun has(dir: java.io.File, name: String) = java.io.File(dir, name).exists()
+        fun has(dir: java.io.File, name: String) = java.io.File(dir, name).let { it.isFile && it.length() > 0 }
         statusText.text = buildString {
             append("OneCore: ")
             append(

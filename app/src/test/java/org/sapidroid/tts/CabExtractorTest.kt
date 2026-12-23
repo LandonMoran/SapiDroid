@@ -9,7 +9,7 @@ import org.junit.Assert.assertThrows
 import org.junit.Test
 
 class CabExtractorTest {
-    private fun cabinet(data: ByteArray, declaredSize: Int): ByteArray {
+    private fun cabinet(data: ByteArray, declaredSize: Int, folder: Int = 0): ByteArray {
         val deflater = Deflater(Deflater.DEFAULT_COMPRESSION, true)
         val compressed = ByteArray(1024)
         val count = try {
@@ -26,7 +26,7 @@ class CabExtractorTest {
         u32(0); u32(0); u32(0); u32(44); u32(0)
         out.write(3); out.write(1); u16(1); u16(1); u16(0); u16(0); u16(0)
         u32(62); u16(1); u16(1)
-        u32(declaredSize); u32(0); u16(0); u16(0); u16(0); u16(0)
+        u32(declaredSize); u32(0); u16(folder); u16(0); u16(0); u16(0)
         out.write('x'.code); out.write(0)
         u32(0); u16(count + 2); u16(declaredSize)
         out.write('C'.code); out.write('K'.code); out.write(compressed, 0, count)
@@ -43,6 +43,10 @@ class CabExtractorTest {
             val files = CabExtractor.extract(cab, { "voice" }, dir)
             assertArrayEquals(data, files.single().readBytes())
             cab.writeBytes(cabinet(data, data.size - 1))
+            assertThrows(java.io.IOException::class.java) {
+                CabExtractor.extract(cab, { "voice" }, dir)
+            }
+            cab.writeBytes(cabinet(data, data.size, folder = 1))
             assertThrows(java.io.IOException::class.java) {
                 CabExtractor.extract(cab, { "voice" }, dir)
             }

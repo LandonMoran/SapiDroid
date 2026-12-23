@@ -93,7 +93,10 @@ int prof_snapshot(char *buf, int cap)
     for (i = 0; i < nrows; i++) {
         int n = snprintf(buf + used, (size_t)(cap - used), "%s%s,%lld,%lld,%lld,%lld", i ? ";" : "",
                          rows[i].name, rows[i].total_ns, rows[i].count, rows[i].max_ns, rows[i].bytes);
-        if (n < 0 || n >= cap - used) break;
+        if (n < 0 || n >= cap - used) {
+            buf[used] = 0;
+            break;
+        }
         used += n;
     }
     nrows = 0;
@@ -119,8 +122,11 @@ void prof_merge(const char *name, long long total_ns, long long count, long long
 
 void prof_mark_speak_start(void)
 {
-    speak_start_ns = prof_now_ns();
+    long long now = prof_now_ns();
+    lock_rows();
+    speak_start_ns = now;
     first_block_done = 0;
+    unlock_rows();
 }
 
 /* Time from the engine call starting to the first PCM block reaching Java: the user's real

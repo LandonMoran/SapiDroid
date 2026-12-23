@@ -56,6 +56,9 @@ object VoiceDataInstaller {
      * Downloads the SDK, takes Data.Cab out of it, and extracts the eight voice
      * files into files/sapi5. Returns the names written.
      */
+    /** True only for a complete cached installer, never a truncated one. */
+    internal fun sapi5SdkComplete(file: File): Boolean = file.isFile && file.length() == SAPI5_BYTES
+
     fun installSapi5(
         context: Context,
         sourceExe: File? = null,
@@ -66,14 +69,25 @@ object VoiceDataInstaller {
         cache.mkdirs()
         val exe = File(cache, "SpeechSDK51.exe")
         val cab = File(cache, "Data.Cab")
+        val extractDir = File(store.cacheDir, "sapi5-extract")
 
         try {
             if (sourceExe != null) {
                 progress("Using the local copy…")
-                sourceExe.inputStream().use { i ->
-                    FileOutputStream(exe).use { o -> i.copyTo(o, 1 shl 16) }
+                val part = File(cache, "SpeechSDK51.exe.part")
+                part.delete()
+                try {
+                    sourceExe.inputStream().use { i ->
+                        FileOutputStream(part).use { o -> i.copyTo(o, 1 shl 16) }
+                    }
+                    java.nio.file.Files.move(
+                        part.toPath(), exe.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                    )
+                } finally {
+                    part.delete()
                 }
-            } else if (!exe.exists() || exe.length() < 60_000_000L) {
+            } else if (!sapi5SdkComplete(exe)) {
+                if (exe.exists() && exe.length() > SAPI5_BYTES) exe.delete()
                 progress("Downloading Microsoft's Speech SDK 5.1 from archive.org…")
                 downloadResumable(SAPI5_URL, exe, SAPI5_BYTES, 60_000, "download") { done, total ->
                     val pct = if (total > 0) (done * 100 / total) else 0
@@ -87,22 +101,47 @@ object VoiceDataInstaller {
             // directory offsets are relative to the zip, which Android's zip
             // readers reject. Its local headers are well formed, so walk
             // those instead: signature, sizes, name, then inflate the entry.
-            if (!extractZipEntry(exe, "Data.Cab", cab)) {
+            val extracted = try {
+                extractZipEntry(exe, "Data.Cab", cab)
+            } catch (t: Throwable) {
+                // A damaged cached installer must not wedge every later retry.
+                exe.delete()
+                throw t
+            }
+            if (!extracted) {
+                exe.delete()
                 throw java.io.IOException("no Data.Cab in the SDK")
             }
 
             progress("Unpacking the voices…")
-            val outDir = File(store.filesDir, "sapi5")
-            val files = CabExtractor.extract(cab, ::wantedName, outDir)
-            val names = files.map { it.name }.sorted()
-            Log.i(TAG, "SAPI 5 installed: $names")
-            if (names.size < 8) {
-                throw java.io.IOException("only ${names.size} of 8 voice files were found")
+            extractDir.deleteRecursively()
+            if (!extractDir.mkdirs()) throw java.io.IOException("cannot create $extractDir")
+            try {
+                val files = CabExtractor.extract(cab, ::wantedName, extractDir)
+                val names = files.map { it.name }.sorted()
+                if (names.size < 8) {
+                    throw java.io.IOException("only ${names.size} of 8 voice files were found")
+                }
+                val outDir = File(store.filesDir, "sapi5")
+                if (!outDir.isDirectory && !outDir.mkdirs()) throw java.io.IOException("cannot create $outDir")
+                for (name in names) {
+                    java.nio.file.Files.move(
+                        File(extractDir, name).toPath(),
+                        File(outDir, name).toPath(),
+                        java.nio.file.StandardCopyOption.REPLACE_EXISTING
+                    )
+                }
+                Log.i(TAG, "SAPI 5 installed: $names")
+                // Success: the downloaded installer and the cabinet are no longer needed.
+                exe.delete()
+                cab.delete()
+                return names
+            } catch (t: Throwable) {
+                exe.delete()
+                throw t
+            } finally {
+                extractDir.deleteRecursively()
             }
-            // Success: the downloaded installer and the cabinet are no longer needed.
-            exe.delete()
-            cab.delete()
-            return names
         } finally {
             cab.delete()
         }
@@ -212,7 +251,10 @@ object VoiceDataInstaller {
                 }
                 while (!inflater.finished()) {
                     val n = inflater.inflate(outBuf)
-                    if (n == 0) break
+                    if (n == 0) {
+                        if (inflater.finished()) break
+                        throw java.io.IOException("truncated Data.Cab entry")
+                    }
                     o.write(outBuf, 0, n)
                 }
             }

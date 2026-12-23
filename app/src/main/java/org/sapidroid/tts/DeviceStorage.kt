@@ -78,6 +78,7 @@ object DeviceStorage {
             }
             prefs.edit().putBoolean(KEY_MIGRATED, true).apply()
             migrationComplete = true
+            VoiceCatalog.invalidateSavedCache()
         } catch (t: Throwable) {
             Log.w(TAG, "storage migration deferred", t)
         }

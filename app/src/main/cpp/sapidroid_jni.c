@@ -97,12 +97,8 @@ Java_org_sapidroid_tts_NativeZira_speak(JNIEnv *env, jclass clazz, jlong h, jstr
 JNIEXPORT void JNICALL
 Java_org_sapidroid_tts_NativeProfile_addNs(JNIEnv *env, jclass clazz, jstring name, jlong ns) {
     char buf[64];
-    jsize len;
     (void)clazz;
-    if (!name) return;
-    len = (*env)->GetStringLength(env, name);
-    if (len < 0 || len >= (jsize)sizeof buf) return;
-    (*env)->GetStringUTFRegion(env, name, 0, len, buf);
+    if (!jni_copy_utf8(env, name, buf, sizeof buf)) return;
     prof_add_ns(buf, (long long)ns);
 }
 
@@ -111,12 +107,10 @@ JNIEXPORT jstring JNICALL
 Java_org_sapidroid_tts_NativeProfile_table(JNIEnv *env, jclass clazz, jstring tag) {
     char table[8192];
     char name[64];
-    jsize len;
     (void)clazz;
     name[0] = 0;
-    if (tag) {
-        len = (*env)->GetStringLength(env, tag);
-        if (len > 0 && len < (jsize)sizeof name) (*env)->GetStringUTFRegion(env, tag, 0, len, name);
+    if (tag && !jni_copy_utf8(env, tag, name, sizeof name)) {
+        if ((*env)->ExceptionCheck(env)) return NULL;
     }
     if (prof_table(table, (int)sizeof table, name) <= 0) return (*env)->NewStringUTF(env, "");
     return (*env)->NewStringUTF(env, table);
@@ -143,12 +137,8 @@ JNIEXPORT void JNICALL
 Java_org_sapidroid_tts_NativeProfile_merge(JNIEnv *env, jclass clazz, jstring name, jlong total_ns,
                                            jlong count, jlong max_ns, jlong bytes) {
     char buf[64];
-    jsize len;
     (void)clazz;
-    if (!name) return;
-    len = (*env)->GetStringLength(env, name);
-    if (len < 0 || len >= (jsize)sizeof buf) return;
-    (*env)->GetStringUTFRegion(env, name, 0, len, buf);
+    if (!jni_copy_utf8(env, name, buf, sizeof buf)) return;
     prof_merge(buf, (long long)total_ns, (long long)count, (long long)max_ns, (long long)bytes);
 }
 

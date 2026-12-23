@@ -41,8 +41,8 @@ class OneCoreVoicesActivity : Activity() {
         val dir = File(DeviceStorage.context(this).filesDir, "voice")
         /* The bundle spells its file names in mixed case (Sarah's .nnm/.tdat are lower case), so the
          * look-up is case-insensitive. */
-        val names = dir.list()?.map { it.lowercase() } ?: return false
-        fun has(name: String) = name.lowercase() in names
+        val files = dir.listFiles()?.associateBy { it.name.lowercase() } ?: return false
+        fun has(name: String) = files[name.lowercase()]?.let { it.isFile && it.length() > 0 } == true
         if (!has("M1033${pack.voice}.APM") || !has(SappleVoices.SHARED_DATA)) return false
         if (pack.neural) return has("M1033${pack.voice}.nnm") && has("M1033${pack.voice}.tdat")
         return true

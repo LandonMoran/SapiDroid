@@ -4,6 +4,7 @@
 #include <jni.h>
 #include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 
 static void jni_throw_oom(JNIEnv *env, const char *message) {
     jclass oom = (*env)->FindClass(env, "java/lang/OutOfMemoryError");
@@ -56,6 +57,24 @@ static char *jni_text_utf8(JNIEnv *env, jstring text) {
     out[n] = 0;
     (*env)->ReleaseStringChars(env, text, chars);
     return out;
+}
+
+/* Copy a short JNI string into a fixed buffer.  Unlike GetStringUTFRegion, this cannot
+ * write past cap when non-ASCII text expands; too-long strings leave an empty buffer. */
+static inline int jni_copy_utf8(JNIEnv *env, jstring value, char *buf, size_t cap) {
+    if (!buf || cap == 0) return 0;
+    buf[0] = 0;
+    if (!value) return 0;
+    const char *s = (*env)->GetStringUTFChars(env, value, NULL);
+    if (!s) return 0;
+    size_t n = strlen(s);
+    if (n >= cap) {
+        (*env)->ReleaseStringUTFChars(env, value, s);
+        return 0;
+    }
+    memcpy(buf, s, n + 1);
+    (*env)->ReleaseStringUTFChars(env, value, s);
+    return 1;
 }
 
 #endif

@@ -126,35 +126,44 @@ object VoiceCatalog {
             .edit().putString(KEY_DEFAULT_VOICE, info.label).apply()
     }
 
+    /** Drops the in-memory choice after storage migration or a preferences rewrite. */
+    @Synchronized fun invalidateSavedCache() {
+        cachedDefaultLabel = null
+        defaultCacheValid = false
+    }
+
     internal fun savedInstalledVoice(context: Context): Info? =
         savedVoice(context, all)?.takeIf { InstalledData(storage(context).filesDir).has(it) }
 
-    private class InstalledData(files: File) {
+    internal class InstalledData(files: File) {
         private val oneCore = File(files, "voice")
         private val anna = File(files, "anna")
         private val sapi4 = File(files, "sapi4")
         private val sapi5 = File(files, "sapi5")
 
-        private val shared by lazy { File(oneCore, SappleVoices.SHARED_DATA).let { it.isFile && it.length() > 0 } }
+        private val shared by lazy { nonEmpty(File(oneCore, SappleVoices.SHARED_DATA)) }
+        private fun nonEmpty(file: File): Boolean = file.isFile && file.length() > 0
+
         private val sapi4Ready by lazy {
             listOf("msttssyn.dll", "sam.vce", "male.vce", "female.vce",
-                "sam.cfg", "male.cfg", "female.cfg").all { File(sapi4, it).isFile }
+                "sam.cfg", "male.cfg", "female.cfg").all { nonEmpty(File(sapi4, it)) }
         }
         private val sapi5Ready by lazy {
-            listOf("LTTS1033.LXA", "r1033tts.LXA").all { File(sapi5, it).isFile }
+            listOf("LTTS1033.LXA", "r1033tts.LXA").all { nonEmpty(File(sapi5, it)) }
         }
         private val annaReady by lazy {
             listOf("CSD", "IDX", "UNT", "CRT", "APL", "UDT", "TTS", "LTS", "WIH", "KEY", "HAN")
-                .all { File(anna, "M1033DSK.$it").isFile }
+                .all { nonEmpty(File(anna, "M1033DSK.$it")) }
         }
 
         /**
          * A OneCore file, in either case: Sapple ships Sarah's and Matilda's neural
-         * files lower case and Eva's from Windows upper case.
+         * files lower case and Eva's from Windows upper case.  Empty and partial
+         * files do not count as installed.
          */
         private fun voiceFile(name: String): Boolean =
-            File(oneCore, name).let { it.isFile && it.length() > 0 } ||
-                oneCore.list()?.any { it.equals(name, ignoreCase = true) } == true
+            nonEmpty(File(oneCore, name)) ||
+                oneCore.listFiles()?.any { it.name.equals(name, ignoreCase = true) && nonEmpty(it) } == true
 
         fun has(info: Info): Boolean = when (info.engine) {
             Engine.ONECORE -> shared && listOf("APM", "INI").all { voiceFile("M1033${info.name}.$it") } &&
@@ -164,7 +173,7 @@ object VoiceCatalog {
             Engine.ANNA -> annaReady
             Engine.SAPI4 -> sapi4Ready
             Engine.SAPI5 -> sapi5Ready && listOf("spd", "sdf").all {
-                File(sapi5, "${info.name.removeSuffix("5")}.$it").isFile
+                nonEmpty(File(sapi5, "${info.name.removeSuffix("5")}.$it"))
             }
         }
     }

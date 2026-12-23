@@ -52,7 +52,7 @@ object CabExtractor {
                 )
             }
 
-            raf.seek(coffFiles.toLong())
+            raf.seek(coffFiles.toLong() and 0xFFFFFFFFL)
             val entries = (0 until cFiles).map {
                 val fixed = ByteArray(16)
                 raf.readFully(fixed)
@@ -74,8 +74,12 @@ object CabExtractor {
             if (targets.isEmpty()) return emptyList()
 
             val open = HashMap<File, FileOutputStream>()
+            var primaryFailure: Throwable? = null
             try {
                 for (folderIndex in targets.map { it.first.folder }.distinct()) {
+                    if (folderIndex !in folders.indices) {
+                        throw IOException("cabinet entry references missing folder $folderIndex")
+                    }
                     val folder = folders[folderIndex]
                     if (folder.compression != 1) {
                         throw IOException("cabinet compression ${folder.compression} is not MSZIP")
@@ -144,13 +148,21 @@ object CabExtractor {
                         inflater.end()
                     }
                 }
+            } catch (t: Throwable) {
+                primaryFailure = t
+                throw t
             } finally {
+                var closeFailure: Throwable? = null
                 for (s in open.values) {
                     try {
                         s.close()
-                    } catch (_: Throwable) {
+                    } catch (t: Throwable) {
+                        if (primaryFailure == null) {
+                            if (closeFailure == null) closeFailure = t else closeFailure.addSuppressed(t)
+                        }
                     }
                 }
+                if (primaryFailure == null && closeFailure != null) throw closeFailure
             }
             return targets.map { it.third }
         }

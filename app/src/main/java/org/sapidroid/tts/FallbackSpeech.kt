@@ -43,28 +43,49 @@ internal class FallbackSpeech(private val context: Context, private val stopped:
             if (stopped.get()) return null
             val ready = CountDownLatch(1)
             var status = TextToSpeech.ERROR
-            val candidate = TextToSpeech(context, {
-                status = it
-                ready.countDown()
-            }, packageName)
+            val candidate = try {
+                TextToSpeech(context, {
+                    status = it
+                    ready.countDown()
+                }, packageName)
+            } catch (t: Throwable) {
+                Log.w(TAG, "fallback engine $packageName could not be created", t)
+                continue
+            }
             val deadline = android.os.SystemClock.elapsedRealtime() + 5_000
             var initialized = false
             while (!stopped.get() && android.os.SystemClock.elapsedRealtime() < deadline) {
-                if (ready.await(100, TimeUnit.MILLISECONDS)) {
-                    initialized = true
-                    break
+                try {
+                    if (ready.await(100, TimeUnit.MILLISECONDS)) {
+                        initialized = true
+                        break
+                    }
+                } catch (e: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    candidate.shutdown()
+                    return null
                 }
             }
             if (stopped.get()) {
                 candidate.shutdown()
                 return null
             }
-            if (initialized && status == TextToSpeech.SUCCESS && isExternal(candidate)) {
+            val usable = try {
+                initialized && status == TextToSpeech.SUCCESS && isExternal(candidate)
+            } catch (t: Throwable) {
+                Log.w(TAG, "fallback engine $packageName check failed", t)
+                false
+            }
+            if (usable) {
                 engine = candidate
                 return candidate
             }
             Log.w(TAG, "fallback engine $packageName could not initialize")
-            candidate.shutdown()
+            try {
+                candidate.shutdown()
+            } catch (t: Throwable) {
+                Log.w(TAG, "fallback engine $packageName shutdown failed", t)
+            }
         }
         return null
     }
@@ -158,11 +179,20 @@ internal class FallbackSpeech(private val context: Context, private val stopped:
     }
 
     fun stop() {
-        engine?.stop()
+        try {
+            engine?.stop()
+        } catch (t: Throwable) {
+            Log.w(TAG, "fallback stop failed", t)
+        }
     }
 
     fun close() {
-        engine?.shutdown()
+        val tts = engine
         engine = null
+        try {
+            tts?.shutdown()
+        } catch (t: Throwable) {
+            Log.w(TAG, "fallback close failed", t)
+        }
     }
 }

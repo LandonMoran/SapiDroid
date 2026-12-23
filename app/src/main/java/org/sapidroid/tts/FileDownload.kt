@@ -41,8 +41,8 @@ internal fun downloadResumable(
                 throw IOException("download failed: HTTP $code")
             }
             val total = if (expected > 0) expected else connection.contentLengthLong
-            var done = dest.length()
             val append = dest.length() > 0 && code == 206
+            var done = if (append) dest.length() else 0L
             connection.inputStream.use { input ->
                 FileOutputStream(dest, append).use { output ->
                     val buf = ByteArray(1 shl 16)

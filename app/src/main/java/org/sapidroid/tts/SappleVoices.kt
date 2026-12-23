@@ -128,12 +128,20 @@ object SappleVoices {
         return written
     }
 
-    /** Copies one bundle entry to [out] under [name], returning the file's name. */
+    /** Copies one bundle entry to [out] under [name] atomically, returning the file's name. */
     private fun extract(zip: java.util.zip.ZipFile, entry: java.util.zip.ZipEntry, out: File, name: String): String {
         val dest = File(out, name)
-        dest.delete()
-        zip.getInputStream(entry).use { input ->
-            FileOutputStream(dest).use { output -> input.copyTo(output, 1 shl 16) }
+        val part = File(out, "$name.part")
+        part.delete()
+        try {
+            zip.getInputStream(entry).use { input ->
+                FileOutputStream(part).use { output -> input.copyTo(output, 1 shl 16) }
+            }
+            java.nio.file.Files.move(
+                part.toPath(), dest.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING
+            )
+        } finally {
+            part.delete()
         }
         return dest.name
     }

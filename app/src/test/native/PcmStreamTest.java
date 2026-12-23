@@ -11,6 +11,8 @@ public class PcmStreamTest {
     private static native int emit(Sink sink);
     private static native int check(Sink sink);
     private static native byte[] encode(String text);
+    private static native byte[] copyInto64(String text);
+    private static native String profileTruncation();
 
     public static void main(String[] args) {
         System.load(args[0]);
@@ -33,6 +35,18 @@ public class PcmStreamTest {
         byte[] expectedText = "A\u00e9\u20ac\ud83d\ude00 B\ufffdC\ufffd".getBytes(StandardCharsets.UTF_8);
         if (!Arrays.equals(expectedText, text) || encode("").length != 0)
             throw new AssertionError("incorrect speech text UTF-8");
+        byte[] small = copyInto64("speak:first_pcm");
+        if (small == null || !"speak:first_pcm".equals(new String(small, StandardCharsets.UTF_8)))
+            throw new AssertionError("short UTF-8 copy failed");
+        if (copyInto64("a".repeat(63)) == null) throw new AssertionError("63-byte copy should fit");
+        if (copyInto64("a".repeat(64)) != null) throw new AssertionError("64-byte copy should be rejected");
+        // 40 characters fit in 64 UTF-16 units but need 80 UTF-8 bytes; must not overflow the buffer.
+        if (copyInto64("\u00e9".repeat(40)) != null) throw new AssertionError("long UTF-8 expansion was accepted");
+        String truncated = profileTruncation();
+        if (!truncated.isEmpty()) {
+            String[] rows = truncated.split(";", -1);
+            if (rows.length != 2 || rows[1].isEmpty()) throw new AssertionError("partial profile row leaked");
+        }
         ByteArrayOutputStream output = new ByteArrayOutputStream();
         int[] calls = {0};
         boolean[] returned = {false};

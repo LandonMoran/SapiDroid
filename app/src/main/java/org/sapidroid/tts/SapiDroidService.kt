@@ -36,6 +36,8 @@ class SapiDroidService : TextToSpeechService() {
     }
 
     @Volatile private var currentWorker: IZiraWorker? = null
+    private val workerLock = Any()
+    @Volatile private var destroyed = false
     @Volatile private var currentRequest: Int = -1
     /** Labels the request in the profile table: its voice and engine. */
     @Volatile private var profileTag: String = "request"
@@ -44,6 +46,22 @@ class SapiDroidService : TextToSpeechService() {
     // A voice's output rate never changes, so remember it after the first
     // lookup and skip a binder round trip on every later utterance.
     private val rateCache = ConcurrentHashMap<String, Int>()
+
+    /** Publish a worker only while the service lives, so a late warm-up cannot leak it. */
+    private fun publishWorker(worker: IZiraWorker): Boolean {
+        synchronized(workerLock) {
+            if (destroyed) return false
+            currentWorker = worker
+            return true
+        }
+    }
+
+    private fun takeWorkerOnDestroy(): IZiraWorker? = synchronized(workerLock) {
+        destroyed = true
+        val worker = currentWorker
+        currentWorker = null
+        worker
+    }
 
     // ------------------------------------------------------------------
     // Lifecycle
@@ -57,7 +75,10 @@ class SapiDroidService : TextToSpeechService() {
                 // storage, so Direct Boot (lock screen) can read it.
                 DeviceStorage.migrateIfNeeded(this)
                 val worker = SapiDroidWorkers.acquire(this)
-                currentWorker = worker
+                if (!publishWorker(worker)) {
+                    SapiDroidWorkers.retire(worker)
+                    return@Thread
+                }
                 VoiceCatalog.savedInstalledVoice(this)?.let { voice ->
                     val rate = worker.sampleRate(voice.label)
                     if (rate > 0) rateCache[voice.label] = rate
@@ -69,11 +90,30 @@ class SapiDroidService : TextToSpeechService() {
     }
 
     override fun onDestroy() {
+        stopped.set(true)
         synchronized(retirementChecks) { retirementChecks.shutdownNow() }
-        val worker = currentWorker
-        if (fallbackDelegate.isInitialized()) fallback.close()
-        currentWorker = null
-        SapiDroidWorkers.retire(worker)
+        val hadFallback = fallbackDelegate.isInitialized()
+        val worker = takeWorkerOnDestroy()
+        if (worker != null || hadFallback) {
+            // Never block the main thread on binder shutdown or the five-second death wait.
+            Thread {
+                try {
+                    if (hadFallback) fallback.close()
+                } catch (t: Throwable) {
+                    Log.w(TAG, "fallback close failed", t)
+                }
+                if (worker != null) {
+                    try {
+                        SapiDroidWorkers.retire(worker)
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "worker retire failed", t)
+                    }
+                }
+            }.apply {
+                name = "sapidroid-worker-retire"
+                isDaemon = true
+            }.start()
+        }
         super.onDestroy()
     }
 
@@ -147,9 +187,12 @@ class SapiDroidService : TextToSpeechService() {
                     var worker = currentWorker
                     if (worker == null || !worker.asBinder().isBinderAlive) {
                         worker = SapiDroidWorkers.acquire(this)
-                        currentWorker = worker
+                        if (!publishWorker(worker)) {
+                            SapiDroidWorkers.retire(worker)
+                            return@Thread
+                        }
                     }
-                    val rate = worker?.sampleRate(voiceName) ?: 0
+                    val rate = worker.sampleRate(voiceName)
                     if (rate > 0) rateCache[voiceName] = rate
                 } catch (t: Throwable) {
                     Log.w(TAG, "voice warm-up failed", t)
@@ -253,7 +296,10 @@ class SapiDroidService : TextToSpeechService() {
         try {
             if (worker == null || !worker.asBinder().isBinderAlive) {
                 worker = SapiDroidWorkers.acquire(this)
-                currentWorker = worker
+                if (!publishWorker(worker)) {
+                    SapiDroidWorkers.retire(worker)
+                    return
+                }
             }
         } catch (t: Throwable) {
             Log.e(TAG, "worker synthesis failed", t)
@@ -326,7 +372,10 @@ class SapiDroidService : TextToSpeechService() {
                     replaced = true
                     Log.w(TAG, "replacing engine worker: ${e.message}")
                     worker = SapiDroidWorkers.replace(this, worker)
-                    currentWorker = worker
+                    if (!publishWorker(worker)) {
+                        SapiDroidWorkers.retire(worker)
+                        throw WorkerGone("service stopped")
+                    }
                 }
             }
         } finally {
