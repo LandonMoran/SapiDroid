@@ -62,6 +62,7 @@ int anna_utf8_to_w(const char *s, uint16_t *out, int max)
 {
     const unsigned char *p = (const unsigned char *)s;
     int n = 0;
+    if (!s || !out || max <= 0) return 0;
     while (*p && n < max - 1) {
         unsigned c = *p++;
         if (c >= 0xC0 && c < 0xE0 && (*p & 0xC0) == 0x80) {
@@ -81,7 +82,8 @@ int anna_utf8_to_w(const char *s, uint16_t *out, int max)
 void anna_w_to_utf8(const uint16_t *s, char *out, size_t max)
 {
     size_t n = 0;
-    if (!max) return;
+    if (!out || !max) return;
+    if (!s) { out[0] = 0; return; }
     for (; *s; s++) {
         unsigned c = *s;
         if (c < 0x80) {
@@ -112,6 +114,7 @@ static const char *const PHONE_NAMES[50] = {
 int anna_phones_from_string(const char *s, uint16_t *out, int max)
 {
     int n = 0;
+    if (!s || !out || max <= 0) return -1;
     for (;;) {
         char tok[16];
         int k = 0, i, found = 0;
@@ -180,7 +183,7 @@ anna_lexicon *anna_lexicon_load_mem(const void *data, size_t size)
     anna_lexicon *x;
     uint32_t cb1, cb2, cb3;
     size_t o, hlen;
-    if (size < 0x48) return NULL;
+    if (!data || size < 0x48) return NULL;
     x = (anna_lexicon *)calloc(1, sizeof *x);
     if (!x) return NULL;
     x->data = (uint8_t *)malloc(size);
@@ -219,7 +222,9 @@ anna_lexicon *anna_lexicon_load_mem(const void *data, size_t size)
 
 anna_lexicon *anna_lexicon_load(const char *path)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f;
+    if (!path) return NULL;
+    f = fopen(path, "rb");
     long n;
     void *buf;
     anna_lexicon *x;
@@ -306,9 +311,11 @@ static int same_word(const uint16_t *a, const uint16_t *b)
 int anna_lexicon_lookup(const anna_lexicon *x, const uint16_t *word, anna_pron *out, int max)
 {
     uint16_t w[ANNA_WORD_MAX + 1], stored[ANNA_WORD_MAX + 1];
-    size_t n = anna_wlen(word), i;
+    size_t n, i;
     uint32_t h, guard;
-    if (!x || n == 0 || n > ANNA_WORD_MAX) return 0;
+    if (!x || !word || !out || max <= 0) return 0;
+    n = anna_wlen(word);
+    if (n == 0 || n > ANNA_WORD_MAX) return 0;
     for (i = 0; i < n; i++) w[i] = anna_wlower(word[i]);
     w[n] = 0;
     h = lex_hash(w, x->hsize);

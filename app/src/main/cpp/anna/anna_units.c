@@ -51,6 +51,8 @@ anna_udt *anna_udt_load(const char *path, char *err, size_t errlen)
     int n, i, k;
     const unsigned char *blob;
     unsigned bsz;
+    if (!err) errlen = 0;
+    if (!path) return NULL;
     if (!f) { if (err && errlen) snprintf(err, errlen, "cannot open %s", path); return NULL; }
     if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
         fclose(f); if (err && errlen) snprintf(err, errlen, "read error"); return NULL;
@@ -66,12 +68,12 @@ anna_udt *anna_udt_load(const char *path, char *err, size_t errlen)
     blob = d + 16 + n * 24;
     if ((int64_t)bsz > (int64_t)sz - ((int64_t)16 + (int64_t)n * 24)) { free(d); if (err && errlen) snprintf(err, errlen, "bad UDT blob"); return NULL; }
     u = calloc(1, sizeof *u);
-    if (!u) { free(d); snprintf(err, errlen, "out of memory"); return NULL; }
+    if (!u) { free(d); if (err && errlen) snprintf(err, errlen, "out of memory"); return NULL; }
     u->n = n;
     u->u = calloc((size_t)n + 1, sizeof *u->u);
     for (k = 0; k < 3; k++) u->list[k] = calloc((size_t)n + 1, sizeof(int));
     if (!u->u || !u->list[0] || !u->list[1] || !u->list[2]) {
-        snprintf(err, errlen, "out of memory");
+        if (err && errlen) snprintf(err, errlen, "out of memory");
         anna_udt_free(u);
         free(d);
         return NULL;
@@ -86,7 +88,7 @@ anna_udt *anna_udt_load(const char *path, char *err, size_t errlen)
         x->back = (signed char)r[9];
         x->type = (int)rd32(r + 12);
         if (x->lang != 0x409 || x->idx < 1 || x->idx > 260 || x->front < 0 || x->back < 0 || x->type > 4 || off >= bsz) {
-            snprintf(err, errlen, "bad UDT record %d", i);
+            if (err && errlen) snprintf(err, errlen, "bad UDT record %d", i);
             anna_udt_free(u);
             free(d);
             return NULL;
@@ -94,7 +96,7 @@ anna_udt *anna_udt_load(const char *path, char *err, size_t errlen)
         for (j = 0; j + 1 < sizeof x->name && off + 2 * j + 1 < bsz && rd16(blob + off + 2 * j); j++)
             x->name[j] = (char)rd16(blob + off + 2 * j);
         k = x->type == 0 ? 0 : x->type == 2 ? 1 : x->type == 4 ? 2 : -1;
-        if (k < 0) { snprintf(err, errlen, "bad UDT type"); anna_udt_free(u); free(d); return NULL; }
+        if (k < 0) { if (err && errlen) snprintf(err, errlen, "bad UDT type"); anna_udt_free(u); free(d); return NULL; }
         u->list[k][u->nl[k]++] = i;
     }
     free(d);

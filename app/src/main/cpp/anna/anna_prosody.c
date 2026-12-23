@@ -1101,8 +1101,11 @@ static int accents(anna_mid *m, wlist *l)
 
 anna_mid *anna_mid_new(const char *voice_base, char *err, size_t errlen)
 {
-    anna_mid *m = (anna_mid *)calloc(1, sizeof *m);
+    anna_mid *m;
     char p[1024];
+    if (!voice_base) return NULL;
+    if (!err) errlen = 0;
+    m = (anna_mid *)calloc(1, sizeof *m);
     if (!m) return NULL;
     snprintf(p, sizeof p, "%s.TTS", voice_base);
     m->lex = anna_lexicon_load(p);
@@ -1131,23 +1134,25 @@ void anna_mid_free(anna_mid *m)
 
 void anna_mid_reset(anna_mid *m)
 {
+    if (!m) return;
     m->f78 = 0.0f;
     m->f7c = 1.0f;
     m->in_quote = 0;
     m->in_paren = 0;
 }
 
-void anna_mid_set_rand(anna_mid *m, uint32_t state) { m->rnd = state; }
-uint32_t anna_mid_get_rand(const anna_mid *m) { return m->rnd; }
-void anna_mid_set_rate_factor(anna_mid *m, float f44) { m->f44 = f44; }
-void anna_mid_set_f38(anna_mid *m, float f38) { m->f38 = f38; }
+void anna_mid_set_rand(anna_mid *m, uint32_t state) { if (m) m->rnd = state; }
+uint32_t anna_mid_get_rand(const anna_mid *m) { return m ? m->rnd : 0; }
+void anna_mid_set_rate_factor(anna_mid *m, float f44) { if (m) m->f44 = f44; }
+void anna_mid_set_f38(anna_mid *m, float f38) { if (m) m->f38 = f38; }
 
-const anna_msent *anna_mid_last(const anna_mid *m) { return m->have_last ? &m->last : NULL; }
+const anna_msent *anna_mid_last(const anna_mid *m) { return m && m->have_last ? &m->last : NULL; }
 
 int anna_mid_sentence(anna_mid *m, const anna_token *t, int n, anna_word *out, int max)
 {
     wlist l = {NULL, 0, 0};
     int r, i;
+    if (!m || n < 0 || max < 0 || (n > 0 && !t) || (max > 0 && !out)) return -1;
     if (m->have_last) anna_msent_free(&m->last);
     m->have_last = 0;
     if (anna_msent_build(&m->last, t, n) < 0) return -1;

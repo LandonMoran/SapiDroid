@@ -44,10 +44,13 @@ static int read_at(const char *fn, long off, void *buf, size_t n)
 
 anna_tts *anna_tts_open(const char *dir, char *err, size_t errlen)
 {
-    anna_tts *t = calloc(1, sizeof *t);
+    anna_tts *t;
     char base[1024], fn[1024], key_file[1028], han_file[1028];
     unsigned char key[129];
     long key_off, han_off;
+    if (!dir) return NULL;
+    if (!err) errlen = 0;
+    t = calloc(1, sizeof *t);
     if (!t) return NULL;
     snprintf(fn, sizeof fn, "%s/en-US/enu-dsk/M1033DSK.UNT", dir);
     if (file_exists(fn)) { /* the installed TTS20 folder */
@@ -64,14 +67,14 @@ anna_tts *anna_tts_open(const char *dir, char *err, size_t errlen)
         han_off = 0;
     }
     if (read_at(key_file, key_off, key, sizeof key) || memcmp(key, "wyClImqD", 8)) {
-        snprintf(err, errlen, "cannot read the voice key from %s", key_file);
+        if (err && errlen) snprintf(err, errlen, "cannot read the voice key from %s", key_file);
         goto fail;
     }
     t->words = malloc(sizeof *t->words * MAX_WORDS);
     t->units = malloc(sizeof *t->units * MAX_UNITS);
     t->info = malloc(sizeof *t->info * MAX_UNITS);
     if (!t->words || !t->units || !t->info) {
-        snprintf(err, errlen, "out of memory");
+        if (err && errlen) snprintf(err, errlen, "out of memory");
         goto fail;
     }
     {

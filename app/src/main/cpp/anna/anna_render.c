@@ -377,7 +377,7 @@ int anna_render_sentence_ex(anna_voice *v, const anna_unitspec *specs0, int n, c
     pcmbuf s = {0}, o = {0};
     signed char *wih = NULL;
     float win[100], c10;
-    if (!v || !opt || (!specs0 && n > 0) || n < 0) return -1;
+    if (!v || !opt || !cb || (!specs0 && n > 0) || n < 0) return -1;
     sapi_rate = opt->sapi_rate;
     if ((size_t)n + 1 > SIZE_MAX / sizeof(anna_unitspec) || (size_t)n + 1 > SIZE_MAX / sizeof(long) ||
         (size_t)n + 1 > SIZE_MAX / sizeof(rrec)) return -1;
@@ -390,7 +390,10 @@ int anna_render_sentence_ex(anna_voice *v, const anna_unitspec *specs0, int n, c
     if (specs && n > 0) { /* the caller's pitch offset (screen reader pitch setting) is added to every item */
         memcpy(specs, specs0, sizeof(anna_unitspec) * (size_t)n);
         if (opt->pitch_offset)
-            for (i = 0; i < n; i++) specs[i].pitch += opt->pitch_offset;
+            for (i = 0; i < n; i++) {
+                long long p = (long long)specs[i].pitch + opt->pitch_offset;
+                specs[i].pitch = p > INT_MAX ? INT_MAX : p < INT_MIN ? INT_MIN : (int)p;
+            }
     }
     if (!specs || !units || !rec || !cnt || anna_select(v, specs, n, units)) {
         rc = -1;
@@ -399,10 +402,10 @@ int anna_render_sentence_ex(anna_voice *v, const anna_unitspec *specs0, int n, c
     for (i = 0; i < n; i++) { /* render records (end of FUN_081a7ed2) */
         memset(&rec[i], 0, sizeof rec[i]);
         if (units[i] < 0) {
-            long ms = specs[i].pause_ms < 0 ? -(long)specs[i].pause_ms : (long)specs[i].pause_ms;
+            long long ms = specs[i].pause_ms < 0 ? -(long long)specs[i].pause_ms : (long long)specs[i].pause_ms;
             rec[i].pause = 1;
             rec[i].marker = is_marker(&specs[i]);
-            rec[i].n = ANNA_RATE * (ms > 65535 ? 65535 : ms) / 1000;
+            rec[i].n = (long)(ANNA_RATE * (ms > 65535 ? 65535 : ms) / 1000);
         } else {
             const anna_unit *u;
             if (units[i] >= v->nunits) { rc = -1; goto done; }

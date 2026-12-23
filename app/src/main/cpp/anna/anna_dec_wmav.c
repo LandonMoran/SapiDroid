@@ -1975,6 +1975,7 @@ anna_decoder *anna_decoder_open(const char *csd_path, const char *idx_path, cons
     unsigned char hdr[72];
     long i, sz;
     if (!csd_path || !idx_path || !key) return NULL;
+    if (!err) errlen = 0;
     d = calloc(1, sizeof *d);
     if (!d) return NULL;
     if (!selftest()) {

@@ -91,10 +91,12 @@ static int strtab(const uint8_t *d, size_t size, size_t *pos, int *n_out, char *
 
 anna_lts *anna_lts_load_mem(const void *data, size_t size)
 {
-    anna_lts *m = (anna_lts *)calloc(1, sizeof *m);
+    anna_lts *m;
     size_t p = 0;
     int L;
     const uint8_t *d;
+    if (!data) return NULL;
+    m = (anna_lts *)calloc(1, sizeof *m);
     if (!m) return NULL;
     if (size > SIZE_MAX - 4) { free(m); return NULL; }
     m->data = (uint8_t *)malloc(size + 4);
@@ -168,7 +170,9 @@ fail:
 
 anna_lts *anna_lts_load(const char *path)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f;
+    if (!path) return NULL;
+    f = fopen(path, "rb");
     long n;
     void *buf;
     anna_lts *m;
@@ -385,6 +389,7 @@ recurse:
 int anna_lts_nbest(const anna_lts *m, const uint16_t *word, double *score, char (*prons)[1024], int max)
 {
     uint16_t ids[MAXL + 3];
+    if (!m || !word || !score || !prons || max <= 0) return 0;
     static ANNA_TLS beam B[2]; /* one scratch pair per thread */
     beam *cur = &B[0], *nw = &B[1];
     int n = 0, p, i, cnt, out = 0;
@@ -493,10 +498,11 @@ int anna_lts_pronounce(const anna_lts *m, const uint16_t *word, char *out, size_
 {
     static ANNA_TLS char pr[10][1024];
     double sc[10];
-    int n = anna_lts_nbest(m, word, sc, pr, 10), best = 0, i;
+    int n, best = 0, i;
     size_t o = 0;
     const char *s;
-    if (!outsize) return 0;
+    if (!m || !word || !out || !outsize) return 0;
+    n = anna_lts_nbest(m, word, sc, pr, 10);
     out[0] = 0;
     if (n <= 0) return 0;
     for (i = 1; i < n; i++)

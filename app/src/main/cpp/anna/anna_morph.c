@@ -107,6 +107,7 @@ int anna_lts_word(const anna_lts *lts, const uint16_t *word, uint16_t *ph, int m
     static ANNA_TLS char buf[0x2000];
     int i, prev = ' ', toks = 0, n;
     uint16_t ids[ANNA_PRON_MAX];
+    if (!word || !ph || max <= 0) return -1;
     if (must_spell(word)) spell(word, buf, 0xf00);
     else if (!lts) return -1;
     else anna_lts_pronounce(lts, word, buf, sizeof buf);
@@ -547,7 +548,9 @@ static int has_pos(const llist *l, uint32_t pos)
 int anna_lookup_word(const anna_lexicon *lex, const anna_lts *lts, anna_entry *e)
 {
     static ANNA_TLS llist l;
-    int i, n = (int)wl(e->text);
+    int i, n;
+    if (!e) return -1;
+    n = (int)wl(e->text);
     uint16_t stem[ANNA_WORD_MAX];
     stem[0] = 0;
     l.n = 0;

@@ -58,6 +58,7 @@ static int load_unt(anna_voice *v, const char *fn)
         prev = v->type0[i];
     }
     v->type0[261] = v->nunits;
+    if ((size_t)v->nunits > SIZE_MAX / sizeof *v->units) goto fail;
     v->units = malloc(sizeof *v->units * (size_t)v->nunits);
     if (!v->units) goto fail;
     for (i = 0; i < (size_t)v->nunits; i++) {
@@ -292,26 +293,29 @@ bad:
 
 anna_voice *anna_voice_load(const char *base, anna_decoder *dec, char *err, size_t errlen)
 {
-    anna_voice *v = calloc(1, sizeof *v);
+    anna_voice *v;
     char fn[1024];
+    if (!base) return NULL;
+    if (!err) errlen = 0;
+    v = calloc(1, sizeof *v);
     if (!v) return NULL;
     v->dec = dec;
     v->default_rate = 2; /* Anna's token: DefaultRate = 2 */
     snprintf(fn, sizeof fn, "%s.UNT", base);
     if (load_unt(v, fn)) {
-        snprintf(err, errlen, "cannot load %s", fn);
+        if (err && errlen) snprintf(err, errlen, "cannot load %s", fn);
         goto fail;
     }
     snprintf(fn, sizeof fn, "%s.APL", base);
     if (load_apl(v, fn)) {
-        snprintf(err, errlen, "cannot load %s", fn);
+        if (err && errlen) snprintf(err, errlen, "cannot load %s", fn);
         goto fail;
     }
     snprintf(fn, sizeof fn, "%s.WIH", base);
     v->wih = fopen(fn, "rb"); /* optional: only needed for <pitch> */
     snprintf(fn, sizeof fn, "%s.CRT", base);
     if (load_crt(v, fn)) {
-        snprintf(err, errlen, "cannot load %s", fn);
+        if (err && errlen) snprintf(err, errlen, "cannot load %s", fn);
         goto fail;
     }
     return v;
@@ -503,7 +507,8 @@ int anna_select(const anna_voice *v, const anna_unitspec *specs, int n, long *un
             u = &v->units[L->cand[j]];
             double t = 0.0;
             for (k = 0; k < 9; k++)
-                if (v->tab[k] && s->f[k] >= 0 && s->f[k] < v->dim[k]) t += (double)v->tab[k][s->f[k] * v->dim[k] + u->f[k]];
+                if (v->tab[k] && s->f[k] >= 0 && s->f[k] < v->dim[k] && u->f[k] < v->dim[k])
+                    t += (double)v->tab[k][s->f[k] * v->dim[k] + u->f[k]];
             L->tc[j] = t * (double)v->tw;
         }
         L->jc = 0.0;

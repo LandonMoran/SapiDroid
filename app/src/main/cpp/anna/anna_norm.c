@@ -3951,6 +3951,7 @@ int anna_norm_sentence(anna_norm *nm, const anna_token **toks, int *ntok)
     int count = 0, sent_end = 0, r, last;
     if (toks) *toks = NULL;
     if (ntok) *ntok = 0;
+    if (!nm) return -1;
     if (nm->fi < 0) { /* the next SAPI Speak() call of the text (after <voice>/<lang>) */
         int g;
         if (nm->gnext < 0 || nm->gnext >= nm->nfr) return 0;
@@ -4034,7 +4035,9 @@ static int add_frag(anna_norm *nm, const anna_vstate *st, int start, int len, in
  * the token ("::"), and 0-terminated with a spare 0 behind */
 static wc *walloc_guarded(int len)
 {
-    wc *b = malloc(sizeof(wc) * ((size_t)len + 3));
+    wc *b;
+    if (len < 0 || len > INT_MAX - 3) return NULL;
+    b = malloc(sizeof(wc) * ((size_t)len + 3));
     if (!b) return NULL;
     b[0] = 0;
     return b + 1;
@@ -4095,6 +4098,7 @@ anna_norm *anna_norm_new(const char *utf8, int flags)
     wc *buf;
     if (!utf8) return NULL;
     len = strlen(utf8);
+    if (len > (size_t)INT_MAX - 3) return NULL;
     buf = walloc_guarded((int)len);
     if (!buf) return NULL;
     while (i < len) { /* UTF-8 -> UTF-16 (invalid bytes read as Windows-1252) */
@@ -4138,6 +4142,7 @@ anna_norm *anna_norm_new(const char *utf8, int flags)
 
 void anna_norm_set_userlex(anna_norm *nm, int (*in_user_lex)(void *ctx, const uint16_t *w, int len), void *ctx)
 {
+    if (!nm) return;
     nm->userlex = in_user_lex;
     nm->userlex_ctx = ctx;
 }
