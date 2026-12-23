@@ -378,6 +378,83 @@ static int test_sapi_pron_concurrent(void)
     return 0;
 }
 
+/* Symbol offsets in the CART tables are word (UTF-16) indexes into the pool, as the
+ * v0.12.0 reader used (pool + 2 * offset). A byte-offset reader loses the letter match
+ * and every out-of-vocabulary word falls back to spelling. */
+static void make_word_offset_cart(uint8_t *b)
+{
+    memset(b, 0, 128);
+    wr32(b + 0, 40); wr32(b + 4, 2);
+    wr32(b + 8, 0); wr32(b + 12, 2);          /* letter symbol 1 is at pool word 2 */
+    wr32(b + 16, 16);
+    wr16(b + 20 + 4, 'a');
+    wr32(b + 40, 24); wr32(b + 44, 2);
+    wr32(b + 48, 0); wr32(b + 52, 0);
+    wr32(b + 56, 4);
+    wr16(b + 60, 'x');                         /* output symbol 1 is "x" */
+    wr32(b + 64, 1); wr32(b + 68, 1);          /* mat0 at 72 */
+    wr32(b + 76, 1); wr32(b + 80, 1);          /* mat1 at 84 */
+    wr32(b + 88, 8); wr32(b + 92, 0);          /* qd section, nqd = 0 */
+    wr32(b + 96, 24); wr32(b + 100, 1);        /* tree 1: root is a leaf, label 1 */
+    wr16(b + 104, 0); wr16(b + 106, 1);
+}
+static int test_cart_word_offsets(void)
+{
+    uint8_t b[128];
+    zf1_cart c;
+    zf_char w[2] = {'a', 0}, out[16];
+    make_word_offset_cart(b);
+    if (zf1_cart_init(&c, b, sizeof b) != 0) { fprintf(stderr, "cart_word_offsets: init rejected\n"); return 1; }
+    out[0] = 0;
+    if (zf1_cart_predict(&c, w, out, 16) != 0 || out[0] != 'x' || out[1] != 0) {
+        fprintf(stderr, "cart_word_offsets: word offset not resolved (out=\"%s\")\n", (const char *)out);
+        return 1;
+    }
+    return 0;
+}
+
+/* A leaf record at the very end of the leaf table (no slack bytes after it) must be
+ * accepted: the record is n 4-byte cells, so the end index is idx*4 + 4*n. */
+static void make_leaf_end_cart(uint8_t *b)
+{
+    memset(b, 0, 160);
+    wr32(b + 0, 40); wr32(b + 4, 2);
+    wr32(b + 8, 0); wr32(b + 12, 2);
+    wr32(b + 16, 16);
+    wr16(b + 20 + 4, 'a');
+    wr32(b + 40, 24); wr32(b + 44, 2);
+    wr32(b + 48, 0); wr32(b + 52, 0);
+    wr32(b + 56, 4);
+    wr16(b + 60, 'x');
+    wr32(b + 64, 1); wr32(b + 68, 1);
+    wr32(b + 72, 2);                           /* mat0 bit 1 set: v = 1 -> true */
+    wr32(b + 76, 1); wr32(b + 80, 1);
+    wr32(b + 88, 10); wr32(b + 92, 1);         /* qd section, nqd = 1 */
+    wr16(b + 96, 0);                           /* qd[0] = letters, steps 0, matrix 0 */
+    wr32(b + 98, 30);                          /* tree 1 section, 30 bytes */
+    wr32(b + 102, 2);                          /* nnodes = 2 */
+    wr16(b + 106, 1); wr16(b + 108, 0);        /* node 0: one branch, q at 0 */
+    wr16(b + 110, 0); wr16(b + 112, 0x400);    /* node 1: terminal, leaf index 0 */
+    wr32(b + 114, 4);                          /* nleaf = 4 bytes: one record, no slack */
+    wr16(b + 118, 0x0041); wr16(b + 120, 0x0001);   /* label 1, n = 1, weight 1 */
+    wr32(b + 122, 2);                          /* nq = 2 */
+    wr16(b + 126, 0x6000);                     /* op 3, len 0, qd 0: true -> res = 1 */
+}
+static int test_cart_leaf_at_end(void)
+{
+    uint8_t b[160];
+    zf1_cart c;
+    zf_char w[2] = {'a', 0}, out[16];
+    make_leaf_end_cart(b);
+    if (zf1_cart_init(&c, b, sizeof b) != 0) { fprintf(stderr, "cart_leaf_at_end: init rejected\n"); return 1; }
+    out[0] = 0;
+    if (zf1_cart_predict(&c, w, out, 16) != 0 || out[0] != 'x' || out[1] != 0) {
+        fprintf(stderr, "cart_leaf_at_end: last leaf record rejected (out=\"%s\")\n", (const char *)out);
+        return 1;
+    }
+    return 0;
+}
+
 struct test_case { const char *name; int (*fn)(void); };
 static const struct test_case cases[] = {
     {"cart_truncated", test_cart_truncated},
@@ -389,6 +466,8 @@ static const struct test_case cases[] = {
     {"events_oom", test_events_oom},
     {"evacrf_null_err", test_evacrf_null_err},
     {"tn_segment_oom", test_tn_segment_oom},
+    {"cart_word_offsets", test_cart_word_offsets},
+    {"cart_leaf_at_end", test_cart_leaf_at_end},
     {"cart_concurrent", test_cart_concurrent},
     {"netres_oom", test_netres_oom},
     {"sapi_pron_concurrent", test_sapi_pron_concurrent},
