@@ -1,7 +1,10 @@
 package org.sapidroid.tts
 
 import android.app.Activity
+import android.content.Context
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.speech.tts.TextToSpeech
 import android.speech.tts.UtteranceProgressListener
 import android.speech.tts.Voice
@@ -12,18 +15,134 @@ import android.widget.Button
 import android.widget.EditText
 import android.widget.Spinner
 import android.widget.TextView
+import java.lang.ref.WeakReference
+
+/** Drops UI updates after its owner has closed; late or queued callbacks do nothing. */
+internal class UiCallbackGate(private val post: (Runnable) -> Unit) {
+    @Volatile private var open = true
+    val isOpen: Boolean get() = open
+    fun close() { open = false }
+    fun post(action: () -> Unit) {
+        if (!open) return
+        post(Runnable { if (open) action() })
+    }
+}
+
+/**
+ * Posts UI work to the main thread without holding its Activity strongly, so background
+ * work cannot keep an Activity alive after it finishes. Callback code receives the live
+ * Activity only while it is running on the main thread.
+ */
+internal class ActivityUi(activity: Activity) {
+    private val owner = WeakReference(activity)
+    private val main = Handler(Looper.getMainLooper())
+    private val gate = UiCallbackGate { main.post(it) }
+
+    fun post(action: (Activity) -> Unit) {
+        gate.post {
+            val a = owner.get()
+            if (a != null && !a.isFinishing && !a.isDestroyed) action(a)
+        }
+    }
+
+    fun close() {
+        gate.close()
+        main.removeCallbacksAndMessages(null)
+        owner.clear()
+    }
+}
+
+/** Runs named background work and reports once when all of it has finished after close(). */
+internal class ActivityJobs(private val onIdle: () -> Unit = {}) {
+    private val lock = Any()
+    private var active = 0
+    private var idlePending = false
+
+    fun launch(name: String, work: () -> Unit) {
+        synchronized(lock) { active++ }
+        Thread({
+            try {
+                work()
+            } finally {
+                val idle = synchronized(lock) {
+                    active--
+                    if (active == 0 && idlePending) {
+                        idlePending = false
+                        true
+                    } else false
+                }
+                if (idle) onIdle()
+            }
+        }, name).start()
+    }
+
+    fun close() {
+        val idle = synchronized(lock) {
+            idlePending = true
+            if (active == 0) {
+                idlePending = false
+                true
+            } else false
+        }
+        if (idle) onIdle()
+    }
+}
+
+/** Builds the installed-data summary without touching views or running on the UI thread. */
+internal fun voiceStatusText(context: Context): String {
+    val store = DeviceStorage.context(context).filesDir
+    val oneCore = java.io.File(store, "voice")
+    val s4 = java.io.File(store, "sapi4")
+    val s5 = java.io.File(store, "sapi5")
+    fun has(dir: java.io.File, name: String) = java.io.File(dir, name).let { it.isFile && it.length() > 0 }
+    val sep = System.lineSeparator() + System.lineSeparator()
+    return buildString {
+        append("OneCore: ")
+        append(
+            listOf("David", "Zira", "Mark").joinToString(", ") { name ->
+                if (has(oneCore, "M1033$name.APM")) name else "$name missing"
+            }
+        )
+        if (!has(oneCore, SappleVoices.SHARED_DATA)) append("; shared data missing")
+        append(sep + "Anna: ")
+        append(if (has(java.io.File(store, "anna"), "M1033DSK.CSD")) "installed" else "not installed")
+        append(sep + "SAPI 4: ")
+        val sapi4 = has(s4, "msttssyn.dll") && has(s4, "sam.vce") &&
+            has(s4, "male.vce") && has(s4, "female.vce")
+        append(if (sapi4) "installed" else "not installed")
+        append(sep + "SAPI 5: ")
+        val count = VoiceCatalog.sapi5Files.count { has(s5, it) }
+        append(
+            if (count == VoiceCatalog.sapi5Files.size) "installed"
+            else "$count of ${VoiceCatalog.sapi5Files.size} files"
+        )
+    }
+}
+
+/** True when a OneCore pack's own files and the shared table are usable on disk. */
+internal fun oneCorePackInstalled(context: Context, pack: OneCorePacks.Pack): Boolean {
+    val dir = java.io.File(DeviceStorage.context(context).filesDir, "voice")
+    /* The bundle spells its file names in mixed case (Sarah's .nnm/.tdat are lower case), so the
+     * look-up is case-insensitive. */
+    val files = dir.listFiles()?.associateBy { it.name.lowercase() } ?: return false
+    fun has(name: String) = files[name.lowercase()]?.let { it.isFile && it.length() > 0 } == true
+    if (!has("M1033${pack.voice}.APM") || !has(SappleVoices.SHARED_DATA)) return false
+    if (pack.neural) return has("M1033${pack.voice}.nnm") && has("M1033${pack.voice}.tdat")
+    return true
+}
 
 /** Settings and a test line. The voice data is staged into the app's external files folder. */
 class MainActivity : Activity() {
 
     companion object {
         private const val TAG = "SapiDroidUi"
-        private val SEP = System.lineSeparator() + System.lineSeparator()
         private const val EXTRA_AUTOSPEAK = "autospeak"
         private const val EXTRA_VOICE = "voice"
         private const val ENGINE_PACKAGE = "org.sapidroid.tts"
     }
 
+    private val ui = ActivityUi(this)
+    private lateinit var jobs: ActivityJobs
     private var tts: TextToSpeech? = null
     private lateinit var statusText: TextView
     private lateinit var resultText: TextView
@@ -36,25 +155,25 @@ class MainActivity : Activity() {
     private var selectedVoice: String? = null
     private var refreshingVoices = false
     private var engineReady = false
+    private var refreshSeq = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        // Carry installed voices into device-protected storage once, so the
-        // engine also works during Direct Boot (lock screen before unlock).
-        Thread {
-            DeviceStorage.migrateIfNeeded(applicationContext)
-            runOnUiThread {
-                if (!isFinishing && !isDestroyed) {
-                    showVoiceData()
-                    refreshVoices()
-                }
-            }
-        }
-            .apply { name = "sapidroid-storage-migrate" }.start()
         setContentView(R.layout.activity_main)
         statusText = findViewById(R.id.statusText)
         resultText = findViewById(R.id.resultText)
         voiceSpinner = findViewById(R.id.voiceSpinner)
+        val app = applicationContext
+        val ui = ui
+        jobs = ActivityJobs {
+            Thread({ SappleVoices.dropCache(app) }, "sapidroid-cache-drop").start()
+        }
+        // Carry installed voices into device-protected storage once, so the
+        // engine also works during Direct Boot (lock screen before unlock).
+        jobs.launch("sapidroid-storage-migrate") {
+            DeviceStorage.migrateIfNeeded(app)
+            ui.post { a -> (a as MainActivity).refreshVoiceUi() }
+        }
         voiceSpinner.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
             override fun onItemSelected(
                 parent: AdapterView<*>?,
@@ -95,27 +214,28 @@ class MainActivity : Activity() {
                     val requested = intent.getStringExtra("voice")
                     val pack = requested?.let { OneCorePacks.byVoice(it) }
                     if (pack != null) {
-                        Thread {
+                        jobs.launch("sapidroid-pack") {
                             try {
-                                SappleVoices.installVoice(this, pack.voice, pack.prefix, pack.neural) { m ->
-                                    runOnUiThread { resultText.text = m }
+                                SappleVoices.installVoice(app, pack.voice, pack.prefix, pack.neural) { m ->
+                                    ui.post { a -> (a as MainActivity).resultText.text = m }
                                 }
-                                runOnUiThread {
-                                    resultText.text = "${pack.voice} installed."
-                                    showVoiceData()
-                                    refreshVoices()
+                                ui.post { a ->
+                                    val self = a as MainActivity
+                                    self.resultText.text = "${pack.voice} installed."
+                                    self.refreshVoiceUi()
                                 }
                             } catch (t: Throwable) {
                                 android.util.Log.e(TAG, "pack failed", t)
-                                runOnUiThread { resultText.text = "failed: ${t.message}" }
+                                ui.post { a -> (a as MainActivity).resultText.text = "failed: ${t.message}" }
                             }
-                        }.apply { name = "sapidroid-pack" }.start()
+                        }
                     }
                 }
             }
         }
 
         tts = TextToSpeech(this, { status ->
+            if (isFinishing || isDestroyed) return@TextToSpeech
             engineReady = status == TextToSpeech.SUCCESS
             if (status == TextToSpeech.SUCCESS) {
                 resultText.text = "Engine ready."
@@ -159,43 +279,54 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
-        showVoiceData()
-        refreshVoices()
+        refreshVoiceUi()
     }
 
-    /** Rebuilds the picker from the data now on the device. */
-    private fun refreshVoices() {
+    /** Reads the installed voices and status off the UI thread, then rebuilds the picker. */
+    private fun refreshVoiceUi() {
+        val seq = ++refreshSeq
         val previous = selectedVoice
-        voices = VoiceCatalog.installed(this)
-        val saved = VoiceCatalog.savedVoice(this)?.label
-        val restored = voices.indexOfFirst { it.label == previous }
-        val savedIndex = voices.indexOfFirst { it.label == saved }
-        val preferred = voices.indexOfFirst { it.name == VoiceCatalog.defaultVoice }
-        val index = when {
-            restored >= 0 -> restored
-            savedIndex >= 0 -> savedIndex
-            preferred >= 0 -> preferred
-            else -> 0
+        val app = applicationContext
+        val ui = ui
+        jobs.launch("sapidroid-refresh-voices") {
+            val installed = VoiceCatalog.installed(app)
+            val saved = VoiceCatalog.savedVoice(app, installed)?.label
+            val status = voiceStatusText(app)
+            ui.post { a ->
+                val self = a as MainActivity
+                if (seq != self.refreshSeq) return@post
+                self.statusText.text = status
+                self.voices = installed
+                val restored = self.voices.indexOfFirst { it.label == previous }
+                val savedIndex = self.voices.indexOfFirst { it.label == saved }
+                val preferred = self.voices.indexOfFirst { it.name == VoiceCatalog.defaultVoice }
+                val index = when {
+                    restored >= 0 -> restored
+                    savedIndex >= 0 -> savedIndex
+                    preferred >= 0 -> preferred
+                    else -> 0
+                }
+                self.refreshingVoices = true
+                try {
+                    val labels = self.voices.map { it.label }
+                    val adapter = ArrayAdapter(
+                        self,
+                        android.R.layout.simple_spinner_item,
+                        if (labels.isEmpty()) listOf(self.getString(R.string.no_voices)) else labels
+                    )
+                    adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+                    self.voiceSpinner.adapter = adapter
+                    self.voiceSpinner.isEnabled = self.voices.isNotEmpty()
+                    if (self.voices.isNotEmpty()) self.voiceSpinner.setSelection(index)
+                    self.selectedVoice = self.voices.getOrNull(index)?.label
+                } finally {
+                    self.refreshingVoices = false
+                }
+                // The picker's choice is the engine's default, so other apps (Backtalk
+                // among them) speak with it from their next utterance.
+                if (self.engineReady) self.voices.getOrNull(index)?.let { self.useVoice(it, announce = false) }
+            }
         }
-        refreshingVoices = true
-        try {
-            val labels = voices.map { it.label }
-            val adapter = ArrayAdapter(
-                this,
-                android.R.layout.simple_spinner_item,
-                if (labels.isEmpty()) listOf(getString(R.string.no_voices)) else labels
-            )
-            adapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-            voiceSpinner.adapter = adapter
-            voiceSpinner.isEnabled = voices.isNotEmpty()
-            if (voices.isNotEmpty()) voiceSpinner.setSelection(index)
-            selectedVoice = voices.getOrNull(index)?.label
-        } finally {
-            refreshingVoices = false
-        }
-        // The picker's choice is the engine's default, so other apps (Backtalk
-        // among them) speak with it from their next utterance.
-        if (engineReady) voices.getOrNull(index)?.let { useVoice(it, announce = false) }
     }
 
     /** Hands an installed voice to the engine, remembers it, says if it would not take it. */
@@ -221,9 +352,10 @@ class MainActivity : Activity() {
 
     /** Shows a message, and optionally announces it so a screen reader hears it. */
     private fun showResult(message: String, announce: Boolean = false) {
-        runOnUiThread {
-            resultText.text = message
-            if (announce) resultText.announceForAccessibility(message)
+        ui.post { a ->
+            val self = a as MainActivity
+            self.resultText.text = message
+            if (announce) self.resultText.announceForAccessibility(message)
         }
     }
 
@@ -277,27 +409,29 @@ class MainActivity : Activity() {
     }
 
     private fun downloadSapi4() {
-        val button = findViewById<Button>(R.id.getSapi4Button)
-        button.isEnabled = false
-        Thread {
+        findViewById<Button>(R.id.getSapi4Button).isEnabled = false
+        val app = applicationContext
+        val ui = ui
+        jobs.launch("sapidroid-sapi4-download") {
             try {
-                val names = VoiceDataInstaller.installSapi4(this) { message ->
-                    runOnUiThread { resultText.text = message }
+                val names = VoiceDataInstaller.installSapi4(app) { message ->
+                    ui.post { a -> (a as MainActivity).resultText.text = message }
                 }
-                runOnUiThread {
-                    resultText.text = "SAPI 4 voices installed: ${names.joinToString(", ")}"
-                    button.isEnabled = true
-                    showVoiceData()
-                    refreshVoices()
+                ui.post { a ->
+                    val self = a as MainActivity
+                    self.resultText.text = "SAPI 4 voices installed: ${names.joinToString(", ")}"
+                    self.findViewById<Button>(R.id.getSapi4Button).isEnabled = true
+                    self.refreshVoiceUi()
                 }
             } catch (t: Throwable) {
                 android.util.Log.e(TAG, "SAPI 4 download failed", t)
-                runOnUiThread {
-                    resultText.text = "SAPI 4 download failed: ${t.message}"
-                    button.isEnabled = true
+                ui.post { a ->
+                    val self = a as MainActivity
+                    self.resultText.text = "SAPI 4 download failed: ${t.message}"
+                    self.findViewById<Button>(R.id.getSapi4Button).isEnabled = true
                 }
             }
-        }.apply { name = "sapidroid-sapi4-download" }.start()
+        }
     }
 
     /**
@@ -326,101 +460,80 @@ class MainActivity : Activity() {
     }
 
     private fun downloadAnna() {
-        val button = findViewById<Button>(R.id.getAnnaButton)
-        button.isEnabled = false
-        Thread {
+        findViewById<Button>(R.id.getAnnaButton).isEnabled = false
+        val app = applicationContext
+        val ui = ui
+        jobs.launch("sapidroid-anna-download") {
             try {
-                SappleVoices.installAnna(this) { message ->
-                    runOnUiThread { resultText.text = message }
+                SappleVoices.installAnna(app) { message ->
+                    ui.post { a -> (a as MainActivity).resultText.text = message }
                 }
-                runOnUiThread {
-                    resultText.text = "Anna installed."
-                    button.isEnabled = true
-                    showVoiceData()
-                    refreshVoices()
+                ui.post { a ->
+                    val self = a as MainActivity
+                    self.resultText.text = "Anna installed."
+                    self.findViewById<Button>(R.id.getAnnaButton).isEnabled = true
+                    self.refreshVoiceUi()
                 }
             } catch (t: Throwable) {
                 android.util.Log.e(TAG, "Anna download failed", t)
-                runOnUiThread {
-                    resultText.text = "Anna download failed: ${t.message}"
-                    button.isEnabled = true
+                ui.post { a ->
+                    val self = a as MainActivity
+                    self.resultText.text = "Anna download failed: ${t.message}"
+                    self.findViewById<Button>(R.id.getAnnaButton).isEnabled = true
                 }
             }
-        }.apply { name = "sapidroid-anna-download" }.start()
+        }
     }
 
     private fun downloadSapi5() {
         android.util.Log.i(TAG, "downloadSapi5 start")
-        val button = findViewById<Button>(R.id.getSapi5Button)
-        button.isEnabled = false
-        Thread {
+        findViewById<Button>(R.id.getSapi5Button).isEnabled = false
+        val app = applicationContext
+        val ui = ui
+        jobs.launch("sapidroid-sapi5-download") {
             android.util.Log.i(TAG, "download thread running")
             try {
-                val names = VoiceDataInstaller.installSapi5(this) { message ->
-                    runOnUiThread { resultText.text = message }
+                val names = VoiceDataInstaller.installSapi5(app) { message ->
+                    ui.post { a -> (a as MainActivity).resultText.text = message }
                 }
-                runOnUiThread {
-                    resultText.text = "SAPI 5 voices installed: ${names.joinToString(", ")}"
-                    button.isEnabled = true
-                    showVoiceData()
-                    refreshVoices()
+                ui.post { a ->
+                    val self = a as MainActivity
+                    self.resultText.text = "SAPI 5 voices installed: ${names.joinToString(", ")}"
+                    self.findViewById<Button>(R.id.getSapi5Button).isEnabled = true
+                    self.refreshVoiceUi()
                 }
             } catch (t: Throwable) {
                 android.util.Log.e(TAG, "SAPI 5 download failed", t)
-                runOnUiThread {
-                    resultText.text = "Download failed: ${t.message}"
-                    button.isEnabled = true
+                ui.post { a ->
+                    val self = a as MainActivity
+                    self.resultText.text = "Download failed: ${t.message}"
+                    self.findViewById<Button>(R.id.getSapi5Button).isEnabled = true
                 }
             }
-        }.apply { name = "sapidroid-sapi5-download" }.start()
-    }
-
-    private fun showVoiceData() {
-        val store = DeviceStorage.context(this).filesDir
-        val oneCore = java.io.File(store, "voice")
-        val s4 = java.io.File(store, "sapi4")
-        val s5 = java.io.File(store, "sapi5")
-        fun has(dir: java.io.File, name: String) = java.io.File(dir, name).let { it.isFile && it.length() > 0 }
-        statusText.text = buildString {
-            append("OneCore: ")
-            append(
-                listOf("David", "Zira", "Mark").joinToString(", ") { name ->
-                    if (has(oneCore, "M1033$name.APM")) name else "$name missing"
-                }
-            )
-            if (!has(oneCore, SappleVoices.SHARED_DATA)) append("; shared data missing")
-            append(SEP + "Anna: ")
-            append(if (has(java.io.File(store, "anna"), "M1033DSK.CSD")) "installed" else "not installed")
-            append(SEP + "SAPI 4: ")
-            val sapi4 = has(s4, "msttssyn.dll") && has(s4, "sam.vce") &&
-                has(s4, "male.vce") && has(s4, "female.vce")
-            append(if (sapi4) "installed" else "not installed")
-            append(SEP + "SAPI 5: ")
-            val count = VoiceCatalog.sapi5Files.count { has(s5, it) }
-            append(
-                if (count == VoiceCatalog.sapi5Files.size) "installed"
-                else "$count of ${VoiceCatalog.sapi5Files.size} files"
-            )
         }
     }
 
     /** Debug only: run the unpacking from a file already on the device. */
     private fun installFromLocalExe(path: String) {
-        Thread {
+        val app = applicationContext
+        val ui = ui
+        jobs.launch("sapidroid-local-extract") {
             try {
-                val names = VoiceDataInstaller.installSapi5(this, java.io.File(path)) { message ->
-                    runOnUiThread { resultText.text = message }
+                val names = VoiceDataInstaller.installSapi5(app, java.io.File(path)) { message ->
+                    ui.post { a -> (a as MainActivity).resultText.text = message }
                 }
-                runOnUiThread {
-                    resultText.text = "Local extraction: ${names.size} files"
-                    showVoiceData()
-                    refreshVoices()
+                ui.post { a ->
+                    val self = a as MainActivity
+                    self.resultText.text = "Local extraction: ${names.size} files"
+                    self.refreshVoiceUi()
                 }
             } catch (t: Throwable) {
                 android.util.Log.e(TAG, "local extraction failed", t)
-                runOnUiThread { resultText.text = "Local extraction failed: ${t.message}" }
+                ui.post { a ->
+                    (a as MainActivity).resultText.text = "Local extraction failed: ${t.message}"
+                }
             }
-        }.apply { name = "sapidroid-local-extract" }.start()
+        }
     }
 
     /**
@@ -473,7 +586,8 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
-        SappleVoices.dropCache(this)
+        ui.close()
+        jobs.close()
         tts?.shutdown()
         super.onDestroy()
     }

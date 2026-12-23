@@ -7,7 +7,6 @@ import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.ListView
 import android.widget.TextView
-import java.io.File
 
 /**
  * The downloadable OneCore voices, grouped by language: the voice's name first,
@@ -18,67 +17,92 @@ class OneCoreVoicesActivity : Activity() {
 
     private companion object {
         private const val TAG = "SapiDroidUi"
+        private const val STATUS_DEFAULT = "Choose a voice to download it."
     }
 
+    private val ui = ActivityUi(this)
+    private lateinit var jobs: ActivityJobs
     private lateinit var list: ListView
     private lateinit var status: TextView
 
     /** Rows are either a language heading or a pack. */
     private val rows = mutableListOf<Any>()
+    private var refreshSeq = 0
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_onecore_voices)
         list = findViewById(R.id.voiceList)
         status = findViewById(R.id.voiceStatus)
+        jobs = ActivityJobs()
         findViewById<Button>(R.id.closeButton).setOnClickListener { finish() }
 
         refresh()
     }
 
-    /** Usable only with the voice's own files and the shared table beside them. */
-    private fun installed(pack: OneCorePacks.Pack): Boolean {
-        val dir = File(DeviceStorage.context(this).filesDir, "voice")
-        /* The bundle spells its file names in mixed case (Sarah's .nnm/.tdat are lower case), so the
-         * look-up is case-insensitive. */
-        val files = dir.listFiles()?.associateBy { it.name.lowercase() } ?: return false
-        fun has(name: String) = files[name.lowercase()]?.let { it.isFile && it.length() > 0 } == true
-        if (!has("M1033${pack.voice}.APM") || !has(SappleVoices.SHARED_DATA)) return false
-        if (pack.neural) return has("M1033${pack.voice}.nnm") && has("M1033${pack.voice}.tdat")
-        return true
-    }
-
-    private fun refresh() {
+    /**
+     * Rebuilds the list off the UI thread. [afterMessage] replaces the default
+     * status line when the refresh follows a completed download.
+     */
+    private fun refresh(afterMessage: String? = null) {
         rows.clear()
         for ((language, packs) in OneCorePacks.all.groupBy { it.language }) {
             rows.add(language)
             rows.addAll(packs)
         }
-        val labels = rows.map { row ->
-            when (row) {
-                is String -> row.uppercase()
-                is OneCorePacks.Pack ->
-                    if (installed(row)) "${row.voice} — ${row.language} (installed)"
-                    else "${row.voice} — ${row.language} (download)"
-                else -> ""
+        val snapshot = rows.toList()
+        val seq = ++refreshSeq
+        if (afterMessage == null) {
+            status.text = STATUS_DEFAULT + System.lineSeparator() +
+                System.lineSeparator() + OneCorePacks.NOTE
+        }
+        val app = applicationContext
+        val ui = ui
+        jobs.launch("sapidroid-onecore-list") {
+            val labels = snapshot.map { row ->
+                when (row) {
+                    is String -> row.uppercase()
+                    is OneCorePacks.Pack ->
+                        if (oneCorePackInstalled(app, row)) "${row.voice} — ${row.language} (installed)"
+                        else "${row.voice} — ${row.language} (download)"
+                    else -> ""
+                }
+            }
+            ui.post { a ->
+                val self = a as OneCoreVoicesActivity
+                if (seq != self.refreshSeq) return@post
+                self.rows.clear()
+                self.rows.addAll(snapshot)
+                self.list.adapter = ArrayAdapter(self, android.R.layout.simple_list_item_1, labels)
+                // Language headings are not choices.
+                self.list.setOnItemClickListener { _, _, position, _ ->
+                    val pack = self.rows.getOrNull(position) as? OneCorePacks.Pack
+                        ?: return@setOnItemClickListener
+                    self.confirm(pack)
+                }
+                self.status.text = afterMessage ?: (STATUS_DEFAULT + System.lineSeparator() +
+                    System.lineSeparator() + OneCorePacks.NOTE)
             }
         }
-        list.adapter = ArrayAdapter(this, android.R.layout.simple_list_item_1, labels)
-        // Language headings are not choices.
-        list.setOnItemClickListener { _, _, position, _ ->
-            val pack = rows.getOrNull(position) as? OneCorePacks.Pack
-                ?: return@setOnItemClickListener
-            confirm(pack)
-        }
-        status.text = "Choose a voice to download it." + System.lineSeparator() +
-            System.lineSeparator() + OneCorePacks.NOTE
     }
 
     private fun confirm(pack: OneCorePacks.Pack) {
-        if (installed(pack)) {
-            status.text = "${pack.voice} is already installed."
-            return
+        val app = applicationContext
+        val ui = ui
+        jobs.launch("sapidroid-onecore-check") {
+            val present = oneCorePackInstalled(app, pack)
+            ui.post { a ->
+                val self = a as OneCoreVoicesActivity
+                if (present) {
+                    self.status.text = "${pack.voice} is already installed."
+                    return@post
+                }
+                self.showDownloadDialog(pack)
+            }
         }
+    }
+
+    private fun showDownloadDialog(pack: OneCorePacks.Pack) {
         AlertDialog.Builder(this)
             .setTitle("Download ${pack.voice}?")
             .setMessage(
@@ -108,29 +132,38 @@ class OneCoreVoicesActivity : Activity() {
     private fun download(pack: OneCorePacks.Pack) {
         status.text = "Downloading ${pack.voice}…"
         list.isEnabled = false
-        Thread {
+        val app = applicationContext
+        val ui = ui
+        jobs.launch("sapidroid-onecore-${pack.voice}") {
             try {
-                val files = SappleVoices.installVoice(this, pack.voice, pack.prefix, pack.neural) { message ->
-                    runOnUiThread { status.text = message }
+                val files = SappleVoices.installVoice(app, pack.voice, pack.prefix, pack.neural) { message ->
+                    ui.post { a -> (a as OneCoreVoicesActivity).status.text = message }
                 }
-                runOnUiThread {
-                    status.text = "${pack.voice} is installed."
-                    list.isEnabled = true
-                    refresh()
-                    status.text = "${pack.voice} is installed" + when {
-                        !pack.neural -> ". Choose another, or close."
-                        files.any { it.endsWith(".nnm", true) } && files.any { it.endsWith(".tdat", true) } ->
-                            " with its .nnm and .tdat neural files. Choose another, or close."
-                        else -> ". Choose another, or close."
-                    }
+                val suffix = when {
+                    !pack.neural -> ". Choose another, or close."
+                    files.any { it.endsWith(".nnm", true) } && files.any { it.endsWith(".tdat", true) } ->
+                        " with its .nnm and .tdat neural files. Choose another, or close."
+                    else -> ". Choose another, or close."
+                }
+                ui.post { a ->
+                    val self = a as OneCoreVoicesActivity
+                    self.list.isEnabled = true
+                    self.refresh("${pack.voice} is installed$suffix")
                 }
             } catch (t: Throwable) {
                 android.util.Log.e(TAG, "OneCore pack download failed", t)
-                runOnUiThread {
-                    status.text = "${pack.voice} download failed: ${t.message}"
-                    list.isEnabled = true
+                ui.post { a ->
+                    val self = a as OneCoreVoicesActivity
+                    self.status.text = "${pack.voice} download failed: ${t.message}"
+                    self.list.isEnabled = true
                 }
             }
-        }.apply { name = "sapidroid-onecore-${pack.voice}" }.start()
+        }
+    }
+
+    override fun onDestroy() {
+        ui.close()
+        jobs.close()
+        super.onDestroy()
     }
 }
