@@ -115,15 +115,20 @@ typedef struct { int n, cap; zf2_event *e; } EvList;
 static void evpush(EvList *l, const zf2_event *e)
 {
     if (l->n >= l->cap) {
-        l->cap = l->cap ? 2 * l->cap : 16;
-        l->e = (zf2_event *)realloc(l->e, sizeof(zf2_event) * (size_t)l->cap);
+        int nc = l->cap ? 2 * l->cap : 16;
+        zf2_event *ne = (zf2_event *)realloc(l->e, sizeof(zf2_event) * (size_t)nc);
+        if (!ne) return;
+        l->e = ne;
+        l->cap = nc;
     }
     l->e[l->n++] = *e;
 }
 static void evfront(EvList *l, const zf2_event *e)
 {
     zf2_event t = *e;
+    int before = l->n;
     evpush(l, e);
+    if (l->n == before) return;
     memmove(&l->e[1], &l->e[0], sizeof(zf2_event) * (size_t)(l->n - 1));
     l->e[0] = t;
 }
@@ -161,6 +166,7 @@ int zf2_make_events(const zf2_sent *s, zf2_events *out)
     const int NCONV = (int)(sizeof PHCONV / sizeof PHCONV[0]);
     if (!s->np) return 0;
     ph = (EvList *)calloc((size_t)s->np, sizeof(EvList));
+    if (!ph) return -1;
     /* FUN_180033f34: phonemes + visemes per phone */
     for (i = 0; i < s->np; i++) {
         int t;
@@ -243,8 +249,15 @@ int zf2_make_events(const zf2_sent *s, zf2_events *out)
     for (i = 0; i < s->np; i++) {
         for (k = 0; k < ph[i].n; k++) {
             if (out->n >= out->cap) {
-                out->cap = out->cap ? 2 * out->cap : 64;
-                out->ev = (zf2_event *)realloc(out->ev, sizeof(zf2_event) * (size_t)out->cap);
+                int nc = out->cap ? 2 * out->cap : 64;
+                zf2_event *ne = (zf2_event *)realloc(out->ev, sizeof(zf2_event) * (size_t)nc);
+                if (!ne) {
+                    for (int j = i; j < s->np; j++) free(ph[j].e);
+                    free(ph);
+                    return -1;
+                }
+                out->ev = ne;
+                out->cap = nc;
             }
             out->ev[out->n++] = ph[i].e[k];
         }

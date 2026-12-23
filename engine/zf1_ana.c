@@ -207,6 +207,11 @@ static zf_word *new_word(zf1_ana *a, int type, int node, const zf_char *text, in
     if (text && len > 0) {
         w->text = zf_strndup(text, (size_t)len);
         w->ci = zf_strndup(text, (size_t)len);
+        if (!w->text || !w->ci) {
+            free(w->text); free(w->ci);
+            w->text = w->ci = NULL;
+            return NULL;
+        }
         for (k = 0; k < len; k++) w->ci[k] = c_towupper(w->ci[k]);
     }
     if (a->bm_pending) {        /* pending bookmark attaches to the next word (+0x2f0/+0x2f8/+0x318) */
@@ -317,21 +322,42 @@ static int text_piece(zf1_ana *a, int node, int off, int len)
 }
 
 /* ---------------- CCharTable ---------------- */
+static int u16z_in(const uint8_t *pool, size_t len, uint32_t off)
+{
+    size_t i;
+    if (off > len) return 0;
+    for (i = off; i + 2 <= len; i += 2)
+        if (!zf_rd16(pool + i)) return 1;
+    return 0;
+}
+
 int zf1_ctab_init(zf1_ctab *ct, const zf1_dat *d)
 {
-    size_t n;
+    size_t n, i, pool_len;
+    uint32_t nrec;
     const uint8_t *r = zf1_dat_get(d, 0xf6e4f50au, 0x80b9a5a3u, &n);
+    const uint8_t *pool;
     memset(ct, 0, sizeof *ct);
     if (!r || n < 4) return -1;
-    ct->n = (int)zf_rd32(r);
+    nrec = zf_rd32(r);
+    if (nrec > 0x7fffffffu || (size_t)nrec > (n - 4) / 16) return -1;
+    ct->n = (int)nrec;
     ct->rec = r + 4;
     ct->pool = r + 4 + 16 * (size_t)ct->n;
+    pool_len = n - 4 - 16 * (size_t)ct->n;
+    pool = ct->pool;
+    for (i = 0; i < (size_t)ct->n; i++) {
+        const uint8_t *rec = ct->rec + 16 * i;
+        if (!u16z_in(pool, pool_len, zf_rd32(rec + 8)) ||
+            !u16z_in(pool, pool_len, zf_rd32(rec + 12))) return -1;
+    }
     return 0;
 }
 
 int zf1_ctab_find(const zf1_ctab *ct, uint32_t cp, const uint8_t **name, const uint8_t **pron, uint32_t *flags)
 {
-    int lo = 0, hi = ct->n - 1;
+    int lo = 0, hi = ct ? ct->n - 1 : -1;
+    if (!ct) return 0;
     while (lo <= hi) {
         int mid = (lo + hi) >> 1;
         const uint8_t *r = ct->rec + 16 * (size_t)mid;
@@ -349,17 +375,24 @@ int zf1_ctab_find(const zf1_ctab *ct, uint32_t cp, const uint8_t **name, const u
 
 static int u16len(const uint8_t *p) { int n = 0; while (p && zf_rd16(p + 2 * n)) n++; return n; }
 
-static void set_pron_ids(zf1_ana *a, zf_word *w, const uint16_t *ph, int n)
+static int set_pron_ids(zf1_ana *a, zf_word *w, const uint16_t *ph, int n)
 {
     int k;
+    zf_char **parr;
+    zf_char *seq;
+    if (!w || !ph || n < 0) return -1;
+    parr = (zf_char **)malloc(sizeof(zf_char *));
+    seq = (zf_char *)malloc(sizeof(zf_char) * ((size_t)n + 1));
+    if (!parr || !seq) { free(parr); free(seq); return -1; }
+    for (k = 0; k < n; k++) seq[k] = ph[k];
+    seq[n] = 0;
     w->nprons = 1;
-    w->prons = (zf_char **)malloc(sizeof(zf_char *));
-    w->prons[0] = (zf_char *)malloc(sizeof(zf_char) * ((size_t)n + 1));
-    for (k = 0; k < n; k++) w->prons[0][k] = ph[k];
-    w->prons[0][n] = 0;
+    w->prons = parr;
+    w->prons[0] = seq;
     w->cur_pron = 0;
     free(w->pron);
     w->pron = zf1_phones_to_str(a->ps, ph, n);
+    return w->pron ? 0 : -1;
 }
 
 static int is_hi16(zf_char c) { return (zf_char)(c + 0x2800) < 0x400; }
@@ -398,7 +431,7 @@ static int spell_piece(zf1_ana *a, int off, int len)
         if (found && nph > 0) {
             zf_word *w = new_word(a, 4, node, p, clen, src0 + i, clen);
             if (!w) return -1;
-            set_pron_ids(a, w, ph, nph);
+            if (set_pron_ids(a, w, ph, nph) < 0) return -1;
             w->i278 = 8;    /* pron source "spelled" set at creation */
         } else if (found == 1 && name && zf_rd16(name)) {
             /* the reading, one word per blank-separated part (text = the part) */
@@ -416,6 +449,11 @@ static int spell_piece(zf1_ana *a, int off, int len)
                     free(w->ci);
                     w->text = (zf_char *)malloc(sizeof(zf_char) * ((size_t)(e2 - s) + 1));
                     w->ci = (zf_char *)malloc(sizeof(zf_char) * ((size_t)(e2 - s) + 1));
+                    if (!w->text || !w->ci) {
+                        free(w->text); free(w->ci);
+                        w->text = w->ci = NULL;
+                        return -1;
+                    }
                     for (k = 0; k < e2 - s; k++) {
                         w->text[k] = zf_rd16(name + 2 * (s + k));
                         w->ci[k] = c_towupper(w->text[k]);
@@ -451,7 +489,7 @@ static int silence_node(zf1_ana *a, int node)
     w = new_word(a, 3, node, nd->text, nd->len, nd->src_off, nd->len);
     if (!w) return -1;
     w->silence_ms = nd->silence_ms;
-    { static const uint16_t sil[1] = {3}; set_pron_ids(a, w, sil, 1); }   /* "-SIL-" */
+    { static const uint16_t sil[1] = {3}; if (set_pron_ids(a, w, sil, 1) < 0) return -1; }   /* "-SIL-" */
     return 0;
 }
 
@@ -459,13 +497,14 @@ static int silence_node(zf1_ana *a, int node)
 static int bookmark_node(zf1_ana *a, int node, int first)
 {
     const zf1_node *nd = &a->fr->nd[node];
-    a->bm_pending = 1;
     free(a->bm_name);
     a->bm_name = (nd->text && nd->len) ? zf_strndup(nd->text, (size_t)nd->len) : NULL;
+    if (nd->text && nd->len && !a->bm_name) { a->bm_pending = 0; return -1; }
+    a->bm_pending = 1;
     if (node + 1 >= a->fr->nnd || a->fr->nd[node + 1].group != nd->group) {   /* last fragment of the call */
         zf_word *w = new_word(a, 3, node, nd->text, nd->len, nd->src_off, nd->len);
         if (!w) return -1;
-        { static const uint16_t sil[1] = {3}; set_pron_ids(a, w, sil, 1); }
+        { static const uint16_t sil[1] = {3}; if (set_pron_ids(a, w, sil, 1) < 0) return -1; }
         if (!first) {
             a->bm_pending = 0;
             free(a->bm_name);
@@ -481,7 +520,7 @@ static int bookmark_node(zf1_ana *a, int node, int first)
 static int pron_node(zf1_ana *a, int node)
 {
     const zf1_node *nd = &a->fr->nd[node];
-    static uint16_t ph[16][0x182];
+    static _Thread_local uint16_t ph[16][0x182];
     int comma[16], n, k;
     zf_word base;
     static const zf_char SP[] = {' ', 0};
@@ -497,19 +536,23 @@ static int pron_node(zf1_ana *a, int node)
         if (a->wl.n) base.src_off = a->wl.w[a->wl.n - 1].src_off + a->wl.w[a->wl.n - 1].src_len;
         base.src_len = 0;
     }
+    if (!base.text) { zf_word_free(&base); return -1; }
     base.ci = zf_strdup(base.text);
+    if (!base.ci) { zf_word_free(&base); return -1; }
     for (k = 0; base.ci[k]; k++) base.ci[k] = c_towupper(base.ci[k]);
     n = a->hk->sapi_pron(a->hk->ctx, nd->sapi_phones, ph, comma, 16);
+    if (n < 0) n = 0;
+    if (n > 16) n = 16;
     for (k = 0; k < n; k++) {
         zf_word *w = zf_wl_push(&a->wl);
-        if (!w) break;
+        if (!w) { zf_word_free(&base); return -1; }
         zf_word_free(w);
         zf_word_copy(w, &base);
         if (a->hk->setpron) a->hk->setpron(w, ph[k]);
         if (comma[k]) {
             static const zf_char CM[] = {',', 0};
             zf_word *c = zf_wl_push(&a->wl);
-            if (!c) break;
+            if (!c) { zf_word_free(&base); return -1; }
             fill_fs(&c->fs, nd);
             c->type = 1;
             c->i180 = 1;

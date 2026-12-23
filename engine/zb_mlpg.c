@@ -132,7 +132,8 @@ void zb_mlpg_float(const ZbModel *m, ZbGauss *const *fr, int T, int D, float *ou
     W = (double (*)[3])malloc(sizeof(double) * 3 * (size_t)T);
     R = (double *)malloc(sizeof(double) * (size_t)T);
     g = (double *)malloc(sizeof(double) * (size_t)T);
-    for (d = 0; d < D; d++) mlpg_dim(m, fr, T, D, d, W, R, g, out);
+    if (W && R && g)
+        for (d = 0; d < D; d++) mlpg_dim(m, fr, T, D, d, W, R, g, out);
     free(W);
     free(R);
     free(g);

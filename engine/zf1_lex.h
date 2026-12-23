@@ -5,10 +5,10 @@
 #include "zf1_int.h"
 
 typedef struct zf1_huff {
-    uint32_t nsym, nnodes, root;
+    uint32_t nsym, nnodes, root, nbits;
     const uint8_t *sym;                 /* u16[nsym] */
     const uint8_t *node;                /* {u16 child0, u16 child1}[nnodes] */
-    const uint8_t *words;               /* u32 LSB-first bitstream */
+    const uint8_t *words;               /* u32 LSB-first bitstream, nbits valid bits */
 } zf1_huff;
 
 #define ZF1_LEX_MAXPH   0x182           /* engine limit for one pronunciation (phone ids incl. markers) */
@@ -17,7 +17,7 @@ typedef struct zf1_huff {
 
 typedef struct zf1_lexpron {
     int nph;
-    uint16_t ph[ZF1_LEX_MAXPH];         /* phone ids (phone set ids: 2 '-', 5 '1', 6 '2', 7.. phones) */
+    uint16_t ph[ZF1_LEX_MAXPH + 1];     /* phone ids; ph[nph] is always 0 */
     int has_val;
     uint16_t val;                       /* record type 2 (codec2 symbol; 0x6000 seen) stored at pron+0x50 */
     int nattr;

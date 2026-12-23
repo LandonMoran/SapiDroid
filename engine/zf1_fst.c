@@ -66,6 +66,8 @@ struct zf1_net {
 
 static const uint8_t NET_MAGIC[16] = {0x78,0x90,0x33,0x8c,0x86,0xfb,0xeb,0x40,0x84,0xde,0x7f,0xb7,0xad,0xd3,0x74,0x06};
 
+static int zf_range(size_t off, size_t len, size_t total) { return off <= total && len <= total - off; }
+
 zf1_net *zf1_net_load(const uint8_t *blob, size_t size)
 {
     zf1_net *n;
@@ -83,10 +85,12 @@ zf1_net *zf1_net_load(const uint8_t *blob, size_t size)
     for (i = 0; i < 7; i++, p += 4) cnt[i] = zf_rd32(blob + p);
     n->nB = cnt[0]; n->nC = cnt[1]; n->nD = cnt[2]; n->nE = cnt[3]; n->nF = cnt[4]; n->nG = cnt[5]; n->nH = cnt[6];
     n->d0 = zf_rd16(blob + p); n->d2 = zf_rd16(blob + p + 2); p += 4;
+    if ((uint64_t)64 * n->nsym > (uint64_t)(size - p)) goto bad;
     {
         const uint8_t *A = blob + p;
         p += (size_t)64 * n->nsym;
         n->rules = (zrule *)calloc(n->nsym ? n->nsym : 1, sizeof(zrule));
+        if (!n->rules) goto bad;
         for (i = 0; i < n->nsym; i++) {
             const uint8_t *r = A + 64 * (size_t)i;
             zrule *z = &n->rules[i];
@@ -97,30 +101,42 @@ zf1_net *zf1_net_load(const uint8_t *blob, size_t size)
             z->nullable = zf_rd32(r + 56); z->x3c = zf_rd32(r + 60);
         }
     }
+    if ((uint64_t)12 * n->nB > (uint64_t)(size - p)) goto bad;
     n->B = blob + p; p += (size_t)12 * n->nB;
+    if ((uint64_t)16 * n->nC > (uint64_t)(size - p)) goto bad;
     n->C = blob + p; p += (size_t)16 * n->nC;
+    if ((uint64_t)4 * n->nD > (uint64_t)(size - p)) goto bad;
     n->D = blob + p; p += (size_t)4 * n->nD;
+    if ((uint64_t)28 * n->nE > (uint64_t)(size - p)) goto bad;
     n->E = blob + p; p += (size_t)28 * n->nE;
+    if ((uint64_t)8 * n->nF > (uint64_t)(size - p)) goto bad;
     n->F = blob + p; p += (size_t)8 * n->nF;
+    if ((uint64_t)4 * n->nG > (uint64_t)(size - p)) goto bad;
     n->G = blob + p; p += (size_t)4 * n->nG;
+    if ((uint64_t)12 * n->nH > (uint64_t)(size - p)) goto bad;
     n->H = blob + p; p += (size_t)12 * n->nH;
     for (i = 0; i < 3; i++) {
         uint32_t f;
-        if (p + 4 > size) goto bad;
+        if (!zf_range(p, 4, size)) goto bad;
         f = zf_rd32(blob + p); p += 4;
         if (f) {
+            if (!zf_range(p, 4, size)) goto bad;
             psz[i] = zf_rd32(blob + p); p += 4;
+            if (!zf_range(p, psz[i], size)) goto bad;
             pools[i] = blob + p;
             p += psz[i];
-            if (p > size) goto bad;
         }
     }
     n->n1 = psz[0] / 2;
-    n->s1 = (zf_char *)malloc((n->n1 + 1) * sizeof(zf_char));
+    if (n->n1 >= 0x7fffffffu) goto bad;
+    n->s1 = (zf_char *)malloc(((size_t)n->n1 + 1) * sizeof(zf_char));
+    if (!n->s1) goto bad;
     for (i = 0; i < n->n1; i++) n->s1[i] = zf_rd16(pools[0] + 2 * i);
     n->s1[n->n1] = 0;
     n->n2 = psz[1] / 2;
-    n->s2 = (zf_char *)malloc((n->n2 + 1) * sizeof(zf_char));
+    if (n->n2 >= 0x7fffffffu) goto bad;
+    n->s2 = (zf_char *)malloc(((size_t)n->n2 + 1) * sizeof(zf_char));
+    if (!n->s2) goto bad;
     for (i = 0; i < n->n2; i++) n->s2[i] = zf_rd16(pools[1] + 2 * i);
     n->s2[n->n2] = 0;
     n->b3 = pools[2];
@@ -131,7 +147,6 @@ bad:
     zf1_net_free(n);
     return NULL;
 }
-
 static void ws_free(void *ws);
 void zf1_net_free(zf1_net *n)
 {
@@ -594,17 +609,22 @@ static int gather_nt(zparse *P, const zrule *R, uint16_t state)
 {
     zf1_st_gather++;
     const zf1_net *n = P->net;
+    if (!R || R->bstate >= n->nB || state >= n->nB - R->bstate) return 0;
     const uint8_t *st = n->B + 12 * (size_t)(R->bstate + state);
     uint32_t off = zf_rd32(st + 4);
     uint16_t cnt = zf_rd16(st + 8), i;
+    if (!zf_range(off, 4 + 4 * (size_t)cnt, n->n3)) return 0;
     const uint8_t *lst = n->b3 + off + 4;
     int k = 0;
     if (P->ntcap < cnt) {
-        P->ntcap = cnt + 16;
-        P->nt = realloc(P->nt, sizeof(*P->nt) * (size_t)P->ntcap);
+        void *ntp = realloc(P->nt, sizeof(*P->nt) * (size_t)(cnt + 16));
+        if (!ntp) return 0;
+        P->nt = ntp; P->ntcap = cnt + 16;
     }
     for (i = 0; i < cnt; i++) {
-        const uint8_t *a = ARC(n, R->cbase + zf_rd16(lst + 4 * i));
+        uint32_t ao = R->cbase + zf_rd16(lst + 4 * i);
+        if (!zf_range(ao, 14, n->n3)) continue;
+        const uint8_t *a = ARC(n, ao);
         if (zf_rd16(a + 12) != 0xFFFF) {
             P->nt[k].sym = zf_rd16(a + (P->mode == 1 && 0 ? 10 : 8));   /* lattice mode 0: +8 */
             P->nt[k].next = zf_rd16(a + 2);

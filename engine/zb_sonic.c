@@ -16,7 +16,10 @@ struct ZbSonic {
 
 ZbSonic *zb_sonic_create(int rate)
 {
-    ZbSonic *s = (ZbSonic *)calloc(1, sizeof *s);
+    ZbSonic *s;
+    if (rate <= 0) return NULL;
+    s = (ZbSonic *)calloc(1, sizeof *s);
+    if (!s) return NULL;
     s->rate = rate;
     s->minp = rate / 400;
     s->maxp = rate / 65;
@@ -26,6 +29,7 @@ ZbSonic *zb_sonic_create(int rate)
     s->out = (short *)calloc((size_t)s->outcap, 2);
     s->down = (short *)calloc((size_t)s->maxreq, 2);
     s->speed = 1.0f;
+    if (!s->in || !s->out || !s->down) { zb_sonic_free(s); return NULL; }
     return s;
 }
 
@@ -112,7 +116,9 @@ static void overlap_add(int n, short *out, const short *down, const short *up)
 
 static int copy_input(ZbSonic *s, const short *x, int n)
 {
+    if (n <= 0) return 1;
     grow_out(s, n);
+    if (!s->out) return 0;
     memcpy(s->out + s->nout, x, (size_t)n * 2);
     s->nout += n;
     return 1;
@@ -201,8 +207,10 @@ int zb_sonic_available(const ZbSonic *s) { return s->nout; }
 
 int zb_sonic_read(ZbSonic *s, short *dst, int max)
 {
-    int n = s->nout < max ? s->nout : max;
-    if (!n) return 0;
+    int n;
+    if (!s || !dst || max <= 0) return 0;
+    n = s->nout < max ? s->nout : max;
+    if (n <= 0) return 0;
     memcpy(dst, s->out, (size_t)n * 2);
     if (s->nout - n > 0) memmove(s->out, s->out + n, (size_t)(s->nout - n) * 2);
     s->nout -= n;

@@ -5,13 +5,14 @@
 
 #define H32(o) zf_rd32(lx->L + (o))
 
-static void huff_init(zf1_huff *h, const uint8_t *t, const uint8_t *words)
+static void huff_init(zf1_huff *h, const uint8_t *t, const uint8_t *words, uint32_t nbits)
 {
     h->nsym = zf_rd32(t);
     h->nnodes = zf_rd32(t + 4);
     h->root = zf_rd32(t + 8);
+    h->nbits = nbits;
     h->sym = t + 12;
-    h->node = t + 12 + 2 * h->nsym;
+    h->node = t + 12 + 2 * (size_t)h->nsym;
     h->words = words;
 }
 
@@ -22,19 +23,25 @@ static inline int getbit(const uint8_t *words, uint32_t p)
 
 static uint16_t huff_one(const zf1_huff *h, uint32_t *pp)
 {
-    uint32_t node = h->root, p = *pp;
+    uint32_t node = h->root, p = *pp, steps = 0, limit = h->nsym + h->nnodes + 2;
     for (;;) {
-        uint16_t a = zf_rd16(h->node + 4 * node), b = zf_rd16(h->node + 4 * node + 2);
-        if (a == 0xFFFF) { *pp = p; return zf_rd16(h->sym + 2 * node); }
+        uint16_t a, b;
+        if (node >= h->nnodes || steps++ > limit || p >= h->nbits) { *pp = p; return 0; }
+        a = zf_rd16(h->node + 4 * node);
+        b = zf_rd16(h->node + 4 * node + 2);
+        if (a == 0xFFFF) { *pp = p; return node < h->nsym ? zf_rd16(h->sym + 2 * node) : 0; }
         node = getbit(h->words, p++) ? b : a;
     }
 }
 
-/* decode 0-terminated string; returns length (stores at most cap) */
+/* decode 0-terminated string; returns length (stores at most cap).
+ * A corrupt single-leaf tree can emit symbols without consuming bits, so bound the loop. */
 static int huff_str(const zf1_huff *h, uint32_t *pp, uint16_t *out, int cap)
 {
     int n = 0;
-    for (;;) {
+    uint32_t limit = h->nbits + h->nsym + 2;
+    if (limit < 2) limit = 2;
+    while ((uint32_t)n <= limit) {
         uint16_t c = huff_one(h, pp);
         if (!c) break;
         if (n < cap) out[n] = c;
@@ -58,21 +65,45 @@ int zf1_lex_init(zf1_lex *lx, const uint8_t *res, size_t size)
     lx->bits = H32(0x44);
     lx->words = res + H32(0x90);
     lx->nwords = H32(0x94) / 4;
-    for (k = 0; k < 4; k++) huff_init(&lx->c[k], res + H32(0x48 + 8 * k), lx->words);
+    if (lx->nslots == 0 || lx->bits == 0 || lx->bits > 32) return -3;
+    if (H32(0x3c) > size || (uint64_t)lx->nslots * lx->bits > (uint64_t)(size - H32(0x3c)) * 8 ||
+        H32(0x90) > size || (uint64_t)H32(0x90) + H32(0x94) > size ||
+        H32(0x88) > size || H32(0x70) > size || (uint64_t)H32(0x70) + 4u * H32(0x74) > size ||
+        H32(0x78) > size || (uint64_t)H32(0x78) + 10u * H32(0x7c) > size || H32(0x80) >= size) return -3;
+    for (k = 0; k < 4; k++) {
+        uint32_t ho = H32(0x48 + 8 * k);
+        if (ho > size || size - ho < 12) return -3;
+        huff_init(&lx->c[k], res + ho, lx->words, H32(0x94) * 8);
+        if (lx->c[k].nsym == 0 || lx->c[k].nnodes == 0 || lx->c[k].root >= lx->c[k].nnodes ||
+            (uint64_t)ho + 12 + 2u * lx->c[k].nsym + 4u * lx->c[k].nnodes > size) return -3;
+    }
     /* attribute names */
-    huff_init(&c4, res + H32(0x68), res + H32(0x88));
-    nbits = H32(0x98);
+    {
+        uint32_t ho = H32(0x68);
+        nbits = H32(0x98);
+        if (ho > size || size - ho < 12) return -3;
+        huff_init(&c4, res + ho, res + H32(0x88), nbits);
+        if (c4.nsym == 0 || c4.nnodes == 0 || c4.root >= c4.nnodes ||
+            (uint64_t)ho + 12 + 2u * c4.nsym + 4u * c4.nnodes > size ||
+            (uint64_t)H32(0x88) + ((uint64_t)nbits + 31) / 32 * 4 > size) return -3;
+    }
     lx->attrname = NULL;
     lx->nattrnames = 0;
     p = 0;
     while (p < nbits) {
         uint16_t tmp[256];
+        uint32_t oldp = p;
         int n = huff_str(&c4, &p, tmp, 255), i;
-        char *s = (char *)malloc((size_t)n + 1);
+        char *s, **an;
+        if (p <= oldp) break;   /* corrupt bitstream: no progress */
         if (n > 255) n = 255;
+        s = (char *)malloc((size_t)n + 1);
+        if (!s) break;
         for (i = 0; i < n; i++) s[i] = (char)tmp[i];
         s[n] = 0;
-        lx->attrname = (char **)realloc(lx->attrname, sizeof(char *) * (size_t)(lx->nattrnames + 1));
+        an = (char **)realloc(lx->attrname, sizeof(char *) * (size_t)(lx->nattrnames + 1));
+        if (!an) { free(s); break; }
+        lx->attrname = an;
         lx->attrname[lx->nattrnames++] = s;
     }
     lx->setstart = res + H32(0x70);
@@ -93,8 +124,17 @@ void zf1_lex_free(zf1_lex *lx)
 
 const uint8_t *zf1_lex_attrset(const zf1_lex *lx, int k)
 {
-    if (k < 1 || k > lx->nsets) return NULL;
-    return lx->ids + 2 * zf_rd32(lx->setstart + 4 * (k - 1));
+    size_t rem, i;
+    const uint8_t *p;
+    if (!lx || !lx->L || k < 1 || k > lx->nsets) return NULL;
+    i = (size_t)zf_rd32(lx->setstart + 4 * (k - 1));
+    rem = lx->ids >= lx->L ? lx->size - (size_t)(lx->ids - lx->L) : 0;
+    if (i > rem / 2) return NULL;
+    p = lx->ids + 2 * i;
+    rem -= 2 * i;
+    for (i = 0; i + 2 <= rem; i += 2)
+        if (!zf_rd16(p + i)) return p;
+    return NULL;   /* corrupt list without a terminator */
 }
 
 const char *zf1_lex_attrname(const zf1_lex *lx, int id)
@@ -115,7 +155,7 @@ int zf1_lex_lookup(const zf1_lex *lx, const zf_char *word, int n, zf1_lexent *ou
     zf_char w[130];
     uint32_t h, prev, slot, tries, empty;
     int i;
-    if (!lx->L || n <= 0) return 0;
+    if (!lx->L || !lx->nslots || n <= 0 || !out) return 0;
     if (n > 128) n = 128;
     for (i = 0; i < n; i++) w[i] = zf_tolower(word[i]);
     w[n] = 0;
@@ -142,6 +182,7 @@ int zf1_lex_lookup(const zf1_lex *lx, const zf_char *word, int n, zf1_lexent *ou
             out->n = 0;
             for (;;) {
                 uint32_t hd = 0, t, b;
+                if (p > lx->c[0].nbits || lx->c[0].nbits - p < 4) return out->n > 0;
                 for (b = 0; b < 4; b++) hd |= (uint32_t)getbit(lx->words, p++) << b;
                 t = hd & 7;
                 if (t == 1) {
@@ -150,8 +191,11 @@ int zf1_lex_lookup(const zf1_lex *lx, const zf_char *word, int n, zf1_lexent *ou
                     else {
                         pr = &out->p[out->n++];
                         memset(pr, 0, sizeof *pr);
-                        pr->nph = huff_str(&lx->c[1], &p, pr->ph, ZF1_LEX_MAXPH);
-                        if (pr->nph > ZF1_LEX_MAXPH) pr->nph = ZF1_LEX_MAXPH;
+                        {
+                            int raw = huff_str(&lx->c[1], &p, pr->ph, ZF1_LEX_MAXPH);
+                            pr->nph = raw > ZF1_LEX_MAXPH ? ZF1_LEX_MAXPH : raw;
+                            pr->ph[pr->nph < ZF1_LEX_MAXPH ? pr->nph : ZF1_LEX_MAXPH] = 0;
+                        }
                     }
                 } else if (t == 2) {
                     uint16_t v2 = huff_one(&lx->c[2], &p);
@@ -185,8 +229,9 @@ int zf1_phoneset_init(zf1_phoneset *ps, const uint8_t *res, size_t size)
     rs = zf_rd32(res);
     n = zf_rd32(res + 4);
     if (n > 64) n = 64;
+    if (rs < 52 || 8 + (uint64_t)rs * n > size) return -2;
     for (k = 0; k < n; k++) {
-        const uint8_t *r = res + 8 + rs * k;
+        const uint8_t *r = res + 8 + (size_t)rs * k;
         int j;
         ps->id[k] = zf_rd16(r);
         for (j = 0; j < 23; j++) {
@@ -211,6 +256,7 @@ const char *zf1_phone_name(const zf1_phoneset *ps, int id)
 int zf1_phone_id(const zf1_phoneset *ps, const char *name, int n)
 {
     int k, i;
+    if (!ps || !name || n < 0 || n >= 24) return -1;
     for (k = 0; k < ps->n; k++) {
         const char *s = ps->name[k];
         for (i = 0; i < n; i++) {

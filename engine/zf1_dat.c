@@ -6,14 +6,17 @@
 
 static void walk(zf1_dat *d, size_t o, size_t end, int depth)
 {
-    while (o + 0x28 <= end) {
+    if (depth > 16) return;
+    while (o <= end && end - o >= 0x28) {
         const uint8_t *h = d->buf + o;
-        uint64_t sz = zf_rd64(h + 32);
+        uint64_t sz64 = zf_rd64(h + 32);
         size_t c = o + 0x28;
         uint32_t t1 = zf_rd32(h);
-        if (c + sz > end) return;
+        size_t sz, next;
+        if (sz64 > (uint64_t)(end - c)) return;   /* also rejects wrapped sizes */
+        sz = (size_t)sz64;
         if (t1 == 0x099f9814u || t1 == 0x3e13f66au || t1 == 0xe5f704bcu) {
-            walk(d, c, c + (size_t)sz, depth + 1);
+            walk(d, c, c + sz, depth + 1);
         } else if (depth >= 2 && d->nres < 64) {
             zf1_res *r = &d->res[d->nres++];
             memcpy(r->type, h, 16);
@@ -21,9 +24,13 @@ static void walk(zf1_dat *d, size_t o, size_t end, int depth)
             r->type1 = t1;
             r->id1 = zf_rd32(h + 16);
             r->p = d->buf + c;
-            r->n = (size_t)sz;
+            r->n = sz;
         }
-        o = (c + (size_t)sz + 7) & ~(size_t)7;
+        next = c + sz;
+        if (next > SIZE_MAX - 7) break;
+        next = (next + 7) & ~(size_t)7;
+        if (next <= o) break;
+        o = next;
     }
 }
 
@@ -35,10 +42,8 @@ int zf1_dat_load(zf1_dat *d, const char *path)
     if (!path) path = "C:\\Windows\\Speech_OneCore\\Engines\\TTS\\en-US\\MSTTSLocEnUS.dat";
     f = fopen(path, "rb");
     if (!f) return -1;
-    fseek(f, 0, SEEK_END);
-    n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    if (n <= 0x28) { fclose(f); return -2; }
+    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) <= 0x28 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -2; }
+    if ((uint64_t)n > SIZE_MAX - 16) { fclose(f); return -2; }
     d->buf = (uint8_t *)malloc((size_t)n + 16);
     if (!d->buf) { fclose(f); return -3; }
     if (fread(d->buf, 1, (size_t)n, f) != (size_t)n) { fclose(f); free(d->buf); d->buf = NULL; return -4; }

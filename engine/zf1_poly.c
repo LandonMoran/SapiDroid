@@ -66,15 +66,15 @@ typedef struct polydata {
 
 static void ruletab_init(ruletab *t, const uint8_t *b, size_t n)
 {
+    uint32_t npar, nwords, po, wo;
     memset(t, 0, sizeof *t);
-    t->b = b;
-    t->n = n;
-    if (b) {
-        t->npar = (int)zf_rd32(b + 4);
-        t->nwords = (int)zf_rd32(b + 8);
-        t->ptype = b + zf_rd32(b + 0xc);
-        t->words = b + zf_rd32(b + 0x10);
-    }
+    if (!b || n < 0x14) return;
+    npar = zf_rd32(b + 4); nwords = zf_rd32(b + 8);
+    po = zf_rd32(b + 0xc); wo = zf_rd32(b + 0x10);
+    if (npar > 0x10000u || nwords > n / 16 || po > n || wo > n) return;
+    t->b = b; t->n = n;
+    t->npar = (int)npar; t->nwords = (int)nwords;
+    t->ptype = b + po; t->words = b + wo;
 }
 
 /* ------------------------------------------------------------------------------------------------ helpers */
@@ -403,7 +403,9 @@ static int poly_word_rt(const zf1_pos *p, polydata *pdx, const ruletab *pd, zf_w
     nr = (int)zf_rd32(pd->words + 16 * k + 8);
     rules = pd->b + zf_rd32(pd->words + 16 * k + 12);
     c.p = p; c.pd = pdx; c.wl = wl; c.cur = wi;
+    if (npar <= 0 || npar > 0x10000) return 1;
     cache = (pval *)malloc(sizeof(pval) * (size_t)npar);
+    if (!cache) return 1;
     for (r = 0; r < npar; r++) cache[r].type = 3;
     for (r = 0; r < nr; r++) {
         const uint8_t *ru = rules + 16 * r;
@@ -553,37 +555,60 @@ static int trie_lookup(const crfmodel *m, const zf_char *key, int L)
 
 /* one CRF tagger list resource (polyphony d49f77b9 / acronym cea1be6f):
  * u32 namePoolOff, u32 modelsBase, u32 n, u32 modelOff[n], u32 nameOff[n] */
-static int crf_load_list(crfmodel *mm, int max, const uint8_t *r)
+static int crf_load_list(crfmodel *mm, int max, const uint8_t *r, size_t sz)
 {
     uint32_t sp, mb, n, i;
-    if (!r) return -1;
-    sp = zf_rd32(r);
-    mb = zf_rd32(r + 4);
-    n = zf_rd32(r + 8);
+    if (!r || sz < 12) return -1;
+    sp = zf_rd32(r); mb = zf_rd32(r + 4); n = zf_rd32(r + 8);
     if (n > (uint32_t)max) n = (uint32_t)max;
+    if (12u + 8u * (uint64_t)n > (uint64_t)sz || mb > sz || sp > sz) return -2;
     for (i = 0; i < n; i++) {
         crfmodel *m = &mm[i];
-        const uint8_t *o = r + mb + zf_rd32(r + 12 + 4 * i), *nm = r + sp + zf_rd32(r + 12 + 4 * n + 4 * i);
-        const uint8_t *pool, *t;
-        uint32_t k, triesz;
+        uint32_t mo = zf_rd32(r + 12 + 4 * i), no = zf_rd32(r + 12 + 4 * n + 4 * i);
+        size_t oo, pooloff, poolpos, toff;
+        const uint8_t *o, *nm, *pool, *t;
+        uint32_t k, triesz, nlabels, ntempl, nA, nC, nD, nE, nG, fb;
+        if (mo > sz - mb || no >= sz - sp) return -2;
+        oo = (size_t)mb + mo;
+        if (oo > sz || sz - oo < 0x44) return -2;
+        o = r + oo;
+        nm = r + sp + no;
         memset(m, 0, sizeof *m);
-        for (k = 0; k < 15 && zf_rd16(nm + 2 * k); k++) m->name[k] = (char)zf_rd16(nm + 2 * k);
+        for (k = 0; k < 15 && (size_t)(nm - r) + 2 * (size_t)k + 1 < sz && zf_rd16(nm + 2 * k); k++)
+            m->name[k] = (char)zf_rd16(nm + 2 * k);
+        m->name[k] = 0;
         m->blob = o;
-        pool = o + zf_rd32(o + 0x24);
-        m->nlabels = zf_rd32(o + 0x2c);
-        m->ntempl = zf_rd32(o + 0x30);
-        triesz = zf_rd32(o + 0x34);
-        {
-            uint32_t fb = zf_rd32(o + 0x40);
-            memcpy(&m->scale, &fb, 4);
+        pooloff = zf_rd32(o + 0x24);
+        if (pooloff > sz - oo) return -2;
+        poolpos = oo + pooloff;
+        pool = r + poolpos;
+        nlabels = zf_rd32(o + 0x2c); ntempl = zf_rd32(o + 0x30); triesz = zf_rd32(o + 0x34);
+        if (nlabels > 8 || ntempl > 32) return -2;
+        if (0x44u + 4u * (uint64_t)(nlabels + ntempl) > (uint64_t)(sz - oo)) return -2;
+        fb = zf_rd32(o + 0x40);
+        memcpy(&m->scale, &fb, 4);
+        m->nlabels = nlabels; m->ntempl = ntempl;
+        for (k = 0; k < nlabels; k++) {
+            uint32_t lo = zf_rd32(o + 0x44 + 4 * k);
+            const uint8_t *ls;
+            size_t avail;
+            if (lo > sz - poolpos) return -2;
+            ls = pool + lo; avail = (sz - (size_t)(ls - r)) / 2;
+            size_t q;
+            for (q = 0; q < 512 && q < avail && zf_rd16(ls + 2 * q); q++) {}
+            if (q >= 512 || q >= avail) return -2;
+            m->labels[k] = ls;
         }
-        if (m->nlabels > 8 || m->ntempl > 32) return -2;
-        for (k = 0; k < m->nlabels; k++) m->labels[k] = pool + zf_rd32(o + 0x44 + 4 * k);
-        for (k = 0; k < m->ntempl; k++) {
-            const uint8_t *s = pool + zf_rd32(o + 0x44 + 4 * m->nlabels + 4 * k);
+        for (k = 0; k < ntempl; k++) {
+            uint32_t so = zf_rd32(o + 0x44 + 4 * nlabels + 4 * k);
+            const uint8_t *ss;
             char buf[2048];
+            size_t avail;
             int j = 0, part = 0;
-            while (zf_rd16(s + 2 * j) && j < 2047) { buf[j] = (char)zf_rd16(s + 2 * j); j++; }
+            if (so > sz - poolpos) return -2;
+            ss = pool + so; avail = (sz - (size_t)(ss - r)) / 2;
+            while ((size_t)j < avail && j < 2047 && zf_rd16(ss + 2 * j)) { buf[j] = (char)zf_rd16(ss + 2 * j); j++; }
+            if ((size_t)j >= avail) return -2;
             buf[j] = 0;
             /* "U00:Token.PrevToken.PrevToken.CaseInsensitiveText/Token.PrevToken.CaseInsensitiveText" */
             for (j = 0; buf[j] && buf[j] != ':' && j < 7; j++) m->tpl[k].name[j] = buf[j];
@@ -609,6 +634,7 @@ static int crf_load_list(crfmodel *mm, int max, const uint8_t *r)
                         else if (!strncmp(x, "IsInList(", 9) || !strncmp(x, "EndWith(", 8)) {
                             char *a = (char *)calloc((size_t)(end - x) + 2, 1), *d = a;
                             int in = 0;
+                            if (!a) return -2;
                             m->tpl[k].fn[part] = x[0] == 'I' ? 2 : 3;
                             for (x = strchr(x, '(') + 1; x < end && (in || *x != ')'); x++) {
                                 if (*x == '"') { if (in) *d++ = 0; in = !in; continue; }
@@ -627,32 +653,40 @@ static int crf_load_list(crfmodel *mm, int max, const uint8_t *r)
                 m->tpl[k].npart = part;
             }
         }
-        t = o + 0x44 + 4 * (m->nlabels + m->ntempl);
-        m->trie = t;
-        m->nA = zf_rd16(t + 0xc);
-        m->nC = zf_rd16(t + 0x10);
-        m->nD = zf_rd16(t + 0x12);
-        m->nE = zf_rd32(t + 0x1c);
-        m->nG = zf_rd32(t + 0x24);
+        toff = oo + 0x44u + 4u * (size_t)(nlabels + ntempl);
+        if (toff > sz || sz - toff < 0x30) return -2;
+        t = r + toff;
+        nA = zf_rd16(t + 0xc); nC = zf_rd16(t + 0x10); nD = zf_rd16(t + 0x12);
+        nE = zf_rd32(t + 0x1c); nG = zf_rd32(t + 0x24);
+        m->trie = t; m->nA = (uint16_t)nA; m->nC = (uint16_t)nC; m->nD = (uint16_t)nD; m->nE = nE; m->nG = nG;
         {
-            size_t p = 0x30;
+            size_t p = 0x30, h7 = zf_rd16(t + 0xe), u8 = zf_rd32(t + 0x20), u12 = zf_rd32(t + 0x28);
 #define AL(q) (((q) & 2) ? (q) + 2 : (q))
-            m->A = t + p; p = AL(p + 2 * (size_t)m->nA);
-            p = AL(p + 2 * (size_t)zf_rd16(t + 0xe));
-            m->C = t + p; p = AL(p + 2 * (size_t)m->nC);
-            m->D = t + p; p = AL(p + 2 * (size_t)m->nD);
-            m->E = t + p; p += 4 * (size_t)m->nE;
-            p += 4 * (size_t)zf_rd32(t + 0x20);
-            m->G = t + p; p += 4 * (size_t)m->nG;
+            if (AL(p + 2 * (size_t)nA) > sz - toff) return -2;
+            m->A = t + p; p = AL(p + 2 * (size_t)nA);
+            if (AL(p + 2 * h7) > sz - toff) return -2;
+            p = AL(p + 2 * h7);
+            if (AL(p + 2 * (size_t)nC) > sz - toff) return -2;
+            m->C = t + p; p = AL(p + 2 * (size_t)nC);
+            if (AL(p + 2 * (size_t)nD) > sz - toff) return -2;
+            m->D = t + p; p = AL(p + 2 * (size_t)nD);
+            if (p + 4 * (size_t)nE > sz - toff) return -2;
+            m->E = t + p; p += 4 * (size_t)nE;
+            if (p + 4 * (size_t)u8 > sz - toff) return -2;
+            p += 4 * (size_t)u8;
+            if (p + 4 * (size_t)nG > sz - toff) return -2;
+            m->G = t + p; p += 4 * (size_t)nG;
+            if (p > sz - toff) return -2;
             m->H = t + p;
+            if (u12 > sz - toff) return -2;
+            m->root = t + u12;
 #undef AL
-            m->root = t + zf_rd32(t + 0x28);
         }
+        if (triesz > sz - toff) return -2;
         m->w = t + triesz;
     }
     return (int)n;
 }
-
 static void crf_free_list(crfmodel *mm, int n)
 {
     int i, k, j;
@@ -664,7 +698,7 @@ static void crf_free_list(crfmodel *mm, int n)
 static int load_models(polydata *pd, const zf1_dat *d)
 {
     size_t sz = 0;
-    int n = crf_load_list(pd->m, 16, zf1_dat_get(d, 0xd49f77b9, 0x3e135d7f, &sz));
+    int n = crf_load_list(pd->m, 16, zf1_dat_get(d, 0xd49f77b9, 0x3e135d7f, &sz), sz);
     if (n < 0) return n;
     pd->nmodels = n;
     return 0;
@@ -674,6 +708,7 @@ static float rdf(const uint8_t *p) { uint32_t v = zf_rd32(p); float f; memcpy(&f
 
 /* score the CRF on token wi of a sequence (ci[]/tx[] per token); returns the best label, *probp = p(best)
  * (FUN_1800e34c8 -> FUN_1800e2fa8 -> FUN_1800e46b0 for a one-token sequence) */
+static void key_put(zf_char *key, int *L, zf_char c) { if (*L < 1023) key[(*L)++] = c; }
 static int crf_eval(const crfmodel *m, const zf_char *const *ci, const zf_char *const *tx, int n, int wi,
                     const zf_char *pc, const zf_char *nc, float *probp)
 {
@@ -683,18 +718,18 @@ static int crf_eval(const crfmodel *m, const zf_char *const *ci, const zf_char *
     for (k = 0; k < (int)m->ntempl; k++) {
         zf_char key[1024];
         int L = 0, id;
-        for (j = 0; m->tpl[k].name[j]; j++) key[L++] = (unsigned char)m->tpl[k].name[j];
-        key[L++] = ':';
+        for (j = 0; m->tpl[k].name[j]; j++) key_put(key, &L, (unsigned char)m->tpl[k].name[j]);
+        key_put(key, &L, ':');
         for (j = 0; j < m->tpl[k].npart; j++) {
             int pos = wi + m->tpl[k].dist[j];
-            if (j) key[L++] = '/';
+            if (j) key_put(key, &L, '/');
             if (m->tpl[k].kind[j]) {
                 const zf_char *cs = m->tpl[k].kind[j] == 1 ? pc : nc;
-                key[L++] = cs ? cs[m->tpl[k].dist[j] & 3] : '^';
+                key_put(key, &L, cs ? cs[m->tpl[k].dist[j] & 3] : '^');
             } else if (pos < 0 || pos >= n) {
                 int beyond = pos < 0 ? -pos : pos - (n - 1);
-                key[L++] = '_'; key[L++] = 'B';
-                if (beyond <= 2) { key[L++] = pos < 0 ? '-' : '+'; key[L++] = (zf_char)('0' + beyond); }
+                key_put(key, &L, '_'); key_put(key, &L, 'B');
+                if (beyond <= 2) { key_put(key, &L, pos < 0 ? '-' : '+'); key_put(key, &L, (zf_char)('0' + beyond)); }
             } else {
                 const zf_char *v = m->tpl[k].text[j] ? tx[pos] : ci[pos];
                 int l = wl16(v);
@@ -724,7 +759,7 @@ static int crf_eval(const crfmodel *m, const zf_char *const *ci, const zf_char *
                         break;
                     }
                     }
-                    key[L++] = r ? '1' : '0';
+                    key_put(key, &L, r ? '1' : '0');
                 } else {
                     if (L + l > 1000) l = 0;
                     if (v) memcpy(key + L, v, sizeof(zf_char) * (size_t)l);
@@ -802,6 +837,7 @@ static void crf_word(const zf1_pos *p, polydata *pd, zf_wordlist *wl, int wi)
         const zf_char **ci = (const zf_char **)malloc(sizeof(zf_char *) * (size_t)wl->n * 2);
         float prob;
         int best;
+        if (!ci) return;
         for (i = 0; i < wl->n; i++) { ci[i] = wl->w[i].ci; ci[wl->n + i] = wl->w[i].text; }
         best = crf_eval(m, ci, ci + wl->n, wl->n, wi, pc, nc, &prob);
         free((void *)ci);
@@ -829,10 +865,10 @@ static polydata *poly_get(zf1_pos *p)
     if (!pd) return NULL;
     pd->b = zf1_dat_get(p->dat, 0xe849e61b, 0x4a3c699e, &pd->n);
     if (pd->b) {
-        pd->npar = (int)zf_rd32(pd->b + 4);
-        pd->nwords = (int)zf_rd32(pd->b + 8);
-        pd->ptype = pd->b + zf_rd32(pd->b + 0xc);
-        pd->words = pd->b + zf_rd32(pd->b + 0x10);
+        ruletab rt;
+        ruletab_init(&rt, pd->b, pd->n);
+        if (!rt.b) { pd->b = NULL; pd->n = 0; }
+        else { pd->npar = rt.npar; pd->nwords = rt.nwords; pd->ptype = rt.ptype; pd->words = rt.words; }
     }
     ph = zf1_dat_get(p->dat, 0x29a5584b, 0x153f1b64, &n);
     zf1_phoneset_init(&pd->ps, ph, n);
@@ -910,7 +946,7 @@ int zf1_acro_init(zf1_pos *p, const char *datdir)
         ruletab_init(&pd->dom[pd->ndom], r, n);
         r = zf1_dat_get(dd, 0xcea1be6f, 0x0fbd602c, &n);
         if (r && pd->acro_dom < 0) {
-            int m = crf_load_list(pd->acro, 8, r);
+            int m = crf_load_list(pd->acro, 8, r, n);
             if (m > 0) { pd->nacro = m; pd->acro_dom = pd->ndom; }
         }
         pd->ndom++;
@@ -920,8 +956,11 @@ int zf1_acro_init(zf1_pos *p, const char *datdir)
 
 static zf_char *upper_ascii_dup(const zf_char *s, int n)
 {
-    zf_char *r = (zf_char *)malloc(sizeof(zf_char) * (size_t)(n + 1));
+    zf_char *r;
     int i;
+    if (n < 0 || s == NULL) return NULL;
+    r = (zf_char *)malloc(sizeof(zf_char) * (size_t)(n + 1));
+    if (!r) return NULL;
     for (i = 0; i < n; i++) r[i] = uc_ascii(s[i]);
     r[n] = 0;
     return r;
@@ -935,9 +974,12 @@ static int acro_emit(void *ctx, int off, int len)
     acrobrk *b = (acrobrk *)ctx;
     acrotok *t;
     if (b->n == b->cap) {
-        b->cap = b->cap ? 2 * b->cap : 64;
-        b->t = (acrotok *)realloc(b->t, sizeof(acrotok) * (size_t)b->cap);
+        int ncap = b->cap ? 2 * b->cap : 64;
+        acrotok *nt = (acrotok *)realloc(b->t, sizeof(acrotok) * (size_t)ncap);
+        if (!nt) return -1;
+        b->t = nt; b->cap = ncap;
     }
+    if (b->n >= b->cap || len < 0) return -1;
     t = &b->t[b->n++];
     memset(t, 0, sizeof *t);
     t->word = b->word;
@@ -946,6 +988,7 @@ static int acro_emit(void *ctx, int off, int len)
     t->text = zf_strndup(b->src + off, (size_t)len);
     t->ci = upper_ascii_dup(b->src + off, len);
     t->dom = b->dom;
+    if (!t->text || !t->ci) { free(t->text); free(t->ci); t->text = t->ci = NULL; b->n--; return -1; }
     return 0;
 }
 
@@ -981,6 +1024,7 @@ int zf1_acro_apply(zf1_pos *p, zf_wordlist *wl, const zf1_wb *wb)
         }
     }
     ci = (const zf_char **)malloc(sizeof(zf_char *) * (size_t)(b.n + 1) * 2);
+    if (!ci) return 0;
     tx = ci + b.n + 1;
     for (k = 0; k < b.n; k++) { ci[k] = b.t[k].ci; tx[k] = b.t[k].text; }
     for (k = 0; k < b.n; k++) {

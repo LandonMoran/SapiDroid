@@ -195,7 +195,8 @@ static void imlpg(const ZbModel *m, ZbIG *const *fr, int T, int D, int stream, i
     W = (double (*)[3])malloc(sizeof(double) * 3 * (size_t)T);
     R = (int64_t *)malloc(sizeof(int64_t) * (size_t)T);
     g = (int64_t *)malloc(sizeof(int64_t) * (size_t)T);
-    for (d = 0; d < D; d++) imlpg_dim(m, fr, T, D, d, stream, Wi, W, R, g, out, c16tab);
+    if (Wi && W && R && g)
+        for (d = 0; d < D; d++) imlpg_dim(m, fr, T, D, d, stream, Wi, W, R, g, out, c16tab);
     free(Wi); free(W); free(R); free(g);
 }
 
@@ -203,6 +204,7 @@ static void imlpg(const ZbModel *m, ZbIG *const *fr, int T, int D, int stream, i
 static void f0_fir_int(int32_t *f0, int T, const int *w, int N, int t0, int t1)
 {
     int32_t *x = (int32_t *)malloc(sizeof(int32_t) * (size_t)(T ? T : 1));
+    if (!x) return;
     int t, k, h = N / 2, all = 0;
     memcpy(x, f0, sizeof(int32_t) * T);
     for (k = 0; k < N; k++) all += w[k];

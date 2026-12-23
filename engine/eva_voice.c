@@ -40,6 +40,7 @@ typedef struct { uint8_t *file; size_t maplen; int ntab; EvaHeqTable tab[8]; } E
 
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static float rdf(const uint8_t *p) { float f; uint32_t u = rd32(p); memcpy(&f, &u, 4); return f; }
+static int in_file(size_t off, size_t len, size_t total) { return off <= total && len <= total - off; }
 
 /* APM string obfuscation (FUN_180039f60): key advances only on nonzero UTF-16 units */
 static const uint16_t KEY[8] = {0x3412, 0x7856, 0xbc9a, 0xf0de, 0x5634, 0xdebc, 0x9a78, 0x12f0};
@@ -61,57 +62,90 @@ static int get_string(const uint8_t *s, uint32_t size, uint32_t off, char *out, 
 static int eva_nnm_load(EvaNNM *m, const char *path, char *err, int errlen) {
     memset(m, 0, sizeof *m);
     m->file = eva_map_file(path, &m->size, &m->maplen);
-    if (!m->file || m->size < 0x60) { snprintf(err, errlen, "cannot read %s", path); return -1; }
+    if (!m->file) { snprintf(err, errlen, "cannot read %s", path); return -1; }
+    if (m->size < 0x60) { snprintf(err, errlen, "truncated NNM file"); return -1; }
     const uint8_t *d = m->file;
+    const size_t size = (size_t)m->size;
+    const uint8_t *end = d + size;
     if (memcmp(d, "NNM ", 4)) { snprintf(err, errlen, "not an NNM file"); return -1; }
     const uint8_t *h = d + 0x18;
     uint32_t qo = rd32(h + 0x20), mo = rd32(h + 0x28), so = rd32(h + 0x30), ss = rd32(h + 0x34);
+    if (!in_file(qo, 12, size) || !in_file(mo, 4, size) || !in_file(so, ss, size)) {
+        snprintf(err, errlen, "bad NNM offsets"); return -1;
+    }
     const uint8_t *p = d + qo;
-    m->nframefeat = (int)rd32(p); m->nframeq = (int)rd32(p + 4); p += 8;
-    m->nfeat = (int)rd32(p); p += 4;
-    if (m->nfeat > EVA_MAXFEAT) { snprintf(err, errlen, "too many features"); return -1; }
+    m->nframefeat = (int)rd32(p); m->nframeq = (int)rd32(p + 4); m->nfeat = (int)rd32(p + 8); p += 12;
+    if (m->nframefeat < 0 || m->nframeq < 0 || m->nfeat < 3 || m->nfeat > EVA_MAXFEAT) {
+        snprintf(err, errlen, "bad NNM feature count"); return -1;
+    }
+    if (!in_file((size_t)(p - d), 4 * (size_t)m->nfeat, size)) { snprintf(err, errlen, "truncated NNM features"); return -1; }
     for (int i = 0; i < m->nfeat; i++, p += 4)
         if (get_string(d + so, ss, rd32(p), m->feat[i], sizeof m->feat[i])) { snprintf(err, errlen, "bad string"); return -1; }
+    if (!in_file((size_t)(p - d), 4, size)) { snprintf(err, errlen, "truncated NNM questions"); return -1; }
     m->nq = (int)rd32(p); p += 4;
+    if (m->nq <= 0 || m->nq > 100000) { snprintf(err, errlen, "bad NNM question count"); return -1; }
     m->q = calloc((size_t)m->nq, sizeof(EvaQuestion));
+    if (!m->q) { snprintf(err, errlen, "out of memory"); return -1; }
     for (int i = 0; i < m->nq; i++) {
         EvaQuestion *q = &m->q[i];
+        if (!in_file((size_t)(p - d), 16, size)) { snprintf(err, errlen, "truncated NNM question"); return -1; }
         q->feature = (int)rd32(p); q->mean = rdf(p + 4); q->scale = rdf(p + 8); q->nval = (int)rd32(p + 12); p += 16;
-        q->val = (const uint32_t *)p; p += 4 * q->nval;
+        if (q->feature < 0 || q->nval < 0 || !in_file((size_t)(p - d), 4 * (size_t)q->nval, size)) {
+            snprintf(err, errlen, "bad NNM question"); return -1;
+        }
+        q->val = (const uint32_t *)p; p += 4 * (size_t)q->nval;
     }
+    if (!in_file((size_t)(p - d), 4, size)) { snprintf(err, errlen, "truncated NNM precision"); return -1; }
     m->nprec = (int)rd32(p); p += 4;
-    m->prec = (const float *)p; p += 4 * m->nprec;
+    if (m->nprec <= 0 || !in_file((size_t)(p - d), 4 * (size_t)m->nprec, size)) {
+        snprintf(err, errlen, "bad NNM precision count"); return -1;
+    }
+    m->prec = (const float *)p; p += 4 * (size_t)m->nprec;
     /* output streams FUN_18012141c */
     p = d + mo;
     m->nstream = (int)rd32(p); p += 4;
-    for (int i = 0; i < m->nstream && i < 8; i++) {
+    if (m->nstream < 0 || m->nstream > 8) { snprintf(err, errlen, "bad NNM stream count"); return -1; }
+    for (int i = 0; i < m->nstream; i++) {
+        if (!in_file((size_t)(p - d), 8, size)) { snprintf(err, errlen, "truncated NNM stream"); return -1; }
         m->stream[i].type = (int)rd32(p); m->stream[i].nseg = (int)rd32(p + 4); p += 8;
+        if (m->stream[i].nseg < 0 || m->stream[i].nseg > 64 || !in_file((size_t)(p - d), 8 * (size_t)m->stream[i].nseg, size)) {
+            snprintf(err, errlen, "bad NNM stream segments"); return -1;
+        }
         for (int k = 0; k < m->stream[i].nseg; k++, p += 8)
             if (k < 3) { m->stream[i].off[k] = (int)rd32(p); m->stream[i].dim[k] = (int)rd32(p + 4); }
     }
+    if (!in_file((size_t)(p - d), 4, size)) { snprintf(err, errlen, "truncated NNM windows"); return -1; }
     int nw = (int)rd32(p); p += 4;
+    if (nw < 0 || nw > 4096) { snprintf(err, errlen, "bad NNM window count"); return -1; }
     for (int i = 0; i < nw; i++) {
+        if (!in_file((size_t)(p - d), 8, size)) { snprintf(err, errlen, "truncated NNM window"); return -1; }
         int sid = (int)rd32(p), n = (int)rd32(p + 4); p += 8;
+        if (n < 0 || n > 4096) { snprintf(err, errlen, "bad NNM window entry count"); return -1; }
         for (int k = 0; k < n; k++) {
+            if (!in_file((size_t)(p - d), 4, size)) { snprintf(err, errlen, "truncated NNM window weights"); return -1; }
             int w = (int)rd32(p); p += 4;
+            if (w < 0 || !in_file((size_t)(p - d), 4 * (size_t)w, size)) {
+                snprintf(err, errlen, "bad NNM window weights"); return -1;
+            }
             if (sid == 1 && k < 3 && w <= 3)
                 for (int c = 0; c < w; c++) m->win[k][c] = rdf(p + 4 * c);
-            p += 4 * w;
+            p += 4 * (size_t)w;
         }
     }
     /* model tail: {4, 0, 0, 1, 2, 15, w[15], EnhanceRate, Mean, 0} [G: read like the APM F0 blob] */
-    if (p + 24 <= d + mo + rd32(h + 0x2c)) {
+    size_t mosz = rd32(h + 0x2c);
+    if (in_file(mo, mosz, size) && in_file((size_t)(p - d), 24, mo + mosz)) {
         int len = (int)rd32(p + 20);
-        if (len > 0 && len <= 32 && p + 24 + 4 * len + 8 <= d + m->size) {
+        if (len > 0 && len <= 32 && in_file((size_t)(p - d) + 24, 4 * (size_t)len + 8, size)) {
             m->genlen = len;
             for (int k = 0; k < len; k++) m->genw[k] = rdf(p + 24 + 4 * k);
             m->gen_enhance = rdf(p + 24 + 4 * len);
             m->gen_mean = rdf(p + 28 + 4 * len);
         }
     }
+    (void)end;
     return 0;
 }
-
 static void eva_nnm_free(EvaNNM *m) { free(m->q); eva_unmap_file(m->file, m->maplen); memset(m, 0, sizeof *m); }
 
 /* ---- HEQ ---- */
@@ -122,14 +156,20 @@ static int eva_heq_load(EvaHeq *h, const char *path, char *err, int errlen) {
     if (!h->file) { snprintf(err, errlen, "cannot read %s", path); return -1; }
     /* container FUN_180097ab8: "HEQT", GUID, u32 version, u32 checksum, u32 payload size -> payload at 0x24 */
     if (n < 0x28 || memcmp(h->file, "HEQT", 4)) { snprintf(err, errlen, "not a HEQ file"); return -1; }
-    const uint8_t *p = h->file + 0x24, *end = h->file + n;
+    size_t size = (size_t)n;
+    const uint8_t *p = h->file + 0x24, *end = h->file + size;
+    if (!in_file(0x24, 4, size)) { snprintf(err, errlen, "truncated HEQ file"); return -1; }
     int nt = (int)rd32(p); p += 4;
-    for (int i = 0; i < nt && i < 8; i++) {
+    if (nt < 0 || nt > 8) { snprintf(err, errlen, "bad HEQ table count"); return -1; }
+    for (int i = 0; i < nt; i++) {
         EvaHeqTable *t = &h->tab[i];
+        if ((size_t)(end - p) < 8) { snprintf(err, errlen, "truncated HEQ table"); return -1; }
         t->type = (int)rd32(p); t->n = (int)rd32(p + 4); p += 8;
-        if (p + 8 * (size_t)t->n > end) { snprintf(err, errlen, "HEQ table out of range"); return -1; }
-        t->src = (const float *)p; p += 4 * t->n;
-        t->dst = (const float *)p; p += 4 * t->n;
+        if (t->n < 0 || !in_file((size_t)(p - h->file), 8 * (size_t)t->n, size)) {
+            snprintf(err, errlen, "HEQ table out of range"); return -1;
+        }
+        t->src = (const float *)p; p += 4 * (size_t)t->n;
+        t->dst = (const float *)p; p += 4 * (size_t)t->n;
         h->ntab++;
     }
     return 0;
@@ -245,12 +285,28 @@ EvaModel *eva_model_open(const char *vp, int lcid, zf2_voice *vf, char *err, int
     if (!e->net) goto fail;
     e->sL = nnm_stream(&e->nnm, 1); e->sG = nnm_stream(&e->nnm, 5); e->sF = nnm_stream(&e->nnm, 2);
     e->sV = nnm_stream(&e->nnm, 4); e->sM = nnm_stream(&e->nnm, 7);
-    if (e->net->in != e->nnm.nq || e->net->out % e->nnm.nprec || e->sL < 0 || e->sG < 0 || e->sF < 0 || e->sV < 0
+    if (e->nnm.nprec <= 0 || e->nnm.nq <= 0 || e->net->in != e->nnm.nq || e->net->out % e->nnm.nprec
+        || e->sL < 0 || e->sG < 0 || e->sF < 0 || e->sV < 0
         || (e->nnm.stream[e->sL].dim[0] != 40 && e->nnm.stream[e->sL].dim[0] != 24)   /* Eva / Sarah 40, Matilda 24 */
         || e->nnm.stream[e->sL].nseg != 3 || e->nnm.stream[e->sG].nseg != 3
         || e->nnm.stream[e->sF].nseg != 3
-        || (e->sM >= 0 && (e->nnm.stream[e->sM].nseg != 3 || e->nnm.stream[e->sM].dim[0] > ZB_MBE_MAXBANDS)))
+        || e->nnm.stream[e->sV].nseg < 1
+        || (e->sM >= 0 && (e->nnm.stream[e->sM].nseg != 3 || e->nnm.stream[e->sM].dim[0] <= 0
+                           || e->nnm.stream[e->sM].dim[0] > ZB_MBE_MAXBANDS)))
         { snprintf(err, errlen, "unexpected NNM / TDAT layout"); goto fail; }
+    {
+        int used[5] = { e->sL, e->sG, e->sF, e->sV, e->sM };
+        for (int u = 0; u < 5; u++) {
+            int si = used[u];
+            if (si < 0) continue;
+            for (int k = 0; k < 3 && k < e->nnm.stream[si].nseg; k++) {
+                int off = e->nnm.stream[si].off[k], dim = e->nnm.stream[si].dim[k];
+                if (off < 0 || dim < 0 || off > e->nnm.nprec || dim > e->nnm.nprec - off) {
+                    snprintf(err, errlen, "unexpected NNM stream bounds"); goto fail;
+                }
+            }
+        }
+    }
     snprintf(path, sizeof path, "%s.%s", vp, ext[0]);
     e->has_crf = file_exists(path);
     if (e->has_crf) {   /* statistical prosody models: CLinguisticProsodyTagger model runners (loc model table: BR2, TON, ACL) */
@@ -371,7 +427,7 @@ int eva_synth(EvaModel *e, ZbVoice *vb, const zf2_sent *s, const ZbUtt *u, const
             for (int j = 0; j < NQ; j++) {
                 const EvaQuestion *q = &m->q[j];
                 float v = 0.0f;
-                if (q->feature < nf) {
+                if (q->feature >= 0 && q->feature < nf) {
                     const zf2_value *fv = &vals[(size_t)q->feature * nph + p];
                     if (fv->kind == -1) v = 0.0f;
                     else if (q->nval) v = in_list(q, fv->value) ? 1.0f : 0.0f;

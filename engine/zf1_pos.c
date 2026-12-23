@@ -44,6 +44,15 @@ static int wlen(const zf_char *a) { int n = 0; if (a) while (a[n]) n++; return n
 
 static int main_lookup(void *ctx, const zf_char *w, int n, uint16_t *sets, int cap);
 
+static int pos_str_ok(const uint8_t *r, size_t sz, size_t off)
+{
+    size_t i;
+    if (off > sz) return 0;
+    for (i = off; i + 2 <= sz; i += 2)
+        if (!zf_rd16(r + i)) return 1;
+    return 0;
+}
+
 /* ---------------- init ---------------- */
 int zf1_pos_init(zf1_pos *p, const zf1_dat *d, const zf1_lex *lx)
 {
@@ -53,6 +62,7 @@ int zf1_pos_init(zf1_pos *p, const zf1_dat *d, const zf1_lex *lx)
     size_t ptsz = 0;
     int t, i, n22;
     uint16_t list22[64];
+    if (!p || !lx) return -1;
     memset(p, 0, sizeof *p);
     p->lx = lx;
     p->dat = d;
@@ -65,26 +75,44 @@ int zf1_pos_init(zf1_pos *p, const zf1_dat *d, const zf1_lex *lx)
     for (t = 0; t < 2; t++) {
         int cnt = 0, cap = 256;
         zf1_brill_rule *rs = (zf1_brill_rule *)malloc(sizeof *rs * (size_t)cap);
+        if (!rs) { free(p->lexr); p->lexr = NULL; return -1; }
         while (off + 12 <= sz) {
             const uint8_t *q = r + off;
             int zero = 1;
+            size_t so;
             for (i = 0; i < 12; i++) if (q[i]) { zero = 0; break; }
             off += 12;
             if (zero) break;
-            if (cnt == cap) { cap *= 2; rs = (zf1_brill_rule *)realloc(rs, sizeof *rs * (size_t)cap); }
+            if (cnt == cap) {
+                int ncap = cap * 2;
+                zf1_brill_rule *nrs = (zf1_brill_rule *)realloc(rs, sizeof *rs * (size_t)ncap);
+                if (!nrs) { free(rs); free(p->lexr); p->lexr = NULL; return -1; }
+                rs = nrs;
+                cap = ncap;
+            }
+            so = zf_rd32(q + 8);
+            if (!pos_str_ok(r, sz, so)) {
+                free(rs); free(p->lexr); p->lexr = NULL; return -1;
+            }
             rs[cnt].kind = zf_rd16(q);
             rs[cnt].from = zf_rd16(q + 2);
             rs[cnt].to = zf_rd16(q + 4);
             rs[cnt].arg = (int16_t)zf_rd16(q + 6);
-            rs[cnt].str = r + zf_rd32(q + 8);
+            rs[cnt].str = r + so;
             cnt++;
         }
         if (t == 0) { p->lexr = rs; p->nlex = cnt; } else { p->ctxr = rs; p->nctx = cnt; }
     }
     /* POS table: main POS = nearest ancestor-or-self listed in f81fd1d1 (FUN_1800379ac), for ids below "POS" */
     pt = zf1_dat_get(d, 0xf81fd1d1, 0xed1348b2, &ptsz);
-    n22 = pt ? (int)zf_rd32(pt) : 0;
-    if (n22 > 64) n22 = 64;
+    n22 = 0;
+    if (pt && ptsz >= 4) {
+        size_t max = (ptsz - 4) / 2;
+        uint32_t raw = zf_rd32(pt);
+        if (max > 64) max = 64;
+        if (raw > max) raw = (uint32_t)max;
+        n22 = (int)raw;
+    }
     for (i = 0; i < n22; i++) list22[i] = zf_rd16(pt + 4 + 2 * i);
     for (i = 0; i < 256; i++) p->mainpos[i] = 0xFFFF;
     p->nattr = lx->nattrdefs < 256 ? lx->nattrdefs : 256;
@@ -117,7 +145,10 @@ uint16_t zf1_pos_main(const zf1_pos *p, uint16_t id)
     if (p->mainpos[id] == 0xFFFF) {
         /* is the id under the POS root at all? (root = attr id 0 "POS") */
         int a = id, g = 0;
-        while (a != 0 && a != 0xFFFF && g++ < 64) a = zf_rd16(p->lx->attrdefs + 10 * a + 4);
+        while (a != 0 && a != 0xFFFF && g++ < 64) {
+            if (a < 0 || a >= p->nattr) return p->unknown;
+            a = zf_rd16(p->lx->attrdefs + 10 * a + 4);
+        }
         return a == 0 ? 0xFFFF : p->unknown;
     }
     return p->mainpos[id];
@@ -497,7 +528,11 @@ static int pos_category(const zf1_pos *p, uint16_t pos)
     int a = pos, prev = -1, g = 0, k;
     const char *nm;
     if (pos >= p->nattr) return 0;
-    while (a != 0 && a != 0xFFFF && g++ < 64) { prev = a; a = zf_rd16(p->lx->attrdefs + 10 * a + 4); }
+    while (a != 0 && a != 0xFFFF && g++ < 64) {
+        if (a < 0 || a >= p->nattr) return 0;
+        prev = a;
+        a = zf_rd16(p->lx->attrdefs + 10 * a + 4);
+    }
     if (a != 0 || prev < 0) return 0;
     nm = zf1_lex_attrname(p->lx, prev);
     for (k = 0; nm && k < 18; k++) if (!strcmp(cat[k], nm)) return k;
@@ -520,24 +555,36 @@ static int last_occ(const zf_char *r, int lr, const zf_char *s, int ls)
 
 int zf1_pos_regular(const zf1_pos *p, zf_wordlist *wl, int from, int to)
 {
-    size_t sz = 0;
-    const uint8_t *r = zf1_dat_get(p->dat, 0x5554ba64, 0x09397c04, &sz);
+    size_t sz = 0, o;
+    const uint8_t *r;
     const uint8_t *tab[4];
-    uint32_t cnt[4], rs, t, o;
+    uint32_t cnt[4], rs, t;
     int i;
-    if (!r) return 0;
+    if (!p || !wl || !p->dat) return 0;
+    r = zf1_dat_get(p->dat, 0x5554ba64, 0x09397c04, &sz);
+    if (!r || sz < 8) return 0;
     rs = zf_rd32(r + 4);
+    if (rs < 20 || rs > sz) return 0;
     o = 8;
     for (t = 0; t < 4; t++) {
+        if (o > sz || sz - o < 4) return 0;
         cnt[t] = zf_rd32(r + o);
+        if ((uint64_t)cnt[t] * rs > sz - (o + 4)) return 0;
         tab[t] = r + o + 4;
-        o += 4 + rs * cnt[t];
+        o += 4 + (size_t)rs * cnt[t];
     }
+    if (from < 0) from = 0;
     if (to > wl->n) to = wl->n;
+    if (from >= to) return 0;
     for (i = from; i < to; i++) {
         zf_word *w = &wl->w[i];
-        int n = (int)zf_strlen(w->text), k, done = 0, c;
-        zf_char *reg = (zf_char *)malloc(sizeof(zf_char) * (size_t)(n + 32));
+        size_t nlen = w->text ? zf_strlen(w->text) : 0;
+        int n, k, done = 0, c;
+        zf_char *reg;
+        if (nlen > 0x7ffffff0u) continue;
+        n = (int)nlen;
+        reg = (zf_char *)malloc(sizeof(zf_char) * ((size_t)n + 32));
+        if (!reg) return -1;
         for (k = 0; k < n; k++) reg[k] = lower_c(w->text[k]);
         reg[n] = 0;
         /* list 3 ("'"): keep the string from the last occurrence on ("doesn't" -> "'t") */

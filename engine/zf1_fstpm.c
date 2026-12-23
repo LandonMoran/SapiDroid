@@ -94,11 +94,14 @@ static pm_obj *rd_string(pm_rd *r)   /* FUN_180022068 */
 {
     pm_obj *o = (pm_obj *)calloc(1, sizeof *o);
     long off = (long)(r->p - r->base);
-    int32_t n = descr(r, off, rd_var(r)), i;
+    int32_t n, i;
+    if (!o) { r->err = 1; return NULL; }
+    n = descr(r, off, rd_var(r));
     o->type = 2;
     if (n < 0 || n > (1 << 24)) { r->err = 1; return o; }
     o->n = n;
-    o->str = (int *)malloc(sizeof(int) * (size_t)(n + 1));
+    o->str = (int *)malloc(sizeof(int) * ((size_t)n + 1));
+    if (!o->str) { r->err = 1; return o; }
     for (i = 0; i < n && !r->err; i++) {
         off = (long)(r->p - r->base);
         if (r->fmt < 0x15) {
@@ -118,10 +121,12 @@ static pm_obj *rd_list(pm_rd *r)    /* FUN_180021d70 */
 {
     pm_obj *o = (pm_obj *)calloc(1, sizeof *o);
     int32_t n = rd_var(r), et = rd_var(r), i;
+    if (!o) { r->err = 1; return NULL; }
     o->type = 4;
     if (n < 0 || n > (1 << 24)) { r->err = 1; return o; }
     o->n = n;
     o->items = (pm_obj **)calloc((size_t)n + 1, sizeof(pm_obj *));
+    if (!o->items) { r->err = 1; return o; }
     for (i = 0; i < n && !r->err; i++) o->items[i] = rd_typed(r, et == -1 ? rd_var(r) : et);
     return o;
 }
@@ -132,12 +137,13 @@ static pm_obj *rd_typed(pm_rd *r, int t)   /* FUN_180021f70 */
     if (t == 2 || t == 3) return rd_string(r);
     if (t == 4 || t == 5) return rd_list(r);
     o = (pm_obj *)calloc(1, sizeof *o);
+    if (!o) { r->err = 1; return NULL; }
     o->type = t;
     if (t == 0) o->ival = rd_var(r);
     else if (t == 1) { int a = rd_u8(r), b = rd_u8(r); o->ival = (a << 8) | b; }
     else if (t == 6) {
         int32_t n = rd_var(r);
-        if (n < 0 || r->p + n > r->end) r->err = 1; else r->p += n;
+        if (n < 0 || (size_t)n > (size_t)(r->end - r->p)) r->err = 1; else r->p += n;
     } else r->err = 1;
     return o;
 }
@@ -204,10 +210,13 @@ static pm_sym classify(zf1_pm *pm, const pm_obj *s, pm_obj *lists, uint64_t (*lm
     }
     if (n >= 3 && c[0] == '<' && c[1] == '/' && c[n - 1] == '>') {
         int k;
-        char *t = (char *)malloc((size_t)n - 2);
+        char *t = (char *)malloc((size_t)n - 2), **tags;
+        if (!t) return y;
         for (k = 2; k < n - 1; k++) t[k - 2] = (char)(c[k] < 0x80 ? c[k] : '?');
         t[n - 3] = 0;
-        pm->tags = (char **)realloc(pm->tags, sizeof(char *) * (size_t)(pm->ntags + 1));
+        tags = (char **)realloc(pm->tags, sizeof(char *) * (size_t)(pm->ntags + 1));
+        if (!tags) { free(t); return y; }
+        pm->tags = tags;
         pm->tags[pm->ntags] = t;
         y.kind = SY_TAG;
         y.val = pm->ntags++;
@@ -323,6 +332,7 @@ zf1_pm *zf1_pm_load(const uint8_t *blob, size_t size)
     netoff = (int)be(blob + hl2, 4);   /* first network */
     if (netoff <= 0 || (size_t)netoff >= size) return NULL;
     pm = (zf1_pm *)calloc(1, sizeof *pm);
+    if (!pm) return NULL;
     memset(&r, 0, sizeof r);
     r.base = blob + netoff;
     r.p = r.base;
@@ -346,8 +356,11 @@ zf1_pm *zf1_pm_load(const uint8_t *blob, size_t size)
     nsym = syms ? syms->n + 2 : 2;
     sy = (pm_sym *)calloc((size_t)nsym, sizeof *sy);
     lmask = (uint64_t (*)[2])calloc((size_t)nsym + 1, sizeof *lmask);
-    sy[0].kind = SY_EPS;
-    sy[1].kind = SY_OTHER;
+    if (!sy || !lmask) r.err = 1;
+    else {
+        sy[0].kind = SY_EPS;
+        sy[1].kind = SY_OTHER;
+    }
     for (i = 2; i < nsym && !r.err; i++) {
         pm_obj *s = syms->items[i - 2];
         sy[i].kind = SY_NONE;
@@ -370,6 +383,7 @@ zf1_pm *zf1_pm_load(const uint8_t *blob, size_t size)
         pm->mask = (uint64_t (*)[2])calloc((size_t)nl + 1, sizeof *pm->mask);
         pm->ltag = (int16_t *)malloc(sizeof(int16_t) * ((size_t)nl + 1));
         pm->leps = (uint8_t *)calloc((size_t)nl + 1, 1);
+        if (!pm->mask || !pm->ltag || !pm->leps) r.err = 1;
         for (i = 0; i < nl && !r.err; i++) {
             int32_t up = rd_var(&r), in = arity == 2 ? rd_var(&r) : up;
             pm_sym a, b;
@@ -436,6 +450,7 @@ zf1_pm *zf1_pm_load(const uint8_t *blob, size_t size)
     pm->stamp = (uint32_t *)calloc((size_t)nstates, sizeof(uint32_t));
     pm->cur = (int *)malloc(sizeof(int) * (size_t)nstates);
     pm->nxt = (int *)malloc(sizeof(int) * (size_t)nstates);
+    if (!pm->stamp || !pm->cur || !pm->nxt) { zf1_pm_free(pm); return NULL; }
     {
         /* characters with a transition out of the start closure */
         int n = 1, s, a;
@@ -488,7 +503,8 @@ static int cut_ok(const zf1_pm *pm, int a, int b)
 int zf1_pm_next(zf1_pm *pm, const char *s, int n, int from, zf1_pm_match *out, int cap)
 {
     int i;
-    if (!pm) return 0;
+    if (!pm || !s || n <= 0 || cap <= 0 || !out) return 0;
+    if (from < 0) from = 0;
     for (i = from; i < n; i++) {
         int j, nc, best = -1, k;
         uint32_t bestmask = 0, tm = 0;

@@ -81,12 +81,11 @@ zf2_voice *zf2_voice_load(const char *voicepath)
     f = fopen(path, "rb");
     if (f) {
         long n;
-        fseek(f, 0, SEEK_END);
-        n = ftell(f);
-        fseek(f, 0, SEEK_SET);
-        ini = (char *)malloc((size_t)n + 1);
-        n = (long)fread(ini, 1, (size_t)n, f);
-        ini[n] = 0;
+        if (fseek(f, 0, SEEK_END) == 0 && (n = ftell(f)) >= 0 && (uint64_t)n < SIZE_MAX && fseek(f, 0, SEEK_SET) == 0) {
+            ini = (char *)malloc((size_t)n + 1);
+            if (ini && fread(ini, 1, (size_t)n, f) == (size_t)n) ini[n] = 0;
+            else { free(ini); ini = NULL; }
+        }
         fclose(f);
     }
     for (k = 0; k < 8; k++) v->sil[k] = ini_int(ini, "SilenceLength", silkey[k], sildef[k]);

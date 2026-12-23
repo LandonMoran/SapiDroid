@@ -106,6 +106,7 @@ static void iexcitation(ZbVoice *v, const int32_t *f0, int nfr, int n, int shift
 {
     unsigned char *mark = (unsigned char *)calloc((size_t)n + 1, 1);
     int i, s = 0, m, k;
+    if (!mark) return;
     const int g = shift == 40 ? v->g40_i : v->g80_i;
     for (i = 0; i < nfr && s < n; i++, s += shift) {
         int f = f0[i];
@@ -271,6 +272,7 @@ static void isynth(ZbVoice *v, const int32_t *lsf, int p, const int32_t *gain, c
     short *B = (short *)malloc(sizeof(short) * (size_t)(p + shift));
     int c[64], a[64], ar[64];
     int u, n, k;
+    if (!B) { memset(out, 0, sizeof(short) * (size_t)nfr * (size_t)shift); return; }
     memcpy(B, v->isyn_hist, sizeof(short) * p);
     for (u = 0; u < nfr; u++) {
         int G = gain[u], g = 0, tries = 0, gi;
@@ -281,7 +283,9 @@ static void isynth(ZbVoice *v, const int32_t *lsf, int p, const int32_t *gain, c
         }
         for (k = 0; k < p; k++) {
             int ci = lsf[u * p + k] / 8;
-            c[k] = zb_cos2048[ci > 2047 ? 2047 : ci];
+            if (ci < 0) ci = 0;
+            if (ci > 2047) ci = 2047;
+            c[k] = zb_cos2048[ci];
         }
         ilsp2lpc(c, p, a);
         /* Reversing the coefficients once per frame turns the tap loop into an ascending walk over
@@ -343,7 +347,8 @@ void zb_vocoder_int_chunk(ZbVoice *v, const ZbUtt *u, const int *phfr, const int
     }
     for (r = 0; r < nfr; r++) isharpen(&v->cfg, L + r * p, p);
     zb_ilsf_repair(L, nfr, p);
-    exc = (int32_t *)malloc(sizeof(int32_t) * (size_t)nfr * shift);
+    exc = (int32_t *)malloc(sizeof(int32_t) * (size_t)nfr * (size_t)shift);
+    if (!exc) return;
     for (b = 0; b < nblk; b++) {   /* synthesis blocks of the chunk (FUN_180074968) */
         int nf = 0, k;
         for (k = 0; k < blk[b]; k++) nf += phfr[ph + k];

@@ -20,8 +20,12 @@ struct ZbRateChg {
 
 ZbRateChg *zb_rc_create(int sr)
 {
-    ZbRateChg *r = (ZbRateChg *)calloc(1, sizeof *r);
-    double f = (double)sr / 8000.0;
+    ZbRateChg *r;
+    double f;
+    if (sr <= 0) return NULL;
+    r = (ZbRateChg *)calloc(1, sizeof *r);
+    if (!r) return NULL;
+    f = (double)sr / 8000.0;
     int p0 = (int)(120.0 * f), p2;
     r->p1 = (int)(80.0 * f);
     p2 = (int)(80.0 * f);
@@ -34,6 +38,7 @@ ZbRateChg *zb_rc_create(int sr)
     r->ov = (double *)calloc((size_t)r->N, sizeof(double));
     r->work = (double *)calloc((size_t)r->N, sizeof(double));
     r->left = (short *)calloc((size_t)r->N, sizeof(short));
+    if (!r->ov || !r->work || !r->left || r->N <= 0) { zb_rc_free(r); return NULL; }
     return r;
 }
 
@@ -67,6 +72,7 @@ static int rc_search(const double *ov, const double *x, int K, int V)
     int i, lag, idx = 0;
     if (K < 0 || V < 0) return 0;
     e = (double *)malloc(sizeof(double) * (size_t)(K + V + 1));
+    if (!e) return 0;
     for (i = 0; i <= K + V; i++) e[i] = x[i] * x[i];
     for (i = 0; i < V; i++) E = E + e[i];
     for (lag = 0; lag <= K; lag++) {

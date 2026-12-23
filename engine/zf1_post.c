@@ -33,9 +33,11 @@ int zf1_post_init(zf1_post *p, const zf1_dat *d)
     if (r && n >= 8 && zf_rd32(r + 4) == 20) {
         const uint8_t *q = r + 8, *e = r + n;
         for (k = 0; k < 4 && q + 4 <= e; k++) {
-            p->nsuf[k] = (int)zf_rd32(q);
+            uint32_t ns = zf_rd32(q);
+            if ((uint64_t)ns * 20 > (size_t)(e - (q + 4))) { p->nsuf[k] = 0; p->sufrec[k] = NULL; break; }
+            p->nsuf[k] = (int)ns;
             p->sufrec[k] = q + 4;
-            q += 4 + 20 * (size_t)p->nsuf[k];
+            q += 4 + 20 * (size_t)ns;
         }
         p->suf = r;
     }
@@ -43,7 +45,8 @@ int zf1_post_init(zf1_post *p, const zf1_dat *d)
     r = zf1_dat_get(d, 0xb54490e3u, 0xe4c81da4u, &n);
     if (r && n >= 8) {
         int ok = 1;
-        p->nquote = (int)zf_rd32(r + 4);
+        uint32_t nq = zf_rd32(r + 4);
+        p->nquote = (nq <= (n - 8) / 8) ? (int)nq : 0;
         p->quote = r + 8;
         for (k = 0; k < p->nquote; k++) {
             const uint8_t *q = p->quote + 8 * k;
@@ -56,12 +59,20 @@ int zf1_post_init(zf1_post *p, const zf1_dat *d)
     /* parallel-structure config FUN_1800b8f08: u32 LCID, u32 recsize(=0x2c), {u32 n, rec[n]} x 2 */
     r = zf1_dat_get(d, 0xd8951565u, 0x52a33b0bu, &n);
     if (r && n >= 12 && zf_rd32(r + 4) == 0x2c) {
-        const uint8_t *q = r + 8;
-        p->nsep = (int)zf_rd32(q);
-        p->sep = q + 4;
-        q += 4 + 0x2c * (size_t)p->nsep;
-        p->nconj = (int)zf_rd32(q);
-        p->conj = q + 4;
+        const uint8_t *q = r + 8, *e = r + n;
+        uint32_t ns = zf_rd32(q);
+        if ((uint64_t)ns * 0x2c <= (size_t)(e - (q + 4))) {
+            p->nsep = (int)ns;
+            p->sep = q + 4;
+            q += 4 + 0x2c * (size_t)ns;
+            if (q + 4 <= e) {
+                uint32_t nc = zf_rd32(q);
+                if ((uint64_t)nc * 0x2c <= (size_t)(e - (q + 4))) {
+                    p->nconj = (int)nc;
+                    p->conj = q + 4;
+                }
+            }
+        }
         p->par_ok = p->nsep > 0 && p->nconj > 0;
     }
     return 0;
@@ -135,6 +146,7 @@ typedef struct pmctx {
     wv v;
     int cur;                            /* current word ("param_1+8"), -1 = none */
     zf_char mode;                       /* 'S' or 'W' (last matcher, 0x180184218 / 0x180185250) */
+    size_t pmsize;
     fval f[32];
     const int *wseg;                    /* word+0x1a8 segment of each word (S mode), NULL in W mode */
     const zf_segment *segs;
@@ -142,14 +154,26 @@ typedef struct pmctx {
     int kmp[2048];
 } pmctx;
 
-static int pm_lookup(const uint8_t *pm, const zf_char *t)
+static int pm_lookup(const uint8_t *pm, size_t sz, const zf_char *t)
 {
-    int lo = 0, hi = PM32(8) - 1, ents = PM32(0x10);
-    int tl = slen800(t);
+    int lo = 0, hi, ents, tl = slen800(t);
+    uint32_t n;
+    if (!pm || sz < 0x14 || tl < 0) return -1;
+    n = zf_rd32(pm + 8);
+    ents = (int)zf_rd32(pm + 0x10);
+    if (n == 0 || n > 0x7fffffffu || ents < 0 || (size_t)ents > sz ||
+        (uint64_t)n > (sz - (size_t)ents) / 16) return -1;
+    hi = (int)n - 1;
     while (lo <= hi) {
         int mid = (lo + hi) / 2, d, i;
-        const uint8_t *key = pm + PM32(ents + 16 * mid + 4);
-        int kl = zf_rd16(key);
+        size_t eo = (size_t)ents + 16 * (size_t)mid;
+        uint32_t ko = zf_rd32(pm + eo + 4);
+        const uint8_t *key;
+        int kl;
+        if (ko > sz || sz - ko < 2) return -1;
+        key = pm + ko;
+        kl = zf_rd16(key);
+        if ((uint64_t)kl * 2 + 2 > sz - ko) return -1;
         d = tl - kl;
         if (t) {
             int m = kl <= tl ? kl : tl;
@@ -225,8 +249,8 @@ static const zf_char *text_or_empty(const pmctx *c, int i) { const zf_char *t = 
 
 static zf_char *u16name(const char *s)
 {
-    static zf_char buf[50][24];
-    static int init;
+    static _Thread_local zf_char buf[50][24];
+    static _Thread_local int init;
     int k, i;
     if (!init) {
         for (k = 0; k < 50; k++) {
@@ -388,9 +412,13 @@ static int opeval(pmctx *c, int op, const fval *m, const uint8_t *cond)
     /* FUN_18004e81c: value string + pool operand {u16 len, chars} */
     if (m->type == 1) { v = m->s; vl = slen800(v); }
     {
-        const uint8_t *q = pm + opnd;
-        int i;
+        const uint8_t *q;
+        int i, avail;
+        if (opnd < 0 || (size_t)opnd > c->pmsize || c->pmsize - (size_t)opnd < 2) return 0;
+        q = pm + opnd;
         ol = zf_rd16(q);
+        avail = (int)((c->pmsize - (size_t)opnd - 2) / 2);
+        if (ol > avail) return 0;
         if (ol > 1023) ol = 1023;
         for (i = 0; i < ol; i++) obuf[i] = zf_rd16(q + 2 + 2 * i);
         obuf[ol] = 0;
@@ -419,14 +447,17 @@ static int opeval(pmctx *c, int op, const fval *m, const uint8_t *cond)
 static int pm_run(pmctx *c, int *val)
 {
     const uint8_t *pm = c->pm;
-    int nf = PM32(4), ftab = PM32(0xc), ents = PM32(0x10), idx, r, k, nr, ro;
+    int nf, ftab, ents, idx, r, k, nr, ro;
     const zf_char *t;
-    if (c->cur < 0) return 1;
+    if (c->cur < 0 || !pm || c->pmsize < 0x14) return 1;
     t = wtext(&c->v.w[c->cur]);
     if (!t) return 1;
-    idx = pm_lookup(pm, t);
+    nf = PM32(4); ftab = PM32(0xc); ents = PM32(0x10);
+    if (nf <= 0 || nf > 32) return 1;
+    if (ftab < 0 || (size_t)ftab > c->pmsize || c->pmsize - (size_t)ftab < 4 * (size_t)nf) return 1;
+    idx = pm_lookup(pm, c->pmsize, t);
     if (idx < 0) return 1;
-    if (nf > 32) return 1;
+    if (ents < 0 || (uint64_t)ents + 16 * (uint64_t)(idx + 1) > c->pmsize) return 1;
     for (k = 0; k < nf; k++) c->f[k].type = 3;
     c->f[nf - 1].type = 1;
     {
@@ -435,9 +466,12 @@ static int pm_run(pmctx *c, int *val)
     }
     nr = PM32(ents + 16 * idx + 8);
     ro = PM32(ents + 16 * idx + 12);
+    if (nr < 0 || ro < 0 || (size_t)ro > c->pmsize || (uint64_t)nr > (c->pmsize - (size_t)ro) / 16) return 1;
     for (r = 0; r < nr; r++) {
         const uint8_t *rule = pm + ro + 16 * r;
         int nc = (int)zf_rd32(rule + 8), co = (int)zf_rd32(rule + 12), ok = 1;
+        if (nc < 0 || co < 0 || (size_t)co > c->pmsize ||
+            (uint64_t)nc > (c->pmsize - (size_t)co) / 16) continue;
         for (k = 0; k < nc && ok; k++) {
             const uint8_t *cond = pm + co + 16 * k;
             int fid = (int)zf_rd32(cond), op = (int)zf_rd32(cond + 4);
@@ -468,6 +502,7 @@ int zf1_post_words(zf1_post *p, zf_wordlist *wl)
     c = (pmctx *)calloc(1, sizeof *c);
     if (!c) return -1;
     c->pm = p->pm;
+    c->pmsize = p->pmsize;
     c->v.w = wl->w;
     c->v.n = wl->n;
     c->mode = 'W';
@@ -475,7 +510,7 @@ int zf1_post_words(zf1_post *p, zf_wordlist *wl)
         int v = 0, r, pv;
         const zf_char *t = wtext(&wl->w[i]);
         c->cur = i;
-        if (!t || pm_lookup(p->pm, t) < 0) continue;       /* no entry: nothing written */
+        if (!t || pm_lookup(p->pm, p->pmsize, t) < 0) continue;       /* no entry: nothing written */
         r = pm_run(c, &v);
         if (r == 0 && v != 8) {
             wl->w[i].i180 = v;
@@ -682,8 +717,7 @@ static int in_tab(const zf_word *w, const uint8_t *tab, int n)
         if (zf_rd32(r) != w->tpos) continue;
         /* _wcsicmp (C locale) */
         for (i = 0;; i++) {
-            zf_char a = lwr(w->text[i]), b = lwr(zf_rd16(r + 4 + 2 * i));
-            if (i >= 20) b = 0;
+            zf_char a = lwr(w->text[i]), b = i < 20 ? lwr(zf_rd16(r + 4 + 2 * i)) : 0;
             if (a != b) break;
             if (!a) return 1;
         }
@@ -836,6 +870,7 @@ int zf1_post_sentence(zf1_post *p, zf_sentence *s, zf1_postout *o)
         int val = 0;
         if (!c) return -1;
         c->pm = p->pm;
+        c->pmsize = p->pmsize;
         c->v = v;
         c->cur = s->nwords - 1;
         c->mode = 'S';

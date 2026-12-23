@@ -614,6 +614,8 @@ static int is_title(const zf1_ss *m, const zf_char *s, uint32_t n, int capfirst)
     uint32_t k;
     if (n >= 0x80) return 0;
     if (!capfirst) return list_find(&m->list[L_TITLE], s, n) >= 0;
+    b[0] = 0;
+    if (n == 0) return list_find(&m->list[L_TITLE], b, 0) >= 0;
     for (k = 0; k < n && s[k]; k++) b[k] = s[k];
     for (; k < n; k++) b[k] = 0;
     for (k = 0; k < n; k++) b[k] = c_tolower(b[k]);
@@ -2529,31 +2531,46 @@ int zf1_ss_init(zf1_ss *s, const zf1_dat *d)
     size_t sz;
     const uint8_t *r = zf1_dat_get(d, 0xe67ab014u, 0x1df28780u, &sz), *pool;
     uint32_t cnt[12], tot = 0, k, i, j = 0;
+    size_t pooloff;
     memset(s, 0, sizeof *s);
     if (!r || sz < 4 + 48 || zf_rd32(r) != 12) return -1;
-    for (k = 0; k < 12; k++) { cnt[k] = zf_rd32(r + 4 + 4 * k); tot += cnt[k]; }
-    pool = r + 4 + 48 + 4 * (size_t)tot;
+    for (k = 0; k < 12; k++) {
+        cnt[k] = zf_rd32(r + 4 + 4 * k);
+        if (cnt[k] > sz / 4) return -1;
+        if (tot > UINT32_MAX - cnt[k]) return -1;
+        tot += cnt[k];
+    }
+    if ((uint64_t)52 + (uint64_t)4 * tot > (uint64_t)sz) return -1;
+    pooloff = 52 + 4 * (size_t)tot;
+    pool = r + pooloff;
     for (k = 0; k < 12; k++) {
         s->list[k].n = (int)cnt[k];
         s->list[k].s = (zf_char **)calloc(cnt[k] ? cnt[k] : 1, sizeof(zf_char *));
+        if (!s->list[k].s) { zf1_ss_free(s); return -1; }
         for (i = 0; i < cnt[k]; i++, j++) {
-            const uint8_t *e = pool + zf_rd32(r + 52 + 4 * (size_t)j);
+            uint32_t off = zf_rd32(r + 52 + 4 * (size_t)j);
             size_t n = 0;
-            while (e + 2 * n + 1 < r + sz && zf_rd16(e + 2 * n)) n++;
+            if (off >= sz - pooloff) { zf1_ss_free(s); return -1; }
+            const uint8_t *e = pool + off;
+            size_t avail = (sz - pooloff - off) / 2;
+            while (n < avail && zf_rd16(e + 2 * n)) n++;
             s->list[k].s[i] = (zf_char *)malloc((n + 1) * sizeof(zf_char));
+            if (!s->list[k].s[i]) { zf1_ss_free(s); return -1; }
             for (size_t q = 0; q < n; q++) s->list[k].s[i][q] = zf_rd16(e + 2 * q);
             s->list[k].s[i][n] = 0;
         }
     }
     r = zf1_dat_get(d, 0xf6e4f50au, 0x80b9a5a3u, &sz);
     if (r && sz >= 4) {
-        s->ctab.n = (int)zf_rd32(r);
-        s->ctab.rec = r + 4;
+        uint32_t cn = zf_rd32(r);
+        if (cn <= (sz - 4) / 16 && cn <= 0x7fffffffU) {
+            s->ctab.n = (int)cn;
+            s->ctab.rec = r + 4;
+        }
     }
     s->ok = 1;
     return 0;
 }
-
 void zf1_ss_free(zf1_ss *s)
 {
     int k, i;

@@ -116,18 +116,26 @@ int z2_ip_is_break(const Z2Sent *s, int ipi)
 }
 
 /* ---- growable arrays ---- */
-#define GROW(arr, n, cap)                                                                   \
-    do {                                                                                    \
-        if ((n) >= (cap)) {                                                                 \
-            (cap) = (cap) ? 2 * (cap) : 32;                                                 \
-            (arr) = realloc((arr), (size_t)(cap) * sizeof *(arr));                          \
-        }                                                                                   \
-    } while (0)
+static int grow(void **arr, int n, int *cap, size_t elem)
+{
+    int nc;
+    void *p;
+    if (n < *cap) return 0;
+    nc = *cap ? *cap * 2 : 32;
+    if (nc <= *cap || (size_t)nc > (size_t)-1 / elem) return -1;
+    p = realloc(*arr, (size_t)nc * elem);
+    if (!p) return -1;
+    *arr = p;
+    *cap = nc;
+    return 0;
+}
+#define GROW(arr, n, cap) grow((void **)&(arr), (n), &(cap), sizeof *(arr))
 
 int z2_insert_word(Z2Sent *s, int at, const Z2W *w)
 {
     int i, q, e;
-    GROW(s->w, s->nw, s->capw);
+    if (!s || !w || at < 0 || at > s->nw) return -1;
+    if (GROW(s->w, s->nw, s->capw) < 0) return -1;
     memmove(&s->w[at + 1], &s->w[at], (size_t)(s->nw - at) * sizeof *s->w);
     s->w[at] = *w;
     s->nw++;
@@ -175,7 +183,7 @@ static void build_word_syls(Z2Sent *s, int wi)
         int j = i, k, first = -1, last = -1;
         while (j < n && !(pflags(w->pron[j]) & PF_SYLB)) j++;
         if (j > i) {
-            GROW(s->s, s->ns, s->caps);
+            if (GROW(s->s, s->ns, s->caps) < 0) return;
             s->s[s->ns].word = wi;
             s->s[s->ns].p0 = s->np;
             s->s[s->ns].np = 0;
@@ -187,7 +195,7 @@ static void build_word_syls(Z2Sent *s, int wi)
                 if (f & (PF_STRESS | PF_TONE)) { if (last >= 0) s->p[last].st = id; }
                 else if (f & PF_SKIP) { if (last >= 0) s->p[last].tone = id; }
                 else {
-                    GROW(s->p, s->np, s->capp);
+                    if (GROW(s->p, s->np, s->capp) < 0) return;
                     s->p[s->np].syl = s->ns;
                     s->p[s->np].id = id;
                     s->p[s->np].st = 0;
@@ -221,11 +229,13 @@ static void build_break_syl(Z2Sent *s, int wi)
     w->lang = 0x409;
     free(w->pron);
     w->pron = (uint16_t *)malloc(sizeof(uint16_t));
+    if (!w->pron) { w->npron = 0; w->pron_null = 1; return; }
+    if (GROW(s->s, s->ns, s->caps) < 0 || GROW(s->p, s->np, s->capp) < 0) {
+        free(w->pron); w->pron = NULL; w->npron = 0; w->pron_null = 1; return;
+    }
     w->pron[0] = (uint16_t)id;
     w->npron = 1;
     w->pron_null = 0;
-    GROW(s->s, s->ns, s->caps);
-    GROW(s->p, s->np, s->capp);
     s->s[s->ns].word = wi;
     s->s[s->ns].p0 = s->np;
     s->s[s->ns].np = 1;
@@ -323,7 +333,7 @@ void z2_rebuild(Z2Sent *s)
                     n.bookmark_name = w->bookmark_name;
                     w->bookmark = 0;
                     w->bookmark_name = NULL;
-                    z2_insert_word(s, i, &n);
+                    if (z2_insert_word(s, i, &n) < 0) return;
                     build_break_syl(s, i);
                     continue; /* next iteration handles the original word again (now at i+1) */
                 }
@@ -340,7 +350,7 @@ void z2_rebuild(Z2Sent *s)
                         if (j >= s->nw || !z2_is_sapi_silence(s, &s->w[j])) {
                             Z2W n = make_pause_word(s, i);
                             n.i210 = ms;
-                            z2_insert_word(s, i + 1, &n);
+                            if (z2_insert_word(s, i + 1, &n) < 0) return;
                             s->w[i].attached = i + 1;
                         }
                     } else
@@ -357,7 +367,7 @@ void z2_rebuild(Z2Sent *s)
 static void new_phrase(Z2Sent *s, int a, int b)
 {
     int k;
-    GROW(s->ph, s->nph, s->capph);
+    if (GROW(s->ph, s->nph, s->capph) < 0) return;
     s->ph[s->nph].w0 = a;
     s->ph[s->nph].w1 = b;
     s->ph[s->nph].ip = -1;
@@ -369,7 +379,7 @@ static void new_phrase(Z2Sent *s, int a, int b)
 static void new_ip(Z2Sent *s, int a, int b)
 {
     int k;
-    GROW(s->ip, s->nip, s->capip);
+    if (GROW(s->ip, s->nip, s->capip) < 0) return;
     s->ip[s->nip].ph0 = a;
     s->ip[s->nip].ph1 = b;
     if (a >= 0 && b >= a)
@@ -379,7 +389,7 @@ static void new_ip(Z2Sent *s, int a, int b)
 static void new_pw(Z2Sent *s, int a, int b, int ph)
 {
     int k;
-    GROW(s->pw, s->npw, s->cappw);
+    if (GROW(s->pw, s->npw, s->cappw) < 0) return;
     s->pw[s->npw].w0 = a;
     s->pw[s->npw].w1 = b;
     s->pw[s->npw].ph = ph;

@@ -26,8 +26,10 @@ static struct ZbWave *wave_state(ZbVoice *v)
     if (!v->wave) {
         int k;
         v->wave = (struct ZbWave *)calloc(1, sizeof(struct ZbWave));
+        if (!v->wave) return NULL;
         if (v->cfg.wavescale_sonic) v->wave->sonic = zb_sonic_create(v->rate);
         else v->wave->rc = zb_rc_create(v->rate);
+        if (!v->wave->sonic && !v->wave->rc) { free(v->wave); v->wave = NULL; return NULL; }
         for (k = 0; k < ZB_SMOOTH; k++) v->wave->ramp[k] = (float)(unsigned)k / (float)ZB_SMOOTH;
     }
     return v->wave;
@@ -166,7 +168,7 @@ ZbWaveRun *zb_wave_begin(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, const i
     r->stretch = stretch;
     r->np = u->nphone;
     r->first = 1;
-    wave_state(v);   /* the rate stage state persists across utterances, as in the engine */
+    if (!wave_state(v)) { zb_wave_end(r); return NULL; }   /* the rate stage state persists across utterances, as in the engine */
     r->seglen = (long *)calloc((size_t)r->np + 1, sizeof(long));
     r->fr = (int *)calloc((size_t)r->np + 1, sizeof(int));
     if (!r->seglen || !r->fr) { zb_wave_end(r); return NULL; }
@@ -213,6 +215,7 @@ int zb_wave_next(ZbWaveRun *r, const short *pcm, short **out, long *n)
     v = r->v;
     u = r->u;
     w = wave_state(v);
+    if (!w) return 0;
     shift = v->shift;
     mix = v->cfg.mix_rate_scale;
     start = r->i;

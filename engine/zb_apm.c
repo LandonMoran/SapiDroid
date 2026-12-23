@@ -70,12 +70,11 @@ static uint8_t *readfile(const char *path, size_t *n)
     FILE *f = fopen(path, "rb");
     uint8_t *d;
     long sz;
+    *n = 0;
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
     d = (uint8_t *)malloc(sz > 0 ? (size_t)sz : 1);
-    if (d && fread(d, 1, (size_t)sz, f) != (size_t)sz) { free(d); d = NULL; }
+    if (!d || (sz > 0 && fread(d, 1, (size_t)sz, f) != (size_t)sz)) { free(d); fclose(f); return NULL; }
     fclose(f);
     *n = (size_t)sz;
     return d;
@@ -148,6 +147,7 @@ int zb_apm_load(ZbVoice *v, const char *path, char *err, int errlen)
         p += 4;
         if (v->nq <= 0 || v->nq > 0x100000) { snprintf(err, errlen, "bad question count %d", v->nq); return -1; }
         v->q = (ZbQuestion *)calloc((size_t)v->nq, sizeof *v->q);
+        if (!v->q) { snprintf(err, errlen, "out of memory"); return -1; }
         for (i = 0; i < (uint32_t)v->nq; i++) {
             ZbQuestion *q = &v->q[i];
             uint32_t fi;
@@ -162,7 +162,8 @@ int zb_apm_load(ZbVoice *v, const char *path, char *err, int errlen)
             if (q->nval < 0 || q->nval > 4096 || !apm_has(v, p, 4 * (size_t)q->nval)) {
                 snprintf(err, errlen, "APM question %u has a bad value list", i); return -1;
             }
-            q->val = (int32_t *)malloc(sizeof(int32_t) * (q->nval ? q->nval : 1));
+            q->val = (int32_t *)malloc(sizeof(int32_t) * (q->nval ? (size_t)q->nval : 1));
+            if (!q->val) { snprintf(err, errlen, "out of memory"); return -1; }
             for (k = 0; k < (uint32_t)q->nval; k++) q->val[k] = (int32_t)rd32(p + 4 * k);
             p += 4 * q->nval;
         }
@@ -192,12 +193,17 @@ int zb_apm_load(ZbVoice *v, const char *path, char *err, int errlen)
         m->nstate = (int)rd32(q + 16);
         n = rd32(q + 20);
         q += 24;
-        if (n == 0 || n > 4 || !apm_has(v, q, 8 * (size_t)n + 20)) {
+        if (m->nstate <= 0 || m->nstate > 64 || n == 0 || n > 4 || !apm_has(v, q, 8 * (size_t)n + 20)) {
             snprintf(err, errlen, "APM model %u has a bad stream count", i); return -1;
         }
         m->nstream = (int)n;
         m->totdim = 0;
-        for (j = 0; j < n && j < 4; j++) { m->streamdim[j] = (int)rd32(q + 4 * j); m->totdim += m->streamdim[j]; }
+        for (j = 0; j < n && j < 4; j++) {
+            m->streamdim[j] = (int)rd32(q + 4 * j);
+            if (m->streamdim[j] < 0 || m->streamdim[j] > ZB_MAXDIM) { snprintf(err, errlen, "APM model %u has a bad stream size", i); return -1; }
+            m->totdim += m->streamdim[j];
+        }
+        if (m->totdim > ZB_MAXDIM) { snprintf(err, errlen, "APM model %u has too many dimensions", i); return -1; }
         q += 4 * n;
         for (j = 0; j < n && j < 4; j++) m->streamid[j] = (int)rd32(q + 4 * j);
         q += 4 * n;
@@ -245,11 +251,12 @@ int zb_apm_load(ZbVoice *v, const char *path, char *err, int errlen)
         if (!apm_has(v, t, 8)) { snprintf(err, errlen, "APM model %u tree truncated", i); return -1; }
         m->ntree = (int)rd32(t);
         if ((int)rd32(t + 4) != m->nstate) { snprintf(err, errlen, "tree/state mismatch"); return -1; }
-        if (m->ntree <= 0 || !apm_has(v, t + 8, (size_t)m->ntree * (4 + 8 * (size_t)m->nstate))) {
+        if (m->ntree <= 0 || m->ntree > 65536 || !apm_has(v, t + 8, (size_t)m->ntree * (4 + 8 * (size_t)m->nstate))) {
             snprintf(err, errlen, "APM model %u tree header truncated", i); return -1;
         }
         m->treeid = (int32_t *)malloc(sizeof(int32_t) * m->ntree);
         m->suboff = (uint32_t *)malloc(sizeof(uint32_t) * m->ntree * m->nstate);
+        if (!m->treeid || !m->suboff) { snprintf(err, errlen, "out of memory"); return -1; }
         t += 8;
         for (j = 0; j < (uint32_t)m->ntree; j++) {
             int s;

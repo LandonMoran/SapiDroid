@@ -418,15 +418,16 @@ int zira_tts_speak_checked(zira_tts *t, const char *utf8, int flags, const zira_
             if (tag) { *tag = 0; end = tag; }
             else end = p + strlen(p);
         }
-        if (david && !t->db) {
+        if (david && (!t->db || !t->df)) {
             char dp[1200], err[256];
             snprintf(dp, sizeof dp, "%s/M1033David", t->dir);
             t->db = zb_voice_load(dp, err, sizeof err);
             t->df = zf2_voice_load(dp);
+            if (!t->db || !t->df) { zb_voice_free(t->db); zf2_voice_free(t->df); t->db = NULL; t->df = NULL; }
         }
         if (*piece) {
-            ZbVoice *ub = david && t->db ? t->db : t->vb;
-            zf2_voice *uf = david && t->df ? t->df : t->vf;
+            ZbVoice *ub = david && t->db && t->df ? t->db : t->vb;
+            zf2_voice *uf = david && t->db && t->df ? t->df : t->vf;
             c.tbase = (long)(piece - work);
             rc = speak_piece(t, &c, piece, xml, ub, uf);
         }

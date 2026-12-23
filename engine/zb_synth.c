@@ -111,6 +111,7 @@ static void f0_fir(float *f0, int T, const float *w, int N)
 {
     float *x = (float *)malloc(sizeof(float) * (size_t)(T ? T : 1)), all = 0.0f;
     int t, k, h = N / 2;
+    if (!x) return;
     memcpy(x, f0, sizeof(float) * T);
     for (k = 0; k < N; k++) all = all + w[k];
     for (t = 0; t < T; t++) {
@@ -145,6 +146,7 @@ static int lookup(ZbVoice *v, const ZbUtt *u, ZbUttModels *um, const volatile in
     um->glf0 = (ZbGauss *)calloc((size_t)u->nphone * ns, sizeof(ZbGauss));
     um->glsf = (ZbGauss *)calloc((size_t)u->nphone * ns, sizeof(ZbGauss));
     um->ggain = (ZbGauss *)calloc((size_t)u->nphone * ns, sizeof(ZbGauss));
+    if (!um->gdur || (v->m_pdur && !um->gpdur) || !um->glf0 || !um->glsf || !um->ggain) return -1;
     for (p = 0; p < u->nphone; p++) {
         if (cancel && zb_cancel_load(cancel)) return 1;
         const int *f = u->ph[p].f;
@@ -250,19 +252,23 @@ int zb_synth_cancelable(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write
     nst = u->nphone * ns;
     um.dur = (int *)calloc((size_t)nst, sizeof(int));
     stretch = (int *)calloc((size_t)u->nphone + 1, sizeof(int));
+    if (!um.dur || !stretch) goto done;
     zb_durations_ex(v, u, sapi, um.gdur, um.gpdur, ns, um.dur, stretch);
     for (k = 0; k < nst; k++) T += um.dur[k];
     /* UV */
     w = (float *)malloc(sizeof(float) * (size_t)nst);
+    if (!w) goto done;
     for (k = 0; k < nst; k++) w[k] = um.glf0[k].wmax;
     vuv = (int *)calloc((size_t)T + 1, sizeof(int));
+    if (!vuv) goto done;
     if (v->cfg.uv_frame_level) uv_frame_level(w, um.dur, nst, v->cfg.voiced_thr, vuv);
     else uv_state_level(w, um.dur, nst, v->cfg.voiced_thr, vuv);
     /* F0 */
-    fr = (ZbGauss **)malloc(sizeof(ZbGauss *) * (size_t)(T + 1));
-    pool = (ZbGauss *)malloc(sizeof(ZbGauss) * (size_t)(T + 1));
+    fr = (ZbGauss **)malloc(sizeof(ZbGauss *) * ((size_t)T + 1));
+    pool = (ZbGauss *)malloc(sizeof(ZbGauss) * ((size_t)T + 1));
     lf0 = (float *)calloc((size_t)T + 1, sizeof(float));
     f0c = (float *)calloc((size_t)T + 1, sizeof(float));
+    if (!fr || !pool || !lf0 || !f0c) goto done;
     nv = build_frames(v->m_lf0, um.glf0, um.dur, nst, T, vuv, 1, fr, pool);
     if (cancel && zb_cancel_load(cancel)) { rc = 1; goto done; }
     zb_mlpg_float(v->m_lf0, fr, nv, 1, f0c);
@@ -275,6 +281,7 @@ int zb_synth_cancelable(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write
     /* LSF, gain */
     lsf = (float *)calloc((size_t)T * D + 1, sizeof(float));
     gain = (float *)calloc((size_t)T + 1, sizeof(float));
+    if (!lsf || !gain) goto done;
     k = build_frames(v->m_lsf, um.glsf, um.dur, nst, T, NULL, D, fr, pool);
     if (cancel && zb_cancel_load(cancel)) { rc = 1; goto done; }
     zb_mlpg_float(v->m_lsf, fr, k, D, lsf);
@@ -283,11 +290,11 @@ int zb_synth_cancelable(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write
     zb_mlpg_float(v->m_lsf, fr, k, 1, gain);
     if (trace) {
         trace->nphone = u->nphone; trace->nstate = ns; trace->nframe = T; trace->order = D;
-        trace->dur = (int *)malloc(sizeof(int) * nst); memcpy(trace->dur, um.dur, sizeof(int) * nst);
-        trace->vuv = (int *)malloc(sizeof(int) * (T + 1)); memcpy(trace->vuv, vuv, sizeof(int) * T);
-        trace->lf0 = (float *)malloc(sizeof(float) * (T + 1)); memcpy(trace->lf0, lf0, sizeof(float) * T);
-        trace->lsf = (float *)malloc(sizeof(float) * (T * D + 1)); memcpy(trace->lsf, lsf, sizeof(float) * T * D);
-        trace->gain = (float *)malloc(sizeof(float) * (T + 1)); memcpy(trace->gain, gain, sizeof(float) * T);
+        trace->dur = (int *)malloc(sizeof(int) * (size_t)nst); if (trace->dur) memcpy(trace->dur, um.dur, sizeof(int) * (size_t)nst);
+        trace->vuv = (int *)malloc(sizeof(int) * ((size_t)T + 1)); if (trace->vuv) memcpy(trace->vuv, vuv, sizeof(int) * (size_t)T);
+        trace->lf0 = (float *)malloc(sizeof(float) * ((size_t)T + 1)); if (trace->lf0) memcpy(trace->lf0, lf0, sizeof(float) * (size_t)T);
+        trace->lsf = (float *)malloc(sizeof(float) * ((size_t)T * D + 1)); if (trace->lsf) memcpy(trace->lsf, lsf, sizeof(float) * (size_t)T * D);
+        trace->gain = (float *)malloc(sizeof(float) * ((size_t)T + 1)); if (trace->gain) memcpy(trace->gain, gain, sizeof(float) * (size_t)T);
     }
     /* export FUN_1800a25f4 */
     for (t = 0; t < T; t++)
@@ -295,15 +302,16 @@ int zb_synth_cancelable(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write
     zb_lsf_repair(lsf, T, D);
     zb_apply_pitch(v, u, sapi, um.dur, ns, lf0, T);
     if (trace) {
-        trace->f0 = (float *)malloc(sizeof(float) * (T + 1)); memcpy(trace->f0, lf0, sizeof(float) * T);
-        trace->lsf_fin = (float *)malloc(sizeof(float) * (T * D + 1)); memcpy(trace->lsf_fin, lsf, sizeof(float) * T * D);
+        trace->f0 = (float *)malloc(sizeof(float) * ((size_t)T + 1)); if (trace->f0) memcpy(trace->f0, lf0, sizeof(float) * (size_t)T);
+        trace->lsf_fin = (float *)malloc(sizeof(float) * ((size_t)T * D + 1)); if (trace->lsf_fin) memcpy(trace->lsf_fin, lsf, sizeof(float) * (size_t)T * D);
     }
     /* vocoder and waveform stage, one synthesis block at a time: the first block reaches the sink while the
      * rest of the utterance is still being synthesized, so the time before the first PCM no longer includes
      * every later block.  The state that spans blocks lives in the two runs and in the voice, so every sample
      * is the one the one-call pass wrote at that position. */
     if (cancel && zb_cancel_load(cancel)) { rc = 1; goto done; }
-    pcm = (short *)calloc((size_t)T * v->shift + 1, sizeof(short));
+    pcm = (short *)calloc((size_t)T * (size_t)v->shift + 1, sizeof(short));
+    if (!pcm) goto done;
     {
         ZbVocRun *vr = zb_voc_begin(v, u, um.dur, ns, T, lf0, lsf, gain, stretch, pcm);
         ZbWaveRun *wr = zb_wave_begin(v, u, sapi, um.dur, ns, stretch, NULL, 0);

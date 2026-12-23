@@ -33,11 +33,14 @@ static void default_ctl(ZbPhoneCtl *c)
 
 static void *dupmat(const uint8_t *b, uint32_t n, int *rows, int *cols)
 {
-    uint32_t r = rd32(b), c = rd32(b + 4);
+    uint32_t r, c;
     void *d;
-    if (8 + (size_t)r * c * 4 > n) return NULL;
-    d = malloc((size_t)r * c * 4 + 4);
-    memcpy(d, b + 8, (size_t)r * c * 4);
+    if (n < 8) return NULL;
+    r = rd32(b); c = rd32(b + 4);
+    if ((uint64_t)r * c > ((uint64_t)n - 8) / 4) return NULL;
+    d = malloc((size_t)r * (size_t)c * 4 + 4);
+    if (!d) return NULL;
+    memcpy(d, b + 8, (size_t)r * (size_t)c * 4);
     if (rows) *rows = (int)r;
     if (cols) *cols = (int)c;
     return d;
@@ -52,17 +55,16 @@ int zb_load_zbtap(const char *path, const ZbVoice *v, ZbGolden *g)
     memset(g, 0, sizeof *g);
     g->sapi.volume = 100;
     if (!f) return -1;
-    fseek(f, 0, SEEK_END);
-    sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -1; }
+    if ((uint64_t)sz > SIZE_MAX - 1) { fclose(f); return -1; }
     d = (uint8_t *)malloc((size_t)sz + 1);
-    if (fread(d, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(d); return -1; }
+    if (!d || fread(d, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(d); return -1; }
     fclose(f);
     while (o + 8 <= sz) {
         const char *tag = (const char *)d + o;
         uint32_t n = rd32(d + o + 4);
         const uint8_t *b = d + o + 8;
-        if (o + 8 + (long)n > sz) break;
+        if ((uint64_t)n > (uint64_t)sz - (uint64_t)o - 8) break;
         if (!memcmp(tag, "HDR ", 4) && n >= 16) {
             uint32_t i;
             g->sapi.rate = (int)rd32(b + 4);
@@ -71,11 +73,13 @@ int zb_load_zbtap(const char *path, const ZbVoice *v, ZbGolden *g)
             g->token[i] = 0;
         } else if (!memcmp(tag, "UTT ", 4)) {
             if (g->nutt == cap) {
-                cap = cap ? cap * 2 : 8;
-                g->utt = (ZbUtt *)realloc(g->utt, sizeof(ZbUtt) * cap);
-                g->ref = (ZbTrace *)realloc(g->ref, sizeof(ZbTrace) * cap);
-                g->pcm = (short **)realloc(g->pcm, sizeof(short *) * cap);
-                g->npcm = (long *)realloc(g->npcm, sizeof(long) * cap);
+                void *p;
+                int nc = cap ? cap * 2 : 8;
+                p = realloc(g->utt, sizeof(ZbUtt) * (size_t)nc); if (!p) { free(d); zb_golden_free(g); return -1; } g->utt = (ZbUtt *)p;
+                p = realloc(g->ref, sizeof(ZbTrace) * (size_t)nc); if (!p) { free(d); zb_golden_free(g); return -1; } g->ref = (ZbTrace *)p;
+                p = realloc(g->pcm, sizeof(short *) * (size_t)nc); if (!p) { free(d); zb_golden_free(g); return -1; } g->pcm = (short **)p;
+                p = realloc(g->npcm, sizeof(long) * (size_t)nc); if (!p) { free(d); zb_golden_free(g); return -1; } g->npcm = (long *)p;
+                cap = nc;
             }
             cur = g->nutt++;
             memset(&g->utt[cur], 0, sizeof(ZbUtt));
@@ -83,11 +87,18 @@ int zb_load_zbtap(const char *path, const ZbVoice *v, ZbGolden *g)
             g->pcm[cur] = NULL;
             g->npcm[cur] = 0;
         } else if (cur >= 0 && !memcmp(tag, "FEAT", 4)) {
-            uint32_t nf = rd32(b), np = rd32(b + 4), i, p;
+            uint32_t nf, np, i, p;
             ZbUtt *u = &g->utt[cur];
-            if (nf != (uint32_t)v->nfeat) { fprintf(stderr, "zbtap: %u features, voice has %d\n", nf, v->nfeat); free(d); return -1; }
+            if (n < 8) { free(d); zb_golden_free(g); return -1; }
+            nf = rd32(b); np = rd32(b + 4);
+            if (nf != (uint32_t)v->nfeat || nf > ZB_MAXFEAT || np > 1000000u ||
+                (uint64_t)nf * np * 8 > (uint64_t)n - 8) {
+                fprintf(stderr, "zbtap: bad FEAT block\n"); free(d); zb_golden_free(g); return -1;
+            }
+            for (i = 0; i < nf; i++) if (v->featcol[i] < 0 || v->featcol[i] >= ZB_NFEAT) { free(d); zb_golden_free(g); return -1; }
             u->nphone = (int)np;
-            u->ph = (ZbPhone *)calloc(np, sizeof(ZbPhone));
+            u->ph = np ? (ZbPhone *)calloc(np, sizeof(ZbPhone)) : NULL;
+            if (np && !u->ph) { free(d); zb_golden_free(g); return -1; }
             for (p = 0; p < np; p++) {
                 int k;
                 for (k = 0; k < ZB_NFEAT; k++) u->ph[p].f[k] = ZB_NULL;
@@ -99,8 +110,11 @@ int zb_load_zbtap(const char *path, const ZbVoice *v, ZbGolden *g)
                     u->ph[p].f[v->featcol[i]] = kind == -1 ? ZB_NULL : val;
                 }
         } else if (cur >= 0 && !memcmp(tag, "PHON", 4)) {
-            uint32_t np = rd32(b), p;
+            uint32_t np, p;
             ZbUtt *u = &g->utt[cur];
+            if (n < 4) continue;
+            np = rd32(b);
+            if (np > (n - 4) / 92) np = (n - 4) / 92;
             for (p = 0; p < np && (int)p < u->nphone; p++) {
                 const uint8_t *e = b + 4 + 92 * p, *ctl = e + 28;
                 ZbPhoneCtl *c = &u->ph[p].c;
@@ -122,17 +136,18 @@ int zb_load_zbtap(const char *path, const ZbVoice *v, ZbGolden *g)
         } else if (cur >= 0 && !memcmp(tag, "VUV ", 4)) {
             g->ref[cur].vuv = (int *)dupmat(b, n, NULL, &g->ref[cur].nframe);
         } else if (cur >= 0 && !memcmp(tag, "PHX ", 4)) {
-            uint32_t np = rd32(b), p;
+            uint32_t np = n >= 4 ? rd32(b) : 0, p;
             for (p = 0; p < np && (int)p < g->utt[cur].nphone && 4 + 12 * p + 12 <= n; p++) {
                 int x = (int)rd32(b + 4 + 12 * p + 4);
                 g->utt[cur].ph[p].c.seg_rate = x == -99 ? 0 : x;
             }
         } else if (cur >= 0 && !memcmp(tag, "PDOM", 4)) {
-            uint32_t np = rd32(b), p, o2 = 4;
+            uint32_t np = n >= 4 ? rd32(b) : 0, p, o2 = 4;
             for (p = 0; p < np && (int)p < g->utt[cur].nphone && o2 + 8 <= n; p++) {
                 int w90 = (int)rd32(b + o2), len = (int)rd32(b + o2 + 4), k;
                 ZbPhoneCtl *c = &g->utt[cur].ph[p].c;
                 o2 += 8;
+                if (len < 0 || (uint64_t)o2 + 2u * (uint64_t)len > n) break;
                 c->word90 = w90;
                 for (k = 0; k < len && k < 31; k++) c->domain[k] = (char)b[o2 + 2 * k];
                 c->domain[k < 31 ? k : 31] = 0;
@@ -145,12 +160,27 @@ int zb_load_zbtap(const char *path, const ZbVoice *v, ZbGolden *g)
         } else if (cur >= 0 && !memcmp(tag, "LSFC", 4) && v->isint && g->ref[cur].dur) {
             /* int path: LSF/gain chunk snapshot right after generation: copy the rows of phones [start, start+count) */
             ZbTrace *r = &g->ref[cur];
-            uint32_t start = rd32(b), cnt = rd32(b + 4), lr = rd32(b + 12), lc = rd32(b + 16), p, f0 = 0, f1 = 0, s;
-            if (!r->ilsf) { r->ilsf = (int *)calloc((size_t)lr * lc + 1, sizeof(int)); r->igain = (int *)calloc((size_t)lr + 1, sizeof(int)); r->order = (int)lc; }
-            for (p = 0; p < start + cnt && (int)p < r->nphone; p++)
-                for (s = 0; s < (uint32_t)r->nstate; s++) { if (p < start) f0 += (uint32_t)r->dur[p * r->nstate + s]; f1 += (uint32_t)r->dur[p * r->nstate + s]; }
-            if (f1 <= lr && 28 + ((size_t)lr * lc + lr) * 4 <= n) {
-                memcpy(r->ilsf + (size_t)f0 * lc, b + 28 + (size_t)f0 * lc * 4, (size_t)(f1 - f0) * lc * 4);
+            uint32_t start, cnt, lr, lc, p, f0 = 0, f1 = 0, s;
+            if (n < 28) continue;
+            start = rd32(b); cnt = rd32(b + 4); lr = rd32(b + 12); lc = rd32(b + 16);
+            if (lr == 0 || lc == 0 || lr > 100000u || lc > 1000u || (uint64_t)lr * lc + lr > ((uint64_t)n - 28) / 4) continue;
+            if (!r->ilsf) {
+                r->ilsf = (int *)calloc((size_t)lr * lc + 1, sizeof(int));
+                r->igain = (int *)calloc((size_t)lr + 1, sizeof(int));
+                if (!r->ilsf || !r->igain) { free(r->ilsf); free(r->igain); r->ilsf = NULL; r->igain = NULL; continue; }
+                r->order = (int)lc;
+            }
+            for (p = 0; (uint64_t)p < (uint64_t)start + cnt && (int)p < r->nphone; p++) {
+                if (r->nstate <= 0) break;
+                for (s = 0; s < (uint32_t)r->nstate; s++) {
+                    uint32_t dd = (uint32_t)r->dur[p * r->nstate + (int)s];
+                    if (p < start) f0 += dd;
+                    f1 += dd;
+                }
+            }
+            if (f1 <= lr && f0 <= f1) {
+                size_t msz = (size_t)(f1 - f0) * lc * 4;
+                memcpy(r->ilsf + (size_t)f0 * lc, b + 28 + (size_t)f0 * lc * 4, msz);
                 memcpy(r->igain + f0, b + 28 + (size_t)lr * lc * 4 + (size_t)f0 * 4, (size_t)(f1 - f0) * 4);
             }
         } else if (cur >= 0 && !memcmp(tag, "LF0 ", 4)) {
@@ -167,7 +197,9 @@ int zb_load_zbtap(const char *path, const ZbVoice *v, ZbGolden *g)
             g->ref[cur].lsf_fin = (float *)dupmat(b, n, NULL, NULL);
         } else if (cur >= 0 && !memcmp(tag, "PCM ", 4)) {
             long m = (long)(n / 2);
-            g->pcm[cur] = (short *)realloc(g->pcm[cur], sizeof(short) * (size_t)(g->npcm[cur] + m + 1));
+            short *np = (short *)realloc(g->pcm[cur], sizeof(short) * ((size_t)g->npcm[cur] + (size_t)m + 1));
+            if (!np) { free(d); zb_golden_free(g); return -1; }
+            g->pcm[cur] = np;
             memcpy(g->pcm[cur] + g->npcm[cur], b, (size_t)m * 2);
             g->npcm[cur] += m;
         }
@@ -190,14 +222,18 @@ int zb_load_ziraprobe(const char *path, const ZbVoice *v, ZbGolden *g)
     g->sapi.volume = 100;
     if (!f) return -1;
     line = (char *)malloc(1 << 20);
+    if (!line) { fclose(f); return -1; }
     while (fgets(line, 1 << 20, f)) {
         int fi, cnt;
         if (sscanf(line, "FeatureExtract n=%d", &n) == 1) {
             row = 0;
             if (n <= 1) { n = 0; continue; }
+            if (n > 100000) { n = 0; continue; }
             if (g->nutt == cap) {
-                cap = cap ? cap * 2 : 8;
-                g->utt = (ZbUtt *)realloc(g->utt, sizeof(ZbUtt) * cap);
+                void *p; int nc = cap ? cap * 2 : 8;
+                p = realloc(g->utt, sizeof(ZbUtt) * (size_t)nc);
+                if (!p) { free(line); fclose(f); return -1; }
+                g->utt = (ZbUtt *)p; cap = nc;
             }
             u = &g->utt[g->nutt++];
             memset(u, 0, sizeof *u);
@@ -206,9 +242,11 @@ int zb_load_ziraprobe(const char *path, const ZbVoice *v, ZbGolden *g)
         if (n > 1 && u && sscanf(line, " f%d cnt=%d:", &fi, &cnt) == 2 && fi == row && fi < v->nfeat) {
             char *p = strchr(line, ':') + 1;
             int k;
+            if (cnt < 0) break;
             if (!u->ph) {
                 u->nphone = cnt;
-                u->ph = (ZbPhone *)calloc((size_t)cnt, sizeof(ZbPhone));
+                u->ph = cnt ? (ZbPhone *)calloc((size_t)cnt, sizeof(ZbPhone)) : NULL;
+                if (cnt && !u->ph) { free(line); fclose(f); return -1; }
                 for (k = 0; k < cnt; k++) {
                     int j;
                     for (j = 0; j < ZB_NFEAT; j++) u->ph[k].f[j] = ZB_NULL;
@@ -260,10 +298,13 @@ void zb_golden_free(ZbGolden *g)
 
 int zb_write_wav(const char *path, const short *pcm, long n)
 {
-    FILE *f = fopen(path, "wb");
+    FILE *f;
     uint8_t h[44];
-    uint32_t data = (uint32_t)n * 2, x;
+    uint32_t data, x;
     long i;
+    if (n < 0 || (uint64_t)n > UINT32_MAX / 2 || (!pcm && n)) return -1;
+    f = fopen(path, "wb");
+    data = (uint32_t)n * 2;
     if (!f) return -1;
 #define W32(o, v) (x = (v), h[o] = (uint8_t)x, h[o + 1] = (uint8_t)(x >> 8), h[o + 2] = (uint8_t)(x >> 16), h[o + 3] = (uint8_t)(x >> 24))
     memcpy(h, "RIFF", 4); W32(4, 36 + data);

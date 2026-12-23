@@ -17,7 +17,7 @@
 typedef struct mnode {
     uint32_t type;
     uint16_t pos;
-    uint16_t ph[PHN];
+    uint16_t ph[PHN + 1];               /* always 0-terminated, even for a maximum-length pronunciation */
 } mnode;
 
 typedef struct mlist {
@@ -208,7 +208,7 @@ static int keep_pron(const struct zf1_morph *m, const zf_char *word, const uint1
     uint16_t pp[PHN + 2];
     int np = 0, nl = 0, extra, i;
     uint16_t xs[1][4];
-    for (i = 0; ph[i] && np < PHN; i++)
+    for (i = 0; np < PHN && ph[i]; i++)
         if (phfl(m, ph[i]) & 3) pp[np++] = ph[i];
     pp[np] = 0;
     for (i = 0; word[i]; i++)
@@ -251,13 +251,16 @@ static int stem_lookup(const struct zf1_morph *m, const zf_char *w, int n, mlist
         }
         for (j = 0; j < np; j++) {
             mnode *nd;
+            int nph = e->p[i].nph;
             if (!keep_pron(m, stem, e->p[i].ph)) continue;
             nd = ml_push(out);
             if (!nd) { free(e); return -1; }
             nd->type = 0x1000;
             nd->pos = plist[j];
-            memcpy(nd->ph, e->p[i].ph, sizeof(uint16_t) * (size_t)e->p[i].nph);
-            nd->ph[e->p[i].nph] = 0;
+            if (nph < 0) nph = 0;
+            if (nph > PHN) nph = PHN;
+            memcpy(nd->ph, e->p[i].ph, sizeof(uint16_t) * (size_t)nph);
+            nd->ph[nph] = 0;
             kept++;
         }
     }
@@ -327,10 +330,11 @@ static int apply_rules(const struct zf1_morph *m, const int *rules, int nr, mlis
     uint16_t outpos[5];
     int nout = 0, any = 0, i;
     for (i = 0; i < res->n; i++) {
-        uint16_t buf[0x182];
+        uint16_t buf[PHN + 1];
         uint16_t cur[5];
         int ncur = 1, ok = 1, r;
         memcpy(buf, res->v[i].ph, sizeof buf);
+        buf[PHN] = 0;
         buf[0x181] = 0;
         cur[0] = res->v[i].pos;
         for (r = 0; r < nr && ok; r++) {
@@ -372,6 +376,7 @@ static int apply_rules(const struct zf1_morph *m, const int *rules, int nr, mlis
                 if (k < nout) continue;
                 outpos[nout++] = cur[u];
                 nd = ml_push(&out);
+                if (!nd) { ml_free(&out); return -1; }
                 nd->type = 0x4000;
                 nd->pos = cur[u];
                 memcpy(nd->ph, buf, sizeof buf);
@@ -381,11 +386,12 @@ static int apply_rules(const struct zf1_morph *m, const int *rules, int nr, mlis
     }
     if (!any) {
         /* loc!18005c648: first node + all suffix phones, POS = distinct targets of the outermost rule */
-        uint16_t buf[0x182];
+        uint16_t buf[PHN + 1];
         int r, j, last;
         ml_free(&out);
         if (res->n == 0) return NOTFOUND;
         memcpy(buf, res->v[0].ph, sizeof buf);
+        buf[PHN] = 0;
         for (r = 0; r < nr; r++)
             if (u16len(m->sufph[rules[r]]) + u16len(buf) < 0x180) cat(buf, m->sufph[rules[r]]);
         last = rules[nr - 1];
@@ -396,6 +402,7 @@ static int apply_rules(const struct zf1_morph *m, const int *rules, int nr, mlis
                 if (m->to[last][k] == m->to[last][j]) break;
             if (k < j) continue;
             nd = ml_push(&out);
+            if (!nd) { ml_free(&out); return -1; }
             nd->type = 0x4000;
             nd->pos = m->to[last][j];
             memcpy(nd->ph, buf, sizeof buf);

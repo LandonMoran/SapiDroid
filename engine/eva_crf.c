@@ -15,48 +15,108 @@ static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
 /* ------------------------------------------------------------------ CVocabTrie (Loc FUN_18001160c layout,
  * reverse lookup FUN_180005e80 = depth-first rank of the terminal nodes; walk as tools/vocabtrie.py) */
-typedef struct { const uint8_t *b; long T1, T3, T4, NODES, T7, T8, ROOT; } Trie;
-static void trie_init(Trie *t, const uint8_t *b, long off) {
-#define H(k) rd16(b + off + 2 * (k))
-#define U(k) rd32(b + off + 2 * (k))
+typedef struct { const uint8_t *b; long T1, T3, T4, NODES, T7, T8, ROOT; size_t n; int ok; } Trie;
+static int trie_in(const Trie *t, long off, size_t len) {
+    return off >= 0 && (size_t)off <= t->n && len <= t->n - (size_t)off;
+}
+static int tr16(const Trie *t, long off, unsigned *v) {
+    if (!trie_in(t, off, 2)) return 0;
+    *v = rd16(t->b + off); return 1;
+}
+static int tr32(const Trie *t, long off, uint32_t *v) {
+    if (!trie_in(t, off, 4)) return 0;
+    *v = rd32(t->b + off); return 1;
+}
+static void trie_init(Trie *t, const uint8_t *b, long off, size_t n) {
+    unsigned h6, h7, h8, h9, ue, u10, u12, u14;
+    memset(t, 0, sizeof *t);
+    t->b = b; t->n = n; t->ROOT = -1;
+    if (!trie_in(t, off, 0x30)) return;
+    if (!tr16(t, off + 12, &h6) || !tr16(t, off + 14, &h7) || !tr16(t, off + 16, &h8) || !tr16(t, off + 18, &h9)
+        || !tr32(t, off + 0x1c, &ue) || !tr32(t, off + 0x20, &u10) || !tr32(t, off + 0x24, &u12) || !tr32(t, off + 0x28, &u14))
+        return;
     long p = off + 0x30;
-    t->b = b; t->T1 = p;
-    p += 2 * H(6); p += (p & 2); /* T2 */
-    p += 2 * H(7); p += (p & 2); t->T3 = p;
-    p += 2 * H(8); p += (p & 2); t->T4 = p;
-    p += 2 * H(9); p += (p & 2); t->NODES = p;
-    p += 4 * (long)U(0xe);       /* T6 */
-    t->T7 = p + 4 * (long)U(0x10);
-    t->T8 = t->T7 + 4 * (long)U(0x12);
-    t->ROOT = off + (long)U(0x14);
-#undef H
-#undef U
+    t->T1 = p;
+    if (!trie_in(t, p, 2 * (size_t)h6)) return;
+    p += 2L * h6; p += (p & 2);
+    if (!trie_in(t, p, 2 * (size_t)h7)) return;
+    p += 2L * h7; p += (p & 2); t->T3 = p;
+    if (!trie_in(t, p, 2 * (size_t)h8)) return;
+    p += 2L * h8; p += (p & 2); t->T4 = p;
+    if (!trie_in(t, p, 2 * (size_t)h9)) return;
+    p += 2L * h9; p += (p & 2); t->NODES = p;
+    if (!trie_in(t, p, 4 * (size_t)ue)) return;
+    p += 4L * ue;
+    long t7 = p + 4L * u10;
+    if (p > (long)n || t7 < p || !trie_in(t, p, (size_t)(t7 - p))) return;
+    t->T7 = t7;
+    long t8 = t7 + 4L * u12;
+    if (t8 < t7 || !trie_in(t, t7, (size_t)(t8 - t7))) return;
+    t->T8 = t8;
+    long root = off + (long)u14;
+    if (root < 0 || !trie_in(t, root, 1)) return;
+    t->ROOT = root;
+    t->ok = 1;
 }
 static unsigned tdec(const Trie *t, long T, long *pp) {
-    long p = *pp; unsigned v = t->b[p], acc = 0; int i = 0; unsigned th = rd16(t->b + T);
-    while (th <= v) { acc += th; i++; v = ((v - th) * 256 + t->b[p + i]) & 0xFFFF; th = rd16(t->b + T + 2 * i); }
+    if (!t->ok || !pp || !trie_in(t, T, 2)) { if (pp) *pp = (long)(t ? t->n : 0); return 0; }
+    long p = *pp;
+    if (!trie_in(t, p, 1)) { *pp = (long)t->n; return 0; }
+    unsigned v = t->b[p], acc = 0, th;
+    int i = 0;
+    if (!tr16(t, T, &th)) { *pp = (long)t->n; return 0; }
+    while (th <= v) {
+        unsigned next_th;
+        if (i >= 32 || !trie_in(t, p + i + 1, 1) || !tr16(t, T + 2 * (i + 1), &next_th)) {
+            *pp = (long)t->n; return 0;
+        }
+        acc += th; i++;
+        v = ((v - th) * 256 + t->b[p + i]) & 0xFFFF;
+        th = next_th;
+    }
     *pp = p + i + 1;
     return (acc + v) & 0xFFFF;
 }
 /* node: char, flags, and (flag 4) the number of words below it (the skip count of the reverse lookup
  * FUN_180005e80) */
 static void tnode(const Trie *t, long *pp, unsigned *c, unsigned *f, unsigned *val) {
-    unsigned idx = tdec(t, t->T1, pp);
-    *c = rd16(t->b + t->NODES + 4 * idx); *f = rd16(t->b + t->NODES + 4 * idx + 2);
-    *val = 0;
+    *c = *f = *val = 0;
+    if (!t->ok || !pp || !trie_in(t, *pp, 1)) return;
+    long p = *pp;
+    unsigned idx = tdec(t, t->T1, &p);
+    *pp = p;
+    long noff = t->NODES + 4L * idx;
+    if (!trie_in(t, noff, 4)) { *pp = (long)t->n; return; }
+    *c = rd16(t->b + noff); *f = rd16(t->b + noff + 2);
     if (*f & 4) {
+        if (!trie_in(t, *pp, 1)) { *pp = (long)t->n; return; }
         const uint8_t *q = t->b + *pp; unsigned b0 = q[0];
-        if (b0 >= 0xc0) { *val = (((unsigned)q[1] & 0x7f) | ((b0 & 0x3f) << 7)) << 8 | q[2]; *pp += 3; }
-        else if (b0 >= 0x80) { *val = (b0 & 0x7f) << 8 | q[1]; *pp += 2; }
-        else { *val = b0; *pp += 1; }
+        if (b0 >= 0xc0) {
+            if (!trie_in(t, *pp, 3)) { *pp = (long)t->n; return; }
+            *val = (((unsigned)q[1] & 0x7f) | ((b0 & 0x3f) << 7)) << 8 | q[2]; *pp += 3;
+        } else if (b0 >= 0x80) {
+            if (!trie_in(t, *pp, 2)) { *pp = (long)t->n; return; }
+            *val = (b0 & 0x7f) << 8 | q[1]; *pp += 2;
+        } else { *val = b0; *pp += 1; }
     }
 }
 static long tchild(const Trie *t, unsigned f, long p12, long f0) {
-    unsigned k = f & 0x1c0;
-    if (k == 0) return f0;
-    if (k == 0x40) return p12;
-    if (k == 0x80) { long q = p12; unsigned idx = tdec(t, t->T3, &q); return t->ROOT + (long)rd32(t->b + t->T7 + 4 * idx); }
-    if (k == 0x100) return t->ROOT + ((long)t->b[p12] << 16 | (long)t->b[p12 + 1] << 8 | t->b[p12 + 2]);
+    unsigned k = f & 0x1c0, idx;
+    uint32_t off;
+    if (!t->ok) return -1;
+    if (k == 0) return f0 >= 0 && trie_in(t, f0, 1) ? f0 : -1;
+    if (k == 0x40) return p12 >= 0 && trie_in(t, p12, 1) ? p12 : -1;
+    if (k == 0x80) {
+        long q = p12; idx = tdec(t, t->T3, &q);
+        if (!tr32(t, t->T7 + 4L * idx, &off)) return -1;
+        long r = t->ROOT + (long)off;
+        return trie_in(t, r, 1) ? r : -1;
+    }
+    if (k == 0x100) {
+        if (!trie_in(t, p12, 3)) return -1;
+        long r = t->ROOT + ((long)t->b[p12] << 16 | (long)t->b[p12 + 1] << 8 | t->b[p12 + 2]);
+        return trie_in(t, r, 1) ? r : -1;
+    }
     return -1;
 }
 static char *cv_strdup(const char *a) { size_t n = strlen(a) + 1; char *r = malloc(n); if (r) memcpy(r, a, n); return r; }
@@ -69,15 +129,20 @@ static int put_utf8(char *o, unsigned c) {
 typedef int (*sib_fn)(void *ctx, unsigned c, unsigned f, unsigned val, long child);
 static int tsiblings(const Trie *t, long base, sib_fn fn, void *ctx) {
     unsigned c, f, val; long p = base, p12, p11, f0 = -1, q;
-    if (base < 0) return 0;
+    uint32_t off;
+    if (!t->ok || base < 0 || !trie_in(t, base, 1)) return 0;
     tnode(t, &p, &c, &f, &val);
     p12 = p;
     unsigned k = f & 0x1d0;
-    if (k == 0x10) { q = p; unsigned idx = tdec(t, t->T4, &q); f0 = q + (long)rd32(t->b + t->T8 + 4 * idx); p = q; }
-    else if (k == 0x90) { q = p; tdec(t, t->T3, &q); p = q; }
+    if (k == 0x10) {
+        q = p; unsigned idx = tdec(t, t->T4, &q);
+        if (!tr32(t, t->T8 + 4L * idx, &off)) return 0;
+        f0 = q + (long)off; p = q;
+    } else if (k == 0x90) { q = p; tdec(t, t->T3, &q); p = q; }
     else if (k == 0x110) p += 3;
+    if (!trie_in(t, p, 1)) return 0;
     p11 = p;
-    for (;;) {
+    for (int guard = 0; guard < 100000; guard++) {
         int r = fn(ctx, c, f, val, tchild(t, f, p12, f0));
         if (r) return r;
         if (f & 2) { if (!(f & 0x200)) return 0; f0 = -1; }
@@ -85,12 +150,17 @@ static int tsiblings(const Trie *t, long base, sib_fn fn, void *ctx) {
         p12 = p11;
         long p4 = f0;
         k = f & 0x1d0;
-        if (k == 0x10) { q = p12; unsigned idx = tdec(t, t->T4, &q); if (f0 < 0) f0 = q; p11 = q; p4 = f0 + (long)rd32(t->b + t->T8 + 4 * idx); }
-        else if (k == 0x50) p4 = p12;
+        if (k == 0x10) {
+            q = p12; unsigned idx = tdec(t, t->T4, &q); if (f0 < 0) f0 = q; p11 = q;
+            if (!tr32(t, t->T8 + 4L * idx, &off)) return 0;
+            p4 = f0 + (long)off;
+        } else if (k == 0x50) p4 = p12;
         else if (k == 0x90) { q = p12; tdec(t, t->T3, &q); p11 = q; }
         else if (k == 0x110) p11 = p12 + 3;
+        if (!trie_in(t, p11, 1)) return 0;
         f0 = p4;
     }
+    return 0;
 }
 
 /* string -> feature id = depth-first rank of its terminal node (a node's own word before the words below it) */
@@ -150,8 +220,12 @@ struct EvaCrf {
 };
 
 static char *wdup(const uint8_t *p, const uint8_t *end) {
-    size_t n = 0; while (p + 2 * n + 1 < end && rd16(p + 2 * n)) n++;
+    if (!p || !end || p >= end) return NULL;
+    size_t avail = (size_t)(end - p) / 2, n = 0;
+    while (n < avail && rd16(p + 2 * n)) n++;
+    if (n > ((size_t)-1 - 1) / 3) return NULL;
     char *s = malloc(3 * n + 1); int o = 0;
+    if (!s) return NULL;
     for (size_t i = 0; i < n; i++) o += put_utf8(s + o, rd16(p + 2 * i));
     s[o] = 0;
     return s;
@@ -172,13 +246,47 @@ EvaCrf *eva_crf_load(const char *path, char *err, int errlen) {
     uint32_t triesz = rd32(d + p + 16), wsz = rd32(d + p + 20), xsz = rd32(d + p + 24);
     memcpy(&m->costf, d + p + 28, 4);
     p += 32;
-    if ((long)stroff + (long)strsize > m->size || m->nlabel < 1 || m->nlabel > 64 || m->ntempl < 1 || m->ntempl > 256) { eva_crf_free(m); snprintf(err, errlen, "bad CRF header"); return NULL; }
+    if ((size_t)stroff > (size_t)m->size || (size_t)strsize > (size_t)m->size - (size_t)stroff
+        || m->nlabel < 1 || m->nlabel > 64 || m->ntempl < 1 || m->ntempl > 256
+        || (size_t)p > (size_t)m->size || (size_t)(m->nlabel + m->ntempl) * 4 > (size_t)m->size - (size_t)p) {
+        eva_crf_free(m); snprintf(err, errlen, "bad CRF header"); return NULL;
+    }
     m->label = calloc((size_t)m->nlabel, sizeof(char *));
     m->templ = calloc((size_t)m->ntempl, sizeof(char *));
-    for (int i = 0; i < m->nlabel; i++, p += 4) m->label[i] = wdup(d + stroff + rd32(d + p), end);
-    for (int i = 0; i < m->ntempl; i++, p += 4) m->templ[i] = wdup(d + stroff + rd32(d + p), end);
-    trie_init(&m->trie, d, p);
-    m->nfeat = (int)(wsz / 4 / (uint32_t)m->nlabel);
+    if (!m->label || !m->templ) { eva_crf_free(m); snprintf(err, errlen, "out of memory"); return NULL; }
+    for (int i = 0; i < m->nlabel; i++, p += 4) {
+        uint32_t o = rd32(d + p);
+        if (o >= strsize || (size_t)stroff + o >= (size_t)m->size) { eva_crf_free(m); snprintf(err, errlen, "bad CRF label offset"); return NULL; }
+        m->label[i] = wdup(d + stroff + o, end);
+        if (!m->label[i]) { eva_crf_free(m); snprintf(err, errlen, "out of memory"); return NULL; }
+    }
+    for (int i = 0; i < m->ntempl; i++, p += 4) {
+        uint32_t o = rd32(d + p);
+        if (o >= strsize || (size_t)stroff + o >= (size_t)m->size) { eva_crf_free(m); snprintf(err, errlen, "bad CRF template offset"); return NULL; }
+        m->templ[i] = wdup(d + stroff + o, end);
+        if (!m->templ[i]) { eva_crf_free(m); snprintf(err, errlen, "out of memory"); return NULL; }
+    }
+    if (m->nlabel <= 0 || (uint32_t)wsz % (4u * (uint32_t)m->nlabel)) {
+        eva_crf_free(m); snprintf(err, errlen, "bad CRF weight size"); return NULL;
+    }
+    m->nfeat = (int)((uint32_t)wsz / 4u / (uint32_t)m->nlabel);
+    {
+        size_t trie_off = (size_t)p, woff, xoff;
+        if ((size_t)triesz > (size_t)m->size - trie_off) { eva_crf_free(m); snprintf(err, errlen, "bad CRF trie size"); return NULL; }
+        woff = trie_off + (size_t)triesz;
+        if ((size_t)wsz > (size_t)m->size - woff) { eva_crf_free(m); snprintf(err, errlen, "bad CRF weight offset"); return NULL; }
+        xoff = woff + (size_t)wsz;
+        if ((size_t)xsz > (size_t)m->size - xoff) { eva_crf_free(m); snprintf(err, errlen, "bad CRF transition size"); return NULL; }
+        if ((size_t)wsz != 4u * (size_t)m->nfeat * (size_t)m->nlabel || (size_t)xsz != 4u * (size_t)m->nlabel * (size_t)m->nlabel
+            || (uint32_t)(m->nlabel * m->nlabel) > 4096) {
+            eva_crf_free(m); snprintf(err, errlen, "%s: weight/transition size mismatch", path); return NULL;
+        }
+        m->w = (const float *)(d + woff);
+        m->x = (const float *)(d + xoff);
+        trie_init(&m->trie, d, (long)trie_off, (size_t)m->size);
+        if (!m->trie.ok) { eva_crf_free(m); snprintf(err, errlen, "bad CRF trie"); return NULL; }
+        p = (long)xoff + (long)xsz;
+    }
     m->acl_boundary = !memcmp(d, "ACL", 3);
     /* RegularText suffix classes: the "U01:-xxx" entries (the only feature strings starting that way) */
     {
@@ -189,18 +297,14 @@ EvaCrf *eva_crf_load(const char *path, char *err, int errlen) {
         for (size_t i = 0; i < sizeof SUF / sizeof *SUF; i++) {
             char key[32]; snprintf(key, sizeof key, "U01:-%s", SUF[i]);
             if (eva_crf_lookup(m, key) >= 0) {
-                m->suf = realloc(m->suf, sizeof(char *) * (size_t)(m->nsuf + 1));
-                m->suf[m->nsuf++] = cv_strdup(SUF[i]);
+                char **ns = realloc(m->suf, sizeof(char *) * (size_t)(m->nsuf + 1));
+                if (!ns) { eva_crf_free(m); snprintf(err, errlen, "out of memory"); return NULL; }
+                m->suf = ns;
+                m->suf[m->nsuf] = cv_strdup(SUF[i]);
+                if (!m->suf[m->nsuf]) { eva_crf_free(m); snprintf(err, errlen, "out of memory"); return NULL; }
+                m->nsuf++;
             }
         }
-    }
-    p += triesz;
-    m->w = (const float *)(d + p); p += wsz;
-    m->x = (const float *)(d + p); p += xsz;
-    if ((long)wsz != 4L * m->nfeat * m->nlabel || (long)xsz != 4L * m->nlabel * m->nlabel || p > m->size
-        || (uint32_t)(m->nlabel * m->nlabel) > 4096) {
-        snprintf(err, errlen, "%s: %d features x %d labels does not match weight size %u", path, m->nfeat, m->nlabel, wsz);
-        eva_crf_free(m); return NULL;
     }
     return m;
 }
@@ -220,6 +324,7 @@ const char *eva_crf_template(const EvaCrf *m, int i) { return m->templ[i]; }
 int eva_crf_nfeatures(const EvaCrf *m) { return m->nfeat; }
 int eva_crf_lookup(const EvaCrf *m, const char *s) {
     uint16_t w[1024]; int n = 0;
+    if (!m || !s) return -1;
     const unsigned char *u = (const unsigned char *)s;
     while (*u && n < 1023) {   /* UTF-8 -> UTF-16 (feature strings are ASCII apart from rare word text) */
         unsigned c = *u++;
@@ -234,6 +339,7 @@ int eva_crf_lookup(const EvaCrf *m, const char *s) {
 long eva_crf_selfcheck(const EvaCrf *m, long *count) {
     Dump *D = calloc(1, sizeof *D);
     long bad;
+    if (!D) { if (count) *count = 0; return -1; }
     D->t = &m->trie;
     tdump(D, m->trie.ROOT, 0);
     *count = D->count; bad = D->bad;
@@ -248,6 +354,7 @@ void eva_crf_decode(const EvaCrf *m, const int *feats, int T, int *labels) {
     if (T <= 0) return;
     float *node = calloc((size_t)T * L, sizeof(float)), *best = calloc((size_t)T * L, sizeof(float));
     int *bp = calloc((size_t)T * L, sizeof(int));
+    if (!node || !best || !bp) { free(node); free(best); free(bp); return; }
     for (int t = 0; t < T; t++)
         for (int y = 0; y < L; y++) {
             float s = 0.0f;
@@ -491,21 +598,30 @@ static void eval_attr(const Seq *q, int wi, const char *path, char *out, int cap
     snprintf(out, cap, "%s", val);
 }
 
+static int key_append(char *dst, size_t cap, size_t *len, const char *src) {
+    size_t n = strlen(src);
+    if (*len >= cap || n >= cap - *len) return -1;
+    memcpy(dst + *len, src, n); *len += n; dst[*len] = 0;
+    return 0;
+}
 static int *build_feats(const EvaCrf *m, const Seq *q) {
     int K = m->ntempl;
     int *f = malloc(sizeof(int) * (size_t)(q->ntok ? q->ntok : 1) * (size_t)K);
     char key[4096], part[1024];
+    if (!f) return NULL;
     for (int t = 0; t < q->ntok; t++)
         for (int k = 0; k < K; k++) {
             const char *tp = m->templ[k];
             f[t * K + k] = -1;
-            if (tp[0] != 'U') continue;                  /* "B" = the transition matrix */
+            if (!tp || tp[0] != 'U') continue;          /* "B" = the transition matrix */
             const char *colon = strchr(tp, ':');
             if (!colon) continue;
             int n = (int)(colon - tp) + 1;
+            if (n <= 0 || n >= (int)sizeof key) continue;
             memcpy(key, tp, (size_t)n); key[n] = 0;
+            size_t klen = (size_t)n;
             /* split the attribute list on '/' outside parentheses and quotes */
-            const char *a = colon + 1; int depth = 0, inq = 0, pl = 0, empty = 0, first = 1;
+            const char *a = colon + 1; int depth = 0, inq = 0, pl = 0, empty = 0, first = 1, bad = 0;
             char attr[1024];
             for (;; a++) {
                 if (*a == '"') inq = !inq;
@@ -515,15 +631,15 @@ static int *build_feats(const EvaCrf *m, const Seq *q) {
                     attr[pl] = 0;
                     eval_attr(q, q->tok[t], attr, part, sizeof part);
                     if (!part[0]) empty = 1;
-                    if (!first) strcat(key, "/");
-                    strncat(key, part, sizeof key - strlen(key) - 1);
+                    if (!first && key_append(key, sizeof key, &klen, "/")) bad = 1;
+                    if (key_append(key, sizeof key, &klen, part)) bad = 1;
                     first = 0; pl = 0;
                     if (!*a) break;
                     continue;
                 }
                 if (pl < 1023) attr[pl++] = *a;
             }
-            if (!empty) f[t * K + k] = eva_crf_lookup(m, key);
+            if (!empty && !bad) f[t * K + k] = eva_crf_lookup(m, key);
         }
     return f;
 }
@@ -532,6 +648,7 @@ static void seq_init(Seq *q, const Z2Sent *s) {
     q->s = s; q->ntok = 0;
     q->tok = malloc(sizeof(int) * (size_t)(s->nw + 1));
     q->tokof = malloc(sizeof(int) * (size_t)(s->nw + 1));
+    if (!q->tok || !q->tokof) { free(q->tok); free(q->tokof); q->tok = NULL; q->tokof = NULL; return; }
     for (int i = 0; i < s->nw; i++) { q->tokof[i] = -1; if (is_tok(&s->w[i])) { q->tokof[i] = q->ntok; q->tok[q->ntok++] = i; } }
 }
 static void seq_free(Seq *q) { free(q->tok); free(q->tokof); }
@@ -582,8 +699,9 @@ void eva_prosody_hook(void *ctx, void *z2, int stage) {
                        * sees a phrase tone below 1000); the site that sets it is not traced */
         for (int i = 0; i < s->nw; i++) if (z2_is_rw(&s->w[i]) && s->w[i].bi > 2 && s->w[i].tone == 0 && !s->w[i].tone_lock) s->w[i].tone = 1000;
     Seq q; seq_init(&q, s); q.m = m;
-    if (!q.ntok) { seq_free(&q); return; }
+    if (!q.tok || !q.tokof || !q.ntok) { seq_free(&q); return; }
     int *feats = build_feats(m, &q), *lab = malloc(sizeof(int) * (size_t)q.ntok);
+    if (!feats || !lab) { free(feats); free(lab); seq_free(&q); return; }
     eva_crf_decode(m, feats, q.ntok, lab);
     char nm[256];
     for (int t = 0; t < q.ntok; t++) {
