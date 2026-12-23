@@ -81,6 +81,82 @@ static void check_exp_simd(const float *L0, int adjust, float mn2)
     }
 }
 
+
+/* Scalar reference for synth16 / fir16 (the original scalar loops). */
+static void ref_synth16(float *y, const float *x, const float *a, float *mem, int n)
+{
+    int i, j, l, k;
+    const double A = a[0], B = a[1], C = a[2];
+    for (i = 0; i < 16; i++) y[-1 - i] = mem[i];
+    for (j = 0; j < n; j += 4) {
+        float s[4];
+        double ym1 = y[j - 1], ym2 = y[j - 2], ym3 = y[j - 3];
+        double T1, U, V, Y0, W1, W2, Y1, Y2, X;
+        for (l = 0; l < 4; l++) {
+            float acc = x[j + l];
+            for (k = 16; k >= 4; k--) acc = acc - y[j + l - k] * a[k - 1];
+            s[l] = acc;
+        }
+        T1 = ym2 * C + ym1 * B;
+        U = ym3 * C + ym2 * B;
+        V = U + ym1 * A;
+        Y0 = (double)s[0] - V;
+        W1 = (double)s[1] - T1;
+        W2 = (double)s[2] - ym1 * C;
+        y[j] = (float)Y0;
+        Y1 = W1 - Y0 * A;
+        y[j + 1] = (float)Y1;
+        W2 = W2 - (double)y[j] * B;
+        Y2 = W2 - Y1 * A;
+        y[j + 2] = (float)Y2;
+        X = (double)s[3] - Y2 * A;
+        X = X - (double)y[j + 1] * B;
+        X = X - (double)y[j] * C;
+        y[j + 3] = (float)X;
+    }
+    for (i = 0; i < 16; i++) mem[i] = y[n - 1 - i];
+}
+
+static void ref_fir16(float *out, const float *in, const float *h, float *mem, int n)
+{
+    float t[16 + WV_FRAME];
+    int i, j, k;
+    for (i = 0; i < 16; i++) t[i] = mem[15 - i];
+    memcpy(t + 16, in, sizeof(float) * (size_t)n);
+    for (j = 0; j < n; j += 4) {
+        float a0 = t[16 + j], a1 = t[17 + j], a2 = t[18 + j], a3 = t[19 + j];
+        for (k = 15; k >= 0; k--) {
+            float hk = h[k];
+            a0 = a0 + t[15 + j - k] * hk;
+            a1 = a1 + t[16 + j - k] * hk;
+            a2 = a2 + t[17 + j - k] * hk;
+            a3 = a3 + t[18 + j - k] * hk;
+        }
+        out[j] = a0; out[j + 1] = a1; out[j + 2] = a2; out[j + 3] = a3;
+    }
+    for (i = 0; i < 16; i++) mem[i] = t[16 + n - 1 - i];
+}
+
+static void check_synth_fir(void)
+{
+    for (int it = 0; it < 300; it++) {
+        int n = WV_FRAME, i;
+        float a[16], h[16], in[WV_FRAME], y1[16 + WV_FRAME + 16], y2[16 + WV_FRAME + 16];
+        float o1[WV_FRAME], o2[WV_FRAME], m1[16], m2[16];
+        for (i = 0; i < 16; i++) { a[i] = rndf() * 0.05f - 0.02f; h[i] = rndf() * 0.25f - 0.125f; m1[i] = m2[i] = rndf() - 1.0f; }
+        for (i = 0; i < WV_FRAME; i++) in[i] = (rndf() - 1.0f) * 1000.0f;
+        for (i = 0; i < 16; i++) { y1[i] = y2[i] = m1[i]; }
+        ref_synth16(y1 + 16, in, a, m1, n);
+        synth16(y2 + 16, in, a, m2, n);
+        for (i = 0; i < n; i++) if (!samef(y1[16 + i], y2[16 + i])) { fprintf(stderr, "synth16 mismatch it=%d i=%d\n", it, i); abort(); }
+        for (i = 0; i < 16; i++) if (!samef(m1[i], m2[i])) { fprintf(stderr, "synth16 mem mismatch\n"); abort(); }
+        ref_fir16(o1, in, h, m1, n);
+        fir16(o2, in, h, m2, n);
+        for (i = 0; i < n; i++) if (!samef(o1[i], o2[i])) { fprintf(stderr, "fir16 mismatch it=%d i=%d\n", it, i); abort(); }
+        for (i = 0; i < 16; i++) if (!samef(m1[i], m2[i])) { fprintf(stderr, "fir16 mem mismatch\n"); abort(); }
+    }
+}
+
 int main(void)
 {
     float B[130], L[65], lsp[16], c1[8], c2[8], buf[80];
@@ -134,5 +210,6 @@ int main(void)
         }
         check_exp_simd(L, it & 1, 0.75f);
     }
+    check_synth_fir();
     return 0;
 }

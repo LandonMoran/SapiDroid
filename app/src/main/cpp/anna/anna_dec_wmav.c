@@ -1131,13 +1131,29 @@ static void synth16(float *y, const float *x, const float *a, float *mem, int n)
         float s[4];
         double ym1 = y[j - 1], ym2 = y[j - 2], ym3 = y[j - 3];
         double T1, U, V, Y0, W1, W2, Y1, Y2, X;
-        /* Tried merging the four independent accumulators into one four-lane pass over k: same
-         * values, but the strided y[j + l - k] loads made it ~7% slower, so the four passes stay. */
+        /* Four independent outputs: one vector lane per output, k = 16..4 in the same order in every
+         * lane.  Each lane executes the same multiply and subtract, without contraction. */
+#if defined(__SSE2__) && defined(ANNA_AVX2)
+        {
+            __m128 acc = _mm_loadu_ps(x + j);
+            for (k = 16; k >= 4; k--)
+                acc = _mm_sub_ps(acc, _mm_mul_ps(_mm_loadu_ps(y + j - k), _mm_set1_ps(a[k - 1])));
+            _mm_storeu_ps(s, acc);
+        }
+#elif defined(ANNA_NEON)
+        {
+            float32x4_t acc = vld1q_f32(x + j);
+            for (k = 16; k >= 4; k--)
+                acc = vsubq_f32(acc, vmulq_f32(vld1q_f32(y + j - k), vdupq_n_f32(a[k - 1])));
+            vst1q_f32(s, acc);
+        }
+#else
         for (l = 0; l < 4; l++) {
             float acc = x[j + l];
             for (k = 16; k >= 4; k--) acc = acc - y[j + l - k] * a[k - 1];
             s[l] = acc;
         }
+#endif
         T1 = ym2 * C + ym1 * B;
         U = ym3 * C + ym2 * B;
         V = U + ym1 * A;
@@ -1167,18 +1183,36 @@ static void fir16(float *out, const float *in, const float *h, float *mem, int n
     memcpy(t + 16, in, sizeof(float) * (size_t)n);
     for (j = 0; j + 3 < n; j += 4) {
         /* Four outputs at once: each accumulator still walks k = 15..0 in order. */
-        float a0 = t[16 + j], a1 = t[17 + j], a2 = t[18 + j], a3 = t[19 + j];
-        for (k = 15; k >= 0; k--) {
-            float hk = h[k];
-            a0 = a0 + t[15 + j - k] * hk;
-            a1 = a1 + t[16 + j - k] * hk;
-            a2 = a2 + t[17 + j - k] * hk;
-            a3 = a3 + t[18 + j - k] * hk;
+#if defined(__SSE2__) && defined(ANNA_AVX2)
+        {
+            __m128 acc = _mm_loadu_ps(t + 16 + j);
+            for (k = 15; k >= 0; k--)
+                acc = _mm_add_ps(acc, _mm_mul_ps(_mm_loadu_ps(t + 15 + j - k), _mm_set1_ps(h[k])));
+            _mm_storeu_ps(out + j, acc);
         }
-        out[j] = a0;
-        out[j + 1] = a1;
-        out[j + 2] = a2;
-        out[j + 3] = a3;
+#elif defined(ANNA_NEON)
+        {
+            float32x4_t acc = vld1q_f32(t + 16 + j);
+            for (k = 15; k >= 0; k--)
+                acc = vaddq_f32(acc, vmulq_f32(vld1q_f32(t + 15 + j - k), vdupq_n_f32(h[k])));
+            vst1q_f32(out + j, acc);
+        }
+#else
+        {
+            float a0 = t[16 + j], a1 = t[17 + j], a2 = t[18 + j], a3 = t[19 + j];
+            for (k = 15; k >= 0; k--) {
+                float hk = h[k];
+                a0 = a0 + t[15 + j - k] * hk;
+                a1 = a1 + t[16 + j - k] * hk;
+                a2 = a2 + t[17 + j - k] * hk;
+                a3 = a3 + t[18 + j - k] * hk;
+            }
+            out[j] = a0;
+            out[j + 1] = a1;
+            out[j + 2] = a2;
+            out[j + 3] = a3;
+        }
+#endif
     }
     for (; j < n; j++) {
         float acc = t[16 + j];

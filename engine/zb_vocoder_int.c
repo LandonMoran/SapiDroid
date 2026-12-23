@@ -101,6 +101,48 @@ static void isharpen(const ZbConfig *c, int32_t *x, int p)
     }
 }
 
+/* Noise term of one excitation frame: (g * noise[k]) / 2^shift (+ 2 * o[k]).
+ * Division is signed and truncates toward zero, so the bias added before the arithmetic shift is exact
+ * (the product fits int32); lanes are independent and the arithmetic matches the scalar loop bit for bit. */
+static void iexc_noise_add(int32_t *o, const short *noise, int n, int g, int sh, int add2)
+{
+    int k = 0;
+#if defined(ZBI_HAVE_AVX2)
+    {
+        const __m128i zero = _mm_setzero_si128();
+        const __m128i gv = _mm_set1_epi32(g);
+        const __m128i biasv = _mm_set1_epi32((1 << sh) - 1);
+        const __m128i cnt31 = _mm_cvtsi32_si128(31);
+        const __m128i cnt = _mm_cvtsi32_si128(sh);
+        for (; k + 3 < n; k += 4) {
+            __m128i n4 = _mm_loadl_epi64((const __m128i *)(noise + k));
+            __m128i prod = _mm_madd_epi16(_mm_unpacklo_epi16(n4, zero), gv);
+            __m128i b = _mm_and_si128(_mm_sra_epi32(prod, cnt31), biasv);
+            __m128i q = _mm_sra_epi32(_mm_add_epi32(prod, b), cnt);
+            if (add2) q = _mm_add_epi32(q, _mm_slli_epi32(_mm_loadu_si128((const __m128i *)(o + k)), 1));
+            _mm_storeu_si128((__m128i *)(o + k), q);
+        }
+    }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+    {
+        const int32x4_t gv = vdupq_n_s32(g);
+        const int32x4_t biasv = vdupq_n_s32((1 << sh) - 1);
+        const int32x4_t shv = vdupq_n_s32(-sh);
+        for (; k + 3 < n; k += 4) {
+            int32x4_t prod = vmulq_s32(vmovl_s16(vld1_s16(noise + k)), gv);
+            int32x4_t b = vandq_s32(vshrq_n_s32(prod, 31), biasv);
+            int32x4_t q = vshlq_s32(vaddq_s32(prod, b), shv);
+            if (add2) q = vaddq_s32(q, vshlq_n_s32(vld1q_s32(o + k), 1));
+            vst1q_s32(o + k, q);
+        }
+    }
+#endif
+    for (; k < n; k++) {
+        int32_t v = (g * (int32_t)noise[k]) / (1 << sh);
+        o[k] = add2 ? v + o[k] * 2 : v;
+    }
+}
+
 /* FUN_18010e0d4 without MBE: pulses (int Hz), Q13 voiced FIR with 41-mark history, Q13/Q14 noise -> Q14 excitation */
 static void iexcitation(ZbVoice *v, const int32_t *f0, int nfr, int n, int shift, int32_t *out)
 {
@@ -156,9 +198,9 @@ static void iexcitation(ZbVoice *v, const int32_t *f0, int nfr, int n, int shift
         int r = zb_rand(v), off = shift + r % (1024 - 2 * shift);
         int32_t *o = out + i * shift;
         if ((float)f0[i] <= 3.0f)
-            for (k = 0; k < shift; k++) o[k] = (g * v->noise_i[off + k]) / 0x2000;
+            iexc_noise_add(o, v->noise_i + off, shift, g, 13, 0);
         else
-            for (k = 0; k < shift; k++) o[k] = (g * v->noise_uv_i[off + k]) / 0x4000 + o[k] * 2;
+            iexc_noise_add(o, v->noise_uv_i + off, shift, g, 14, 1);
     }
     free(mark);
 }

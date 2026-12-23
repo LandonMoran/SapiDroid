@@ -15,6 +15,10 @@
 #include <immintrin.h>
 #define ZB_HAVE_AVX2 1
 #endif
+#if defined(__SSE2__) && (defined(__x86_64__) || defined(__i386__))
+#include <emmintrin.h>
+#define ZB_SSE2 1
+#endif
 
 static const double ZB_PI = 3.141592653589793;
 
@@ -267,10 +271,45 @@ static void excitation(ZbVoice *v, ZbExcState *st, const float *f0, int nfr, int
     for (i = 0; i < nfr && (i + 1) * shift <= n; i++) {
         int r = zb_rand(v), off = shift + r % (1024 - 2 * shift);
         float *o = out + i * shift;
-        if (f0[i] > 3.0f)
+        if (f0[i] > 3.0f) {
+#if defined(ZB_SSE2)
+            int kk = 0;
+            const __m128 gv = _mm_set1_ps(g);
+            for (; kk + 3 < shift; kk += 4) {
+                __m128 nv = _mm_loadu_ps(v->noise_uv + off + kk);
+                __m128 ov = _mm_loadu_ps(o + kk);
+                _mm_storeu_ps(o + kk, _mm_add_ps(_mm_mul_ps(nv, gv), ov));
+            }
+            for (; kk < shift; kk++) o[kk] = v->noise_uv[off + kk] * g + o[kk];
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+            int kk = 0;
+            const float32x4_t gv = vdupq_n_f32(g);
+            for (; kk + 3 < shift; kk += 4) {
+                float32x4_t nv = vld1q_f32(v->noise_uv + off + kk);
+                float32x4_t ov = vld1q_f32(o + kk);
+                vst1q_f32(o + kk, vaddq_f32(vmulq_f32(nv, gv), ov));
+            }
+            for (; kk < shift; kk++) o[kk] = v->noise_uv[off + kk] * g + o[kk];
+#else
             for (k = 0; k < shift; k++) o[k] = v->noise_uv[off + k] * g + o[k];
-        else
+#endif
+        } else {
+#if defined(ZB_SSE2)
+            int kk = 0;
+            const __m128 gv = _mm_set1_ps(g);
+            for (; kk + 3 < shift; kk += 4)
+                _mm_storeu_ps(o + kk, _mm_mul_ps(gv, _mm_loadu_ps(v->noise + off + kk)));
+            for (; kk < shift; kk++) o[kk] = g * v->noise[off + kk];
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+            int kk = 0;
+            const float32x4_t gv = vdupq_n_f32(g);
+            for (; kk + 3 < shift; kk += 4)
+                vst1q_f32(o + kk, vmulq_f32(gv, vld1q_f32(v->noise + off + kk)));
+            for (; kk < shift; kk++) o[kk] = g * v->noise[off + kk];
+#else
             for (k = 0; k < shift; k++) o[k] = g * v->noise[off + k];
+#endif
+        }
     }
     free(mark);
 }
@@ -725,6 +764,64 @@ static void excitation_mbe(ZbVoice *v, ZbExcState *st, const float *f0, const fl
                 /* Keep the per-sample k order; the k loop outside lets the independent sample sums overlap. */
                 double acc[shift];
                 for (m = 0; m < shift; m++) acc[m] = 0.0;
+#if defined(ZB_SSE2)
+                for (m = 0; m + 1 < shift; m += 2) {
+                    __m128d av = _mm_setzero_pd();
+                    for (k = 0; k < 41; k++) {
+                        __m128 xf = _mm_castsi128_ps(_mm_loadl_epi64((const __m128i *)(x + m + 40 - k)));
+                        __m128 pf = _mm_mul_ps(xf, _mm_set1_ps(hu[k]));
+                        av = _mm_add_pd(av, _mm_cvtps_pd(pf));
+                    }
+                    acc[m] = _mm_cvtsd_f64(av);
+                    acc[m + 1] = _mm_cvtsd_f64(_mm_unpackhi_pd(av, av));
+                }
+                for (; m < shift; m++) {
+                    for (k = 0; k < 41; k++) {
+                        float prod = x[m + 40 - k] * hu[k];
+                        acc[m] = acc[m] + (double)prod;
+                    }
+                }
+                {
+                    int mm = 0;
+                    const __m128 gv = _mm_set1_ps(g);
+                    for (; mm + 1 < shift; mm += 2) {
+                        __m128d av = _mm_loadu_pd(acc + mm);
+                        __m128 f = _mm_cvtpd_ps(av);
+                        __m128 ov = _mm_castsi128_ps(_mm_loadl_epi64((const __m128i *)(o + mm)));
+                        __m128 r = _mm_add_ps(_mm_mul_ps(gv, f), ov);
+                        _mm_storel_epi64((__m128i *)(o + mm), _mm_castps_si128(r));
+                    }
+                    for (; mm < shift; mm++) o[mm] = g * (float)acc[mm] + o[mm];
+                }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+                for (m = 0; m + 1 < shift; m += 2) {
+                    float64x2_t av = vdupq_n_f64(0.0);
+                    for (k = 0; k < 41; k++) {
+                        float32x2_t xf = vld1_f32(x + m + 40 - k);
+                        float32x2_t pf = vmul_f32(xf, vdup_n_f32(hu[k]));
+                        av = vaddq_f64(av, vcvt_f64_f32(pf));
+                    }
+                    acc[m] = vgetq_lane_f64(av, 0);
+                    acc[m + 1] = vgetq_lane_f64(av, 1);
+                }
+                for (; m < shift; m++) {
+                    for (k = 0; k < 41; k++) {
+                        float prod = x[m + 40 - k] * hu[k];
+                        acc[m] = acc[m] + (double)prod;
+                    }
+                }
+                {
+                    int mm = 0;
+                    const float32x2_t gv = vdup_n_f32(g);
+                    for (; mm + 1 < shift; mm += 2) {
+                        float64x2_t av = vld1q_f64(acc + mm);
+                        float32x2_t f = vcvt_f32_f64(av);
+                        float32x2_t ov = vld1_f32(o + mm);
+                        vst1_f32(o + mm, vadd_f32(vmul_f32(gv, f), ov));
+                    }
+                    for (; mm < shift; mm++) o[mm] = g * (float)acc[mm] + o[mm];
+                }
+#else
                 for (k = 0; k < 41; k++) {
                     float hk = hu[k];
                     for (m = 0; m < shift; m++) {
@@ -733,9 +830,28 @@ static void excitation_mbe(ZbVoice *v, ZbExcState *st, const float *f0, const fl
                     }
                 }
                 for (m = 0; m < shift; m++) o[m] = g * (float)acc[m] + o[m];
+#endif
             } else {
                 int off = r % (1024 - shift);
+#if defined(ZB_SSE2)
+                {
+                    int mm = 0;
+                    const __m128 gv = _mm_set1_ps(g);
+                    for (; mm + 3 < shift; mm += 4)
+                        _mm_storeu_ps(o + mm, _mm_mul_ps(gv, _mm_loadu_ps(v->noise + off + mm)));
+                    for (; mm < shift; mm++) o[mm] = g * v->noise[off + mm];
+                }
+#elif defined(__aarch64__) && defined(__ARM_NEON)
+                {
+                    int mm = 0;
+                    const float32x4_t gv = vdupq_n_f32(g);
+                    for (; mm + 3 < shift; mm += 4)
+                        vst1q_f32(o + mm, vmulq_f32(gv, vld1q_f32(v->noise + off + mm)));
+                    for (; mm < shift; mm++) o[mm] = g * v->noise[off + mm];
+                }
+#else
                 for (m = 0; m < shift; m++) o[m] = g * v->noise[off + m];
+#endif
             }
         }
     }
