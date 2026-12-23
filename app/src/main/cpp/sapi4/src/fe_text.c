@@ -425,8 +425,8 @@ int txt_rules(uint8_t *recs, int32_t i, int32_t spell) {
 
 int32_t txt_rewrite(char *text, GPTR(char) *out, int32_t spell) {
     uint32_t n = (uint32_t)strlen(text) >> 1;
-    if (!n) return 0;
-    uint8_t *recs = vc_malloc(n * REC);
+    if (!n || (size_t)n > SIZE_MAX / REC) return 0;
+    uint8_t *recs = vc_malloc((size_t)n * REC);
     if (!recs) return 0;
     for (uint32_t k = 0; k < n; k++) { recs[k * REC] = 0; recs[k * REC + 0x64] = 0; recs[k * REC + 0x65] = 0; }
     char *p = text;
@@ -440,20 +440,22 @@ int32_t txt_rewrite(char *text, GPTR(char) *out, int32_t spell) {
         }
     }
     {
-        uint32_t total = 0;
+        size_t total = 0;
         int32_t changed = 0;
         for (int32_t k = 0; k <= count; k++) {
             if (txt_rules(recs, k, spell)) { recs[k * REC + 0x64] = 0; changed = 1; }
-            total += (uint32_t)(strlen((char *)recs + k * REC) + strlen(TEXT(recs + k * REC)) + 1);
+            total += strlen((char *)recs + k * REC) + strlen(TEXT(recs + k * REC)) + 1u;
         }
         if (changed) {
             char *buf = vc_malloc(total);
-            buf[0] = 0;
-            for (int32_t k = 0; k <= count; k++) {
-                strcat(buf, (char *)recs + k * REC);
-                strcat(buf, TEXT(recs + k * REC));
+            if (buf) {
+                buf[0] = 0;
+                for (int32_t k = 0; k <= count; k++) {
+                    strcat(buf, (char *)recs + k * REC);
+                    strcat(buf, TEXT(recs + k * REC));
+                }
+                GPSET(*out, buf);
             }
-            GPSET(*out, buf);
         }
     }
 done:

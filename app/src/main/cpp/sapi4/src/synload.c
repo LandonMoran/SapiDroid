@@ -304,9 +304,8 @@ void voc_init(VocEngine *v, int32_t style) {
     if (!d) return;
     n = voice_rec_count(d);
     for (uint32_t i = 0; i < n; i++) {
-        int32_t key, len;
+        int32_t key, len, arg;
         const uint8_t *rec = voice_rec(d, i, &key, &len);
-#define ARG (*(const int32_t *)(const void *)rec)    // (read only by the records that have one)
         switch (key & 0xffffff) {
         case 1:
             s->flags |= 1;
@@ -314,22 +313,28 @@ void voc_init(VocEngine *v, int32_t style) {
         case 2:
         case 3:
             s->flags = (key & 0xffffff) == 2 ? (s->flags & ~4u) | 2 : (s->flags & ~2u) | 4;
-            if (ARG < 0 || ARG > 10000 || len < 4) break;
-            s->forder = ARG;
+            if (len < 4) break;
+            memcpy(&arg, rec, 4);
+            if (arg < 0 || arg > 10000) break;
             {
-                float *m = vc_realloc(GP(void, s->fmem), (size_t)(uint32_t)s->forder * 4u + 4u);
+                size_t bytes = (size_t)(uint32_t)arg * 4u + 4u;
+                float *m = vc_realloc(GP(void, s->fmem), bytes);
                 if (!m) break;
                 GPSET(s->fmem, m);
                 GPSET(s->fcoef, (const float *)(const void *)(rec + 4));
-                memset(m, 0, (size_t)(uint32_t)s->forder * 4u + 4u);
+                s->forder = arg;
+                memset(m, 0, bytes);
             }
             break;
         case 4:
+            if (len < 4) break;
+            memcpy(&arg, rec, 4);
+            if (arg < 1 || arg > 7) break;
             if (!s->effect) {
                 Effect *ef = vc_malloc(sizeof(Effect));
                 if (ef) ef = effect_ctor(ef);
                 GPSET(s->effect, ef);
-                if (ef && effect_init(ef, ARG, (int)v->rate) != 0) {
+                if (ef && effect_init(ef, arg, (int)v->rate) != 0) {
                     Effect *e2 = GP(Effect, s->effect);
                     if (e2) {
                         effect_free(e2);
@@ -341,12 +346,15 @@ void voc_init(VocEngine *v, int32_t style) {
             s->flags |= 8;
             break;
         case 6:
-            if (s->effect) effect_set_fir(GP(Effect, s->effect), ARG, (const float *)(const void *)(rec + 4));
+            if (len < 4) break;
+            memcpy(&arg, rec, 4);
+            if (arg < 0 || arg > 0x100000) break;
+            if ((uint64_t)(uint32_t)arg * 4u > (uint64_t)(len - 4)) break;
+            if (s->effect) effect_set_fir(GP(Effect, s->effect), arg, (const float *)(const void *)(rec + 4));
             break;
         default:
             break;
         }
-#undef ARG
     }
 }
 

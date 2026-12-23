@@ -51,8 +51,8 @@ void effect_allpass(Effect *self, Allpass *ap, uint32_t n, const float *in, floa
         } else {
             if ((double)vf > -0.001) vf = 0.0f;   // (NaN is kept: unordered takes the jbe)
         }
-        if (self->ncoef) {
-            float *h = GP(float, ap->fir);
+        float *h = GP(float, ap->fir);
+        if (self->ncoef > 0 && h) {
             memmove(h + 1, h, (size_t)(self->ncoef * 4 - 4));
             h[0] = vf;
             float *w = GP(float, ap->wr);
@@ -175,7 +175,8 @@ GPTR(const EffectPreset) effect_preset(Effect *self, int mode) {
 }
 
 int16_t effect_init(Effect *self, int mode, int rate) {
-    if (mode <= 0) {
+    if (!self) return 2;
+    if (mode <= 0 || mode > 7) {
         effect_free(self);
         return 2;
     }
@@ -209,6 +210,7 @@ Effect *effect_ctor(Effect *self) {
 }
 
 void effect_set_fir(Effect *self, int32_t n, const float *coef) {
+    if (!self || n < 0 || n > 0x100000) return;
     GPSET(self->coef, (float *)coef);
     self->ncoef = n;
     for (int32_t i = 0; i < self->nstages; i++) {

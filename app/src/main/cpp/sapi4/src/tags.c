@@ -177,19 +177,16 @@ static int32_t call_handler(uint32_t h, int kw, GPTR(const char) *pp, TagOut *ou
 }
 
 int tag_parse(char *tag, TagOut *out) {
-    uint16_t wide[0x400];
-    int wn = (int)strlen(tag) + 1;
-    if (wn <= 0x400) vc_MultiByteToWideChar_cp1252((const uint8_t *)tag, wn, wide);
-    else {
-        memset(wide, 0, sizeof wide);
-#ifdef DECOMP_HOOK
-        decomp_warn("tag_parse: tag longer than 1023 characters (the original copies stale stack)");
-#endif
-    }
+    if (!tag || !out) return 0;
+    size_t tlen = strlen(tag);
+    if (tlen > (size_t)INT32_MAX / 2u) return 0;
+    uint16_t *wide = (uint16_t *)vc_malloc((tlen + 1u) * sizeof(uint16_t));
+    if (!wide) return 0;
+    vc_MultiByteToWideChar_cp1252((const uint8_t *)tag, (int)tlen + 1, wide);
     vc_CharLowerA_str(tag);
     uint32_t len = (uint32_t)strlen(tag);
     char *buf = vc_malloc(len > 4 ? len : 4);
-    if (!buf) return 0;
+    if (!buf) { vc_free(wide); return 0; }
     GPTR(const char) p;
     GPSET(p, tag + 1);
     int tok = tag_lex(&p, buf, (int)strlen(tag + 1));
@@ -197,18 +194,21 @@ int tag_parse(char *tag, TagOut *out) {
         int32_t r = call_handler(CODEADDR(KW_HANDLER(tok)), tok, &p, out, buf, (int)strlen(GP(const char, p)));
         if (r >= 0) {
             vc_free(buf);
+            vc_free(wide);
             return 1;
         }
     }
     out->text_bytes = (int32_t)(len * 2);
-    char *t = vc_malloc(len * 2);
+    char *t = vc_malloc(len ? len * 2 : 1);
     GPSET(out->text, t);
     if (!t) {
         vc_free(buf);
+        vc_free(wide);
         return 0;
     }
-    memcpy(t, wide, len * 2);
+    if (len) memcpy(t, wide, len * 2);
     out->code = 0xb;
     vc_free(buf);
+    vc_free(wide);
     return 1;
 }

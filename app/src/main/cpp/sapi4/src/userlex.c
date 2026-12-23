@@ -183,8 +183,8 @@ int32_t lex_pron_convert(const char *src, GPTR(char) *out) {
             strcpy(o, DLLVAR(const char, 0x6371c0b8));
             o += 2;
         } else {
-            if (sp[-1] == '1') *o++ = '1';
-            if (sp[-1] == '1' || sp[-1] == '0') sp[-1] = 0;
+            if (sp > t && sp[-1] == '1') *o++ = '1';
+            if (sp > t && (sp[-1] == '1' || sp[-1] == '0')) sp[-1] = 0;
             char ch;
             do {
                 ch = (char)vc_tolower((signed char)*t++);
@@ -247,7 +247,8 @@ int32_t user_lex_load(UserLex *t) {
     if (r < 0) return r;
     uint32_t n = 0x101;
     if (!vc_GetUserNameA(user, &n)) return (int32_t)0x80004005;
-    sprintf(path, DLLVAR(const char, 0x6371c578), dir, user);        // "%s\Lex\%s.lex"
+    int pathlen = snprintf(path, sizeof path, DLLVAR(const char, 0x6371c578), dir, user);
+    if (pathlen < 0 || (size_t)pathlen >= sizeof path) return (int32_t)0x80004005;
     uint32_t h = vc_CreateFileA(path, 0x80000000u, 1, 3, 0x80);
     if (h == 0xffffffffu) {
         uint32_t e = vc_GetLastError();

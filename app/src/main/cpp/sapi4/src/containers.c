@@ -26,6 +26,7 @@ int hash_lookup(HashTable *t, const char *key, int32_t *out) {
         ch = (signed char)*++p;
     } while (ch);
     t->lookups++;
+    if (!t->entries || !t->size) { *out = 0; return -1; }
     for (uint32_t probes = 0;; probes++) {
         if (!t->size || probes >= t->size) break;
         h %= t->size;
@@ -270,27 +271,33 @@ char *str_dup0(const char *s) {
 
 int32_t next_prime(int32_t n) {
     if (n < 2) n = 2;
-    for (;;) {
-        int32_t r = x87_ftol(sqrt((double)n)), d = 2;
+    for (int64_t m = n; m <= INT32_MAX; m++) {
+        int64_t r = x87_ftol(sqrt((double)m)), d = 2;
         if (r >= 2)
-            while (n % d != 0 && ++d <= r) {}
-        if (d > r) return n;
-        n++;
+            while (m % d != 0 && ++d <= r) {}
+        if (d > r) return (int32_t)m;
     }
+    return -1;
 }
 
 HashTable *hash_new(int32_t n) {
+    if (n < 0 || (int64_t)n * 2 > INT32_MAX) return NULL;
     HashTable *t = calloc_n(1, sizeof(HashTable));
-    t->size = (uint32_t)next_prime(n * 2);
+    if (!t) return NULL;
+    int32_t prime = next_prime(n * 2);
+    if (prime < 2) { vc_free(t); return NULL; }
+    t->size = (uint32_t)prime;
     t->count = 0;
     GPSET(t->entries, (HashEntry *)calloc_n(t->size, sizeof(HashEntry)));
+    if (!t->entries) { vc_free(t); return NULL; }
     return t;
 }
 
 int hash_add(HashTable *t, const char *key, int32_t value) {
-    if (!t || !key) return -1;
+    if (!t || !key || !t->entries) return -1;
     int32_t slot;
     if (hash_lookup(t, key, &slot)) {
+        if (slot < 0 || (uint32_t)slot >= t->size) return -1;
         GPSET(GP(HashEntry, t->entries)[slot].key, key);
         GP(HashEntry, t->entries)[slot].value = value;
         t->count++;
@@ -302,24 +309,32 @@ int hash_add(HashTable *t, const char *key, int32_t value) {
 int hash_add_grow(HashTable *t, const char *key, int32_t value) {
     if (!t || !key) return 0;
     uint32_t old = t->size;
-    if ((uint32_t)(t->count * 2) >= old) {      // (a signed compare in the original; sizes are small)
+    if (t->count >= 0 && (uint64_t)(uint32_t)t->count * 2u >= old) {
+        int64_t want = (int64_t)t->count * 3 + 2;
+        if (want > INT32_MAX) return 0;
+        int32_t prime = next_prime((int32_t)want);
+        if (prime < 2) return 0;
+        HashEntry *ne = (HashEntry *)calloc_n((uint32_t)prime, sizeof(HashEntry));
+        if (!ne) return 0;                    // keep the old table intact on OOM
         HashEntry *e = GP(HashEntry, t->entries);
-        t->size = (uint32_t)next_prime(t->count * 3 + 2);
+        t->size = (uint32_t)prime;
         t->count = 0;
-        GPSET(t->entries, (HashEntry *)calloc_n(t->size, sizeof(HashEntry)));
+        GPSET(t->entries, ne);
         for (uint32_t i = 0; i < old; i++)
-            if (e[i].key) hash_add(t, GP(const char, e[i].key), e[i].value);
+            if (e && e[i].key) hash_add(t, GP(const char, e[i].key), e[i].value);
         vc_free(e);
         t->regrows++;
         t->moved += t->count;
     }
-    hash_add(t, key, value);
-    return 0;
+    return hash_add(t, key, value);
 }
 
 NamedTable *phoneset_new(int32_t n) {
+    if (n < 0) return NULL;
     NamedTable *ps = calloc_n(1, sizeof(NamedTable));
-    GPSET(ps->names, hash_new(n));
+    if (!ps) return NULL;
+    HashTable *names = hash_new(n);
+    GPSET(ps->names, names);
     GPSET(ps->items, (GPTR(void) *)calloc_n((uint32_t)n, sizeof(GPTR(void))));
     GPSET(ps->base, (uint8_t *)calloc_n((uint32_t)n, 1));
     GPSET(ps->left, (uint8_t *)calloc_n((uint32_t)n, 1));
@@ -327,6 +342,10 @@ NamedTable *phoneset_new(int32_t n) {
     GPSET(ps->ctx, (uint8_t *)calloc_n((uint32_t)n, 1));
     GPSET(ps->nparts, (uint8_t *)calloc_n((uint32_t)n, 1));
     GPSET(ps->kind, (int32_t *)calloc_n((uint32_t)n, 4));
+    if (!names || (n > 0 && (!ps->items || !ps->base || !ps->left || !ps->right || !ps->ctx || !ps->nparts || !ps->kind))) {
+        phoneset_free(ps);
+        return NULL;
+    }
     return ps;
 }
 
@@ -350,34 +369,39 @@ int32_t phoneset_nparts(const NamedTable *ps, int32_t i) {
 }
 
 int32_t phone_spec_split(const char *s, char *a, char *b, char *c, char *d) {
-    *a = *b = *c = *d = 0;
-    while (*s != '(' && *s) *a++ = *s++;
-    *a = 0;
+    size_t na = 0, nb = 0, nc = 0, nd = 0;
+    const size_t ca = 0x80, cb = 0x20, cc = 0x20, cd = 0x20;
+    if (a) a[0] = 0;
+    if (b) b[0] = 0;
+    if (c) c[0] = 0;
+    if (d) d[0] = 0;
+    while (*s != '(' && *s) { if (a && na + 1u < ca) a[na++] = *s; s++; }
+    if (a) a[na] = 0;
     if (!*s) return 1;
     s++;
-    while (*s != ',' && *s) *b++ = *s++;
-    *b = 0;
+    while (*s != ',' && *s) { if (b && nb + 1u < cb) b[nb++] = *s; s++; }
+    if (b) b[nb] = 0;
     if (!*s) return 2;
     s++;
-    while (*s != ')' && *s) *c++ = *s++;
-    *c = 0;
+    while (*s != ')' && *s) { if (c && nc + 1u < cc) c[nc++] = *s; s++; }
+    if (c) c[nc] = 0;
     if (!*s) return 3;
     s++;
-    while (*s) *d++ = *s++;
-    *d = 0;
+    while (*s) { if (d && nd + 1u < cd) d[nd++] = *s; s++; }
+    if (d) d[nd] = 0;
     return 4;
 }
 
 // sscanf(p, "%s%d%d%d%d\n", ...) as the emulator's MSVCRT does it (the file is well formed)
 static void scan_phone_line(const char *p, char *tok, int32_t *v[4]) {
     while (vc_isspace((uint8_t)*p)) p++;
-    int n = 0;
-    while (p[n] && !vc_isspace((uint8_t)p[n]) && n < 1023) {
-        tok[n] = p[n];
-        n++;
+    size_t n = 0, skip = 0;
+    while (p[skip] && !vc_isspace((uint8_t)p[skip])) {
+        if (n < 0x9f) tok[n++] = p[skip];     /* caller's buffer is 0xa0 bytes */
+        skip++;
     }
     tok[n] = 0;
-    p += n;
+    p += skip;
     for (int k = 0; k < 4; k++) {
         while (vc_isspace((uint8_t)*p)) p++;
         char buf[64];
@@ -430,6 +454,7 @@ int32_t phoneset_load(void *stg, const char *name, GPTR(NamedTable) *out) {
         vc_com_release(stm);
         return hr;
     }
+    if (size == UINT32_MAX) { vc_com_release(stm); return (int32_t)0x8007000eu; }
     char *buf = vc_malloc(size + 1);
     if (!buf) {
         vc_com_release(stm);
@@ -483,7 +508,14 @@ int32_t phoneset_load(void *stg, const char *name, GPTR(NamedTable) *out) {
             GP(uint8_t, ps->ctx)[i] = 0;
         } else {
             char a[0x80], b[0x20], c[0x20], d[0x20];
-            phone_spec_split(GP(const char, GP(GPTR(void), ps->items)[i]), a, b, c, d);
+            const char *item = GP(const char, GP(GPTR(void), ps->items)[i]);
+            if (!item) {
+                GP(uint8_t, ps->left)[i] = 0xff;
+                GP(uint8_t, ps->right)[i] = 0xff;
+                GP(uint8_t, ps->ctx)[i] = 0;
+                continue;
+            }
+            phone_spec_split(item, a, b, c, d);
             GP(uint8_t, ps->left)[i] = (uint8_t)named_index(ps, b);
             GP(uint8_t, ps->right)[i] = (uint8_t)named_index(ps, c);
             GP(uint8_t, ps->ctx)[i] = (uint8_t)d[0];

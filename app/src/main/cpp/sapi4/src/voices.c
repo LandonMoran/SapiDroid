@@ -71,6 +71,14 @@ void wstr_copy(uint16_t *dst, const uint16_t *src) {
     *dst = 0;
 }
 
+/* Bounded wide-string copy for fixed fields of untrusted voice headers. */
+static void wstr_copy_n(uint16_t *dst, size_t cap, const uint16_t *src) {
+    size_t i = 0;
+    if (!dst || !cap) return;
+    if (src) for (; i + 1u < cap && src[i]; i++) dst[i] = src[i];
+    dst[i] = 0;
+}
+
 // the path as the wide string StgOpenStorage takes (MultiByteToWideChar, ANSI code page)
 static uint16_t *wide_path(const char *path) {
     if (!path) return NULL;
@@ -133,13 +141,13 @@ int32_t voice_read_header(const char *path, VoiceHdr *hdr) {
 void mode_info(const VoiceHdr *h, TtsModeInfo *out) {
     memset(out, 0, 0xaf0);
     memcpy(out->engine_id, DLLVAR(const uint8_t, 0x6369f1b8), 16);
-    wstr_copy(out->mfg, h->mfg);
-    wstr_copy(out->product, DLLVAR(const uint16_t, 0x6371ef44));   // L"Microsoft Speech Synthesis Engine"
+    wstr_copy_n(out->mfg, sizeof out->mfg / sizeof out->mfg[0], h->mfg);
+    wstr_copy_n(out->product, sizeof out->product / sizeof out->product[0], DLLVAR(const uint16_t, 0x6371ef44));   // L"Microsoft Speech Synthesis Engine"
     memcpy(out->mode_id, h->mode_id, 16);
-    wstr_copy(out->mode_name, h->product);
+    wstr_copy_n(out->mode_name, sizeof out->mode_name / sizeof out->mode_name[0], h->product);
     memcpy(out->language, h->language, 0x82);
-    wstr_copy(out->speaker, h->speaker);
-    wstr_copy(out->style, h->style);
+    wstr_copy_n(out->speaker, sizeof out->speaker / sizeof out->speaker[0], h->speaker);
+    wstr_copy_n(out->style, sizeof out->style / sizeof out->style[0], h->style);
     out->gender = h->gender;
     out->age = h->age;
     out->features = h->features | 0x1a0ff;

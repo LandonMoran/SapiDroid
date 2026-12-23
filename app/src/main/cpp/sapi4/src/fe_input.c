@@ -508,7 +508,9 @@ void fe_voice_flags(FrontEnd *fe, int32_t v) {
         return;
     }
     const ModeTable *mt = GP(const ModeTable, GP(GPTR(const ModeTable), *DLLPTR(GPTR(const ModeTable), 0x63738bc0))[fe->voice]);
+    if (!mt || !mt->modes || v <= 0 || v > mt->count) return;
     const uint8_t *d = GP(const uint8_t, GP(GPTR(const uint8_t), mt->modes)[v]);
+    if (!d) return;
     uint32_t n = voice_rec_count(d);
     for (uint32_t i = 0; i < n; i++) {
         int32_t key, len;

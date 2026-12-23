@@ -38,6 +38,7 @@ int lex_is_dash(char c) {
 
 int lex_abbrev(char *s, uint32_t len) {
     char buf[0x200];
+    if (!s || len == 0) return 0;
     char *e = s + len - 1;
     while (e > s) {
         if (lex_is_dash(*e)) { e++; break; }
@@ -45,6 +46,7 @@ int lex_abbrev(char *s, uint32_t len) {
     }
     if (*e == 0) e = s;
     uint32_t n = len - (uint32_t)(e - s);
+    if (n > sizeof buf - 1) n = sizeof buf - 1;
     int r = lex_find(e, n, T1) >= 0;
     if (r) return r;
     if (!cp1252_isupper((uint8_t)*e)) return 0;
@@ -75,6 +77,8 @@ int lex_abbrev(char *s, uint32_t len) {
 
 int lex_title(const char *s, uint32_t len, int32_t upper) {
     char buf[0x1f8];
+    if (!s) return 0;
+    if (len > sizeof buf - 1) len = sizeof buf - 1;
     vc_lstrcpynA(buf, s, len + 1);
     if (upper && vc_CharUpperBuffA(buf, 1) != 1) return 0;
     return lex_find(buf, len, DLLPTR(char, 0x63735248), *DLLVAR(int32_t, 0x637353a4)) >= 0;
@@ -125,7 +129,9 @@ void lex_next(Lexer *lx, TextSpan *out) {
 #define ONE(kind) do { span_set(out, lx->buf, kind, lx->cur, 1, 0); lx->cur++; goto done; } while (0)
     if (k == 0x11) ONE(0xe);
     if (k == 0x12) {
-        if (CLASS(b[lx->cur + 1]) == 0x13) { span_set(out, lx->buf, 0xe, lx->cur, 2, 0); lx->cur += 2; goto done; }
+        if (lx->cur + 1 < lx->end && CLASS(b[lx->cur + 1]) == 0x13) {
+            span_set(out, lx->buf, 0xe, lx->cur, 2, 0); lx->cur += 2; goto done;
+        }
         ONE(0xd);
     }
     int32_t n;
@@ -140,7 +146,8 @@ void lex_next(Lexer *lx, TextSpan *out) {
             if (CLASS(c) != 7) {
                 if (c != 0x1b) break;
                 esc = 1;
-                do { esc++; lx->cur++; } while (CLASS(b[lx->cur]) != 7);
+                do { esc++; lx->cur++; } while (lx->cur < lx->end && CLASS(b[lx->cur]) != 7);
+                if (lx->cur >= lx->end) break;
             }
             lx->cur++;
         }

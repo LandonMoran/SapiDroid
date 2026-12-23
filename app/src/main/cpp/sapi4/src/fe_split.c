@@ -180,6 +180,8 @@ int word_is_number(TextSpan t) { return span_f4(&t) == 3 && vc_isdigit((uint8_t)
 
 int word_number_name(const char *s, uint32_t n) {
     char buf[0x1f8];
+    if (!s) return 0;
+    if (n > sizeof buf - 1) n = sizeof buf - 1;
     vc_lstrcpynA(buf, s, n + 1);
     if (vc_CharLowerBuffA(buf, n) != n) return 0;
     return lex_find(buf, n, DLLPTR(char, 0x637336b0), 10) >= 0;

@@ -7,7 +7,12 @@ LAYOUT(Queue, ev_room, 0x3c);
 LAYOUT(QItem, bytes, 0x10);
 
 int queue_grow(Queue *q, uint32_t n) {
-    uint32_t size = (uint32_t)x87_ftol((double)n * 1.5) * (uint32_t)sizeof(QItem);
+    if (!q) return 0;
+    double scaled = (double)n * 1.5;
+    if (!(scaled >= 0.0) || scaled > (double)INT32_MAX) return 0;
+    int64_t units = x87_ftol(scaled);
+    if (units < 0 || (uint64_t)units > UINT32_MAX / sizeof(QItem)) return 0;
+    uint32_t size = (uint32_t)units * (uint32_t)sizeof(QItem);
     if (size <= q->cap_bytes) return 1;
     if (q->items) {
         QItem *r = vc_realloc(GP(void, q->items), size);
@@ -54,8 +59,9 @@ int queue_is_full(Queue *q) {
 }
 
 int queue_push(Queue *q, const QItem *it) {
+    if (!q) return 0;
     vc_EnterCriticalSection(q->cs);
-    if (!it || !queue_grow(q, q->count + 1)) {
+    if (!it || q->count == UINT32_MAX || !queue_grow(q, q->count + 1)) {
         vc_LeaveCriticalSection(q->cs);
         return 0;
     }
@@ -67,8 +73,9 @@ int queue_push(Queue *q, const QItem *it) {
 }
 
 int queue_push_n(Queue *q, const QItem *its, uint32_t n) {
+    if (!q) return 0;
     vc_EnterCriticalSection(q->cs);
-    if (!its || !queue_grow(q, q->count + n)) {
+    if (!its || q->count > UINT32_MAX - n || !queue_grow(q, q->count + n)) {
         vc_LeaveCriticalSection(q->cs);
         return 0;
     }
