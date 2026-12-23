@@ -323,18 +323,23 @@ static int gapflag(const pmctx *c, int a, int b)
     return (unsigned)y->src_off > (unsigned)(x->src_off + x->src_len) ? 1 : 0;
 }
 
-static void sbuf_add(zf_char **b, const zf_char *s)
+/* 0 = appended, -1 = allocation failure (the old buffer, if any, stays valid) */
+static int sbuf_add(zf_char **b, const zf_char *s)
 {
     size_t la = *b ? zf_strlen(*b) : 0, lb = s ? zf_strlen(s) : 0;
-    zf_char *n = (zf_char *)realloc(*b, (la + lb + 1) * sizeof(zf_char));
-    if (!n) return;
+    zf_char *n;
+    if (la > SIZE_MAX / sizeof(zf_char) - 1 || lb > SIZE_MAX / sizeof(zf_char) - 1 - la) return -1;
+    n = (zf_char *)realloc(*b, (la + lb + 1) * sizeof(zf_char));
+    if (!n) return -1;
     if (lb) memcpy(n + la, s, lb * sizeof(zf_char));
     n[la + lb] = 0;
     *b = n;
+    return 0;
 }
 
 
-static void feat(pmctx *c, int fid, fval *o)
+/* 0 = evaluated, -1 = allocation failure (the partial string buffer is freed and cleared) */
+static int feat(pmctx *c, int fid, fval *o)
 {
     int cur = c->cur, x;
     o->type = 1;
@@ -359,11 +364,13 @@ static void feat(pmctx *c, int fid, fval *o)
     case 11:
         free(c->b11);
         c->b11 = NULL;
-        { static const zf_char sp0[2] = {' ', 0}; sbuf_add(&c->b11, sp0); }   /* CTTSString vt+8(" ") */
+        { static const zf_char sp0[2] = {' ', 0}; if (sbuf_add(&c->b11, sp0) < 0) return -1; }   /* CTTSString vt+8(" ") */
         for (x = clause_start(c, cur, c->wseg, c->segs); x >= 0; x = nxt(&c->v, x, 0))
             if (c->v.w[x].type == 0) {
-                sbuf_add(&c->b11, wtext(&c->v.w[x]));
-                { static const zf_char sp[2] = {' ', 0}; sbuf_add(&c->b11, sp); }
+                static const zf_char sp[2] = {' ', 0};
+                if (sbuf_add(&c->b11, wtext(&c->v.w[x])) < 0 || sbuf_add(&c->b11, sp) < 0) {
+                    free(c->b11); c->b11 = NULL; o->s = NULL; return -1;
+                }
             }
         o->s = nz(c->b11);
         break;
@@ -381,16 +388,17 @@ static void feat(pmctx *c, int fid, fval *o)
                 static const zf_char sl[2] = {'/', 0}, sp[2] = {' ', 0};
                 const zf_char *t = wtext(&c->v.w[x]), *nm = posname_w(c, x);
                 if (t && nm) {
-                    sbuf_add(&c->b18, t);
-                    sbuf_add(&c->b18, sl);
-                    sbuf_add(&c->b18, nm);
-                    sbuf_add(&c->b18, sp);
+                    if (sbuf_add(&c->b18, t) < 0 || sbuf_add(&c->b18, sl) < 0 ||
+                        sbuf_add(&c->b18, nm) < 0 || sbuf_add(&c->b18, sp) < 0) {
+                        free(c->b18); c->b18 = NULL; o->s = NULL; return -1;
+                    }
                 }
             }
         o->s = nz(c->b18);
         break;
     default: o->type = 1; o->s = NULL; break;
     }
+    return 0;
 }
 
 static int opeval(pmctx *c, int op, const fval *m, const uint8_t *cond)
@@ -443,7 +451,7 @@ static int opeval(pmctx *c, int op, const fval *m, const uint8_t *cond)
     return 0;
 }
 
-/* returns 0 = rule matched (*val), 1 = no rule / no entry */
+/* returns 0 = rule matched (*val), 1 = no rule / no entry, -1 = out of memory */
 static int pm_run(pmctx *c, int *val)
 {
     const uint8_t *pm = c->pm;
@@ -478,7 +486,7 @@ static int pm_run(pmctx *c, int *val)
             fval *m;
             if (fid < 0 || fid >= nf) { ok = 0; break; }
             m = &c->f[fid];
-            if (m->type == 3) feat(c, fid, m);
+            if (m->type == 3 && feat(c, fid, m) < 0) return -1;
             if (m->type == 0) { if (PM32(ftab + 4 * fid) != 0) { ok = 0; break; } }
             else if (PM32(ftab + 4 * fid) != 1) { ok = 0; break; }
             if (!opeval(c, op, m, cond)) ok = 0;
@@ -512,6 +520,12 @@ int zf1_post_words(zf1_post *p, zf_wordlist *wl)
         c->cur = i;
         if (!t || pm_lookup(p->pm, p->pmsize, t) < 0) continue;       /* no entry: nothing written */
         r = pm_run(c, &v);
+        if (r < 0) {
+            free(c->b11);
+            free(c->b18);
+            free(c);
+            return -1;
+        }
         if (r == 0 && v != 8) {
             wl->w[i].i180 = v;
             wl->w[i].type = ZF_WT_PUNCT;
@@ -876,10 +890,14 @@ int zf1_post_sentence(zf1_post *p, zf_sentence *s, zf1_postout *o)
         c->mode = 'S';
         c->wseg = o->word_seg;
         c->segs = o->segs;
-        s->type = pm_run(c, &val) == 0 ? val : 0;
-        free(c->b11);
-        free(c->b18);
-        free(c);
+        {
+            int r = pm_run(c, &val);
+            free(c->b11);
+            free(c->b18);
+            free(c);
+            if (r < 0) return -1;
+            s->type = r == 0 ? val : 0;
+        }
     }
     /* FUN_18001bf24 */
     if (p->suf)
