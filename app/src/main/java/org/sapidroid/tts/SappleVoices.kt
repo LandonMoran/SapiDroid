@@ -38,11 +38,24 @@ object SappleVoices {
     /** Device-protected storage, shared with the engine for Direct Boot. */
     private fun store(context: Context): Context = DeviceStorage.context(context)
 
-    /** True when the bundle is already on disk, so a second pick costs nothing. */
-    fun cached(context: Context): File? {
-        val f = File(File(store(context).cacheDir, "sapple"), "Sapple.ipa")
-        return if (f.exists() && f.length() == BYTES) f else null
+    /** True when the file matches the expected size and SHA-256. */
+    internal fun verifiedBundle(file: File, expectedBytes: Long, expectedSha256: String): Boolean =
+        file.isFile && file.length() == expectedBytes && sha256Hex(file) == expectedSha256
+
+    /** Returns [file] only when it is the complete, intact bundle; a partial or altered file is rejected. */
+    internal fun cachedBundle(file: File): File? {
+        val ok = try {
+            verifiedBundle(file, BYTES, SHA256)
+        } catch (e: Exception) {
+            Log.w(TAG, "could not check cached bundle", e)
+            false
+        }
+        return if (ok) file else null
     }
+
+    /** True when the bundle is already on disk and intact, so a second pick costs nothing. */
+    fun cached(context: Context): File? =
+        cachedBundle(File(File(store(context).cacheDir, "sapple"), "Sapple.ipa"))
 
     /**
      * Anna's eleven files. Returns the names written into files/anna.
