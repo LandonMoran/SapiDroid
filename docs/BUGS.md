@@ -113,6 +113,89 @@ Eva ARMv7 `tanhf` rounding fix (it matched 76/80 before that fix; see the fixed 
   jobs, JVM tests and report tests. New native tests are wired into the CI
   workflow.
 
+## Final full-codebase audit (second pass, 2026-12-23)
+
+A second file-by-file pass covered every Kotlin/JNI/audio/install file, all three native
+engines and the shared OneCore front end/synth/vocoder/neural code. Every fix below has a
+regression test that failed (or sanitizer-aborted) before the change and passes after;
+PCM stayed identical on all 20 voices and four texts on x86, AArch64 and ARMv7. New native
+regression tests are wired into `.github/workflows/android.yml` under `Test audit regressions`;
+the JVM service lifecycle test runs with `bench/jvm/run_service_lifecycle_test.sh`.
+
+### Android, JNI and downloads (final sweep)
+
+| Area | Bug | Proof / test | Fix |
+|---|---|---|---|
+| CAB extractor | Reserved fields were misread as one byte (`u16le(extra, 2) & 0xff`), so folders/entries with reserved fields were skipped or misaligned; `readSz` treated EOF as a terminator and accepted overlong names | `CabExtractorTest.extractsCabinetWithReservedHeaderFolderAndDataFields`, `rejectsUnterminatedCabinetName` | Read `cbCFHeader`/`cbCFFolder`/`cbCFData`, skip header/folder/file reserved bytes, use `cbCFData` for block stride; throw on unterminated names and cap at 4096 |
+| Download | Oversized response was accepted and appended past `expected`; HTTP 206 with a wrong or missing `Content-Range` appended to the wrong offset; both were retried | `DownloadCheckTest.responseLargerThanExpectedFailsInsteadOfWritingExtraBytes`, `wrongContentRangeForResumeIsRejected` | Reject and delete oversized output, require `Content-Range: bytes <existing>-...` on resume, mark both failures fatal (no retry) |
+| OneCore install check | `oneCorePackInstalled` checked `.APM` and shared table but not `.INI`, so an incomplete pack counted as installed | `OneCorePackCheckTest.oneCorePackNeedsItsIniBeforeItCountsAsInstalled` | Require the pack's `.INI`; added a `File` overload so the check is testable without Android context |
+| JNI text | `jni_text_utf8(NULL)` dereferenced the null string | `PcmStreamTest.encode(null)` | Return `NULL` immediately |
+| TTS service lifecycle | If `onDestroy` won the race with `SapiDroidWorkers.acquire`, `publishWorker` returned false and `synthesize()` returned without ending the `SynthesisCallback` | `bench/jvm/ServiceLifecycleTest.kt` (fails before: `errors=0`; passes after: `errors=1`; run with `bench/jvm/run_service_lifecycle_test.sh`) | Retire the worker and call `callback.error()` (logged if the callback throws) before returning |
+
+### Anna (final sweep)
+
+| Area | Bug | Proof / test | Fix |
+|---|---|---|---|
+| Selection / render | Malformed UNT feature index read past `tab[k]` (`u->f[k]` unchecked); pitch-offset addition overflowed `int`; 32-bit `INT_MIN` pause negation overflowed; null PCM callback dereferenced | `anna_audit_test.c`: `select_feature_bounds`, `pitch_offset_overflow`, null-callback case | Check `u->f[k] < v->dim[k]`, saturate pitch through `long long`, negate pause in 64-bit, reject null callback |
+| Loaders / APIs | `load_unt` count multiplication could overflow; null path/data/error/text/output arguments crashed in `anna_lex`, `anna_lts`, `anna_morph`, `anna_norm`, `anna_prosody`, `anna_tts`, `anna_units`, `anna_voice`, `anna_decoded_wmav`; `anna_norm_new` size overflow | `anna_audit_test.c`: `lexicon_lookup_null_out`, `null_and_error_apis`; ASan/UBSan/LSan | Size-overflow checks, null/zero-size/error-buffer guards across the public APIs and loaders |
+| Tests/PCM | — | `anna_audit_test` (4 cases), existing Anna tests, Anna digest `dfbf2a7e0e961fd7` / 43,507 samples unchanged | — |
+
+Open Anna items: `wl_new`/`wl_str`/`wl_span`/`wl_words` still ignore allocation failure in a few legacy front-end paths; broad OOM propagation was not done because it needs a wide rewrite of the word-list API and no failing input was found outside forced OOM. Intentional engine quirks were left to preserve PCM.
+
+### SAPI 4 (final sweep)
+
+| Area | Bug | Proof / test | Fix |
+|---|---|---|---|
+| Voices / containers | Unbounded `wstr_copy` on untrusted voice headers; `scan_phone_line`/`phone_spec_split` wrote past fixed buffers; `phoneset_load` missed a null item and size overflow; `hash_new`/`next_prime` overflowed, `calloc` could be null, rehash OOM lost entries; `mode_info` long strings overflowed | `sapi4_audit_test.c`: `mode_info_long_strings`, `phone_line_overflow`, `hash_oom_and_overflow` | Bounded header copies, bounded split/scan writes, null item handling, 64-bit prime/overflow checks, check `calloc` and keep old hash table intact on OOM |
+| Effects / queue / user lexicon | Invalid effect mode > 7, null self/FIR; unchecked queue grow/count overflow; `sprintf` path overflow and `sp[-1]` before start of pronunciation buffer | `sapi4_audit_test.c`: `effect_invalid_mode_and_fir_oom`, `queue_grow_overflow`, `userlex_path_and_pron` | Validate mode/pointers/FIR, checked queue arithmetic, `snprintf` length check, `sp > t` guards |
+| Lexer / tags | Long token/abbreviation wrote past buffer; class `0x12` looked one past end; unterminated escape ran past end; tags > 1023 copied stale stack data | `sapi4_audit_test.c`: `lexer_long_and_onepast`, `tag_parse_long` | Clamp token/abbrev lengths, bound lookahead/escape loops, allocate tag wide/ASCII buffers dynamically with cleanup |
+| Text / split / synload / CFG | Unchecked allocations and integer overflow in text rewrite; long word/number/name copy overflow; short voice record reads left partial state; null CFG/mode tables | `sapi4_audit_test.c`: `txt_rewrite_oom`, `word_number_name_long`, `voc_init_short_record`; `sapi4_text_bounds_test` | Checked allocation/growth, bounded copies, validate short reads and roll back on failure, null guards in `fe_input`/`vload` |
+| Tests/PCM | — | `sapi4_audit_test` (11 cases), existing SAPI 4 tests, all 18 modes and 4 texts match pre-audit digests | — |
+
+Open SAPI 4 items: legacy `txt_tags`/nested-bracket quirks were preserved to keep PCM; some broad early-OOM helpers in the legacy front end still swallow failure; pre-existing UBSan alignment reports on packed voice structures and trusted DLL tables remain. `sapi4_audit_test` runs under ASan/UBSan/LSan.
+
+### SAPI 5 (final sweep)
+
+| Area | Bug | Proof / test | Fix |
+|---|---|---|---|
+| Lexicon / LTS | Malformed compressed lexicon Huffman tables/strings read past bounds; LTS tree walk and distribution offsets were unchecked; `fseek`/`ftell` errors ignored | `sapi5_audit_test.c` (malformed lexicon/LTS cases) | Validate symbol/node sizes, bound decode loops and string counts, validate tree/distribution/offset walks, check seek/tell |
+| Synth and front end | `n_knots` was validated after indexed loops; `noise_pos` addition could overflow; signed `silph` made negative shifts/bit indices in `tree_leaf`; null voice path and error-buffer guards | `sapi5_audit_test.c` (`n_knots` rollback); `sapi5_front_audit_test.c` (`silph` negative shift); `sapi5_voice_bounds_test` | Validate `n_knots` before loops, use 64-bit noise position, compute bounded left/right offsets and check `half`/`rb` indices, null/error guards |
+| FX / normalizer / POS / morph | Null `fx`/input/lookup args, null normalizer inputs/outputs, null POS node/entry/lexicon inputs, null word/out; null error buffer in `tts_finish` | `sapi5_audit_test.c` null-API checks | Null and range guards across `sam4fx`, `sam_norm`, `sam_pos`, `sam_morph`, `sam_tts` |
+| Tests/PCM | — | `sapi5_audit_test`, `sapi5_front_audit_test`, existing SAPI 5 tests; Sam/Mike/Mary 4 texts 12/12 digests unchanged | — |
+
+Open SAPI 5 items: `wl_*` still swallow OOM in a few front-end helpers; `h_zip` compression/decompression quirk is intentional and preserved. Test suite runs under ASan/UBSan.
+
+### OneCore front end (final sweep)
+
+| Area | Bug | Proof / test | Fix |
+|---|---|---|---|
+| CART (`zf1_lts`) | Loader trusted symbol tables, question definitions and tree sections; `tree_walk`/`beam_step` could loop or read past leaves; shared static `cbuf` made concurrent calls race | `zf_audit_test.c`: `cart_truncated`, `cart_concurrent`; ASan/UBSan | Validate symbol tables/sections/trees, bound tree walk and leaf indices, per-call stack `cbuf`, guard `sym_len` |
+| Word breaker (`zf1_wb`) | Malformed trie headers/varints/child offsets read past blob or looped; decoder lacked bounds | `zf_audit_test.c`: `wb_truncated`; ASan/UBSan | Validate trie bounds, threshold tables, node/varint decoding and match loops |
+| Pron / XML / TN / modules | Pronunciation table indices unchecked and `zf1_word_setpron` OOM; XML integer overflow and node-text OOM; TN segment realloc OOM; shared static `seg[16]` race; CRF null error buffer; FST malloc/`add_edge` realloc unchecked | `zf_audit_test.c`: `pron_tables`, `word_setpron_oom`, `frag_xml_overflow`, `frag_oom`, `tn_segment_oom`, `events_oom`, `evacrf_null_err`, `netres_oom`, `sapi_pron_concurrent` | Bounds/allocation/index checks, OOM propagation, thread-local/per-call scratch, null-safe error helpers |
+| Tests/PCM | — | `zf_audit_test` (12 cases), existing OneCore front-end tests, 13 OneCore voices x 4 texts 52/52 digests unchanged | — |
+
+Open front-end items: the `zf1_fst.c` `add_edge` OOM guard has no direct failing-before test (only the adjacent net/res OOM paths do); generated data tables were scanned and validated at load rather than redesigned.
+
+### OneCore synth / vocoder / neural (final sweep)
+
+| Area | Bug | Proof / test | Fix |
+|---|---|---|---|
+| APM / vocoder config | Header rates/bits/shifts, `nwin`/window width and LSF stream dimension were unchecked; INI `LsfSharpen` intervals/iterations could index past gap tables; null excitation mark | `onecore_audit_test.c` (malformed APM/INI cases); `onecore_audit_oom_test.c` | Validate rate 8000-48000, bits 16, shift 1-480, window/count/dimension limits; clamp sharpen intervals 0-5 and iterations 0-64; null mark guard |
+| WAV / wave / Sonic / synth | WAV write errors ignored; `put`/`realloc` OOM turned into partial output; Sonic write/flush errors ignored; synth iterators ignored negative `nout`; excitation mark OOM returned success | `onecore_audit_test.c` WAV error test; `onecore_audit_oom_test.c` (Sonic/Wave/excitation allocation failures); ASan/UBSan/LSan | Check every write/realloc, propagate errors through int-return Sonic API and wave/synth loops, zero excitation on mark OOM and stop chunking |
+| Eva loader/neural | Malformed NNM stream offsets/dimensions and model null path/error buffer; `eva_synth` ignored negative wave output; null debug handle | `onecore_audit_test.c`, existing `eva_dot_host_test`; 13 voices x 3 texts 39/39 digests unchanged | Validate NNM stream bounds/equal dims, null/error guards, stop on negative output |
+| Tests/PCM | — | Existing OneCore tests plus new audit/OOM tests pass; OneCore PCM unchanged on all 4 texts | — |
+
+Open synth/vocoder items: a few trace-buffer allocations in `zb_synth_int.c`, `zb_synth.c` and `eva_voice.c` remain unchecked on OOM; `ziraprobe` accepts an unbounded `cnt` (large-value DoS) and was not changed because it is a diagnostic API with no untrusted caller.
+
+### Note on audit timing
+
+The audit's validation checks added a small measured cost on small voices (paired 7-rep
+`ROUNDS=15` medians: David total 2.539 -> 2.600 ms, Eva 14.305 -> 14.309 ms; see
+`bench/BENCHMARKS.md`). PCM is identical. No sizable safe PCM-preserving optimization was identified in the
+remaining audit time; the only known candidates are micro-optimizations (precomputing CART
+symbol lengths, hoisting repeated checks), which are small and were not measured on a
+device.
+
 ## Open items (not fixed; reasons)
 
 * **OneCore FST scatter pool**: built as a compile option and measured on this 2-vCPU VM;

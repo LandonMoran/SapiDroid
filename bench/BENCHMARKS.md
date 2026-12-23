@@ -540,6 +540,31 @@ voices had identical sample counts, per-call digests and `all_digest` (`MISMATCH
 * **Fixed — APM non-regular path reopen:** `zb_apm_map` reopened non-regular paths and
   hung `onecore_bounds_host_test`; fixed in `c8c37d2` so the bounds suite completes.
 
+## Final audit rerun — 2026-12-23 (bounds and OOM hardening)
+
+The final full-codebase audit added input-validation and allocation-failure checks across
+all four engines and the Kotlin/JNI layer. PCM was rechecked against the pre-audit build
+for all 20 voices x 4 texts on x86_64: **80/80 identical** (samples, per-call digest and
+`all_digest`), and both AArch64 (`qemu-aarch64-static` 7.2.0) and ARMv7 (`qemu-arm-static`
+7.2.0) matched **80/80** with the pre-audit baseline / x86 musl reference.
+
+Audit checks are not free on the small engines. Paired pre-audit vs post-audit 7-rep
+medians (`ROUNDS=15`, text 0, interleaved order):
+
+| Engine | Voice | Pre-audit ttfp (ms) | Post-audit ttfp (ms) | Pre-audit total (ms) | Post-audit total (ms) |
+|---|---|---:|---:|---:|---:|
+| SAPI 4 | Sam | 0.937 | 0.944 | 3.514 | 3.531 |
+| SAPI 5 | Sam | 0.218 | 0.217 | 1.937 | 1.939 |
+| Anna | Anna | 0.538 | 0.595 | 2.065 | 2.123 |
+| OneCore | David | 0.796 | 0.849 | 2.539 | 2.600 |
+| OneCore | Zira | 0.937 | 0.986 | 3.401 | 3.448 |
+| OneCore | Eva | 11.018 | 11.066 | 14.305 | 14.309 |
+
+The 3-rep 20-voice sweep also had 0 digest mismatches; small-engine totals moved by about
+1-6% (bounds checks in the front end), while Eva was unchanged within noise. Matilda's
+neural timing is noisy on this shared 2-vCPU VM (3-rep medians varied widely between
+reps), so the paired table above is the reliable audit delta. No PCM changed.
+
 ## What is left untested
 
 * Real Android device/emulator timing (binder, `AudioTrack`, first-chunk scheduling,

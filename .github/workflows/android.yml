@@ -148,6 +148,41 @@ jobs:
             -lm -o "$RUNNER_TEMP/sapi5_voice_bounds_test"
           "$RUNNER_TEMP/sapi5_voice_bounds_test"
           python3 bench/test_report.py
+      - name: Test audit regressions
+        run: |
+          SAN="-fsanitize=address,undefined -fno-sanitize-recover=undefined -g -O1"
+          cc -std=c99 $SAN -Iapp/src/main/cpp/anna app/src/test/native/anna_audit_test.c \
+            app/src/main/cpp/anna/anna_tts.c app/src/main/cpp/anna/anna_norm.c app/src/main/cpp/anna/anna_units.c \
+            app/src/main/cpp/anna/anna_lts.c app/src/main/cpp/anna/anna_voice.c app/src/main/cpp/anna/anna_render.c \
+            app/src/main/cpp/anna/anna_lex.c app/src/main/cpp/anna/anna_morph.c app/src/main/cpp/anna/anna_pos.c \
+            app/src/main/cpp/anna/anna_prosody.c app/src/main/cpp/anna/anna_dec_wmav.c -lm \
+            -o "$RUNNER_TEMP/anna_audit_test"
+          "$RUNNER_TEMP/anna_audit_test"
+          cc -std=c99 $SAN -D_DEFAULT_SOURCE -Iapp/src/main/cpp/sapi4/lib -Iapp/src/main/cpp/sapi4/src \
+            -Iapp/src/main/cpp/sapi4/port -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            app/src/test/native/sapi4_audit_test.c app/src/main/cpp/sapi4/src/containers.c \
+            app/src/main/cpp/sapi4/src/voices.c app/src/main/cpp/sapi4/src/effect.c app/src/main/cpp/sapi4/src/queue.c \
+            app/src/main/cpp/sapi4/src/userlex.c app/src/main/cpp/sapi4/src/fe_lexer.c app/src/main/cpp/sapi4/src/tags.c \
+            app/src/main/cpp/sapi4/src/fe_text.c app/src/main/cpp/sapi4/src/fe_small.c app/src/main/cpp/sapi4/src/synload.c \
+            app/src/main/cpp/sapi4/src/fe_input.c app/src/main/cpp/sapi4/src/fe_split.c app/src/main/cpp/sapi4/src/vcrt.c \
+            -lm -o "$RUNNER_TEMP/sapi4_audit_test"
+          "$RUNNER_TEMP/sapi4_audit_test"
+          cc -std=c99 $SAN -Iapp/src/main/cpp/sapi5 app/src/test/native/sapi5_audit_test.c -lm \
+            -o "$RUNNER_TEMP/sapi5_audit_test"
+          "$RUNNER_TEMP/sapi5_audit_test"
+          cc -std=c99 $SAN -Iapp/src/main/cpp/sapi5 -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            app/src/test/native/sapi5_front_audit_test.c -lm -o "$RUNNER_TEMP/sapi5_front_audit_test"
+          "$RUNNER_TEMP/sapi5_front_audit_test"
+          cc -std=c99 $SAN -Iengine engine/tests/onecore_audit_test.c engine/*.c -lm -pthread \
+            -o "$RUNNER_TEMP/onecore_audit_test"
+          "$RUNNER_TEMP/onecore_audit_test"
+          cc -std=c99 $SAN -Iengine -Wl,--wrap=realloc,--wrap=calloc \
+            engine/tests/onecore_audit_oom_test.c engine/*.c -lm -pthread \
+            -o "$RUNNER_TEMP/onecore_audit_oom_test"
+          "$RUNNER_TEMP/onecore_audit_oom_test"
+          cc -std=c99 $SAN -Iengine -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc \
+            engine/tests/zf_audit_test.c engine/*.c -lm -pthread -o "$RUNNER_TEMP/zf_audit_test"
+          "$RUNNER_TEMP/zf_audit_test"
       - name: Build and test
         run: ./gradlew :app:testDebugUnitTest :app:assembleDebug --console=plain
       - uses: actions/upload-artifact@v4
