@@ -58,8 +58,10 @@ used the extracted folders under `/tmp/sd-voices`:
   texts = 80 runs**, ARM NEON produced the same sample count and PCM digest as the x86
   baseline/current build. SAPI 4 was compared against an x86 musl build because one SAPI 4
   text differs between glibc and musl `libm` (see below); SAPI 5, Anna and OneCore matched
-  the glibc baseline/current directly. Both `armv5` scalar and `armv7-a+neon` ARM builds of
-  the OneCore engine also compile cleanly with `arm-linux-musleabihf-gcc`.
+  the glibc baseline/current directly. The same 80 cases were also cross-compiled static for
+  ARMv7 (`arm-linux-musleabihf-gcc`, `-march=armv7-a -mfpu=neon -mfloat-abi=hard`) and run
+  under `qemu-arm-static` 7.2.0: 76/80 match; the four OneCore Eva texts differ on ARMv7 at
+  baseline too (details below).
 * `tts_bench` records an FNV-1a digest of every utterance's PCM and `all_digest` over the
   whole call sequence. SAPI 4 and SAPI 5 use a continuing RNG, so their per-call digest
   changes between calls by design (`stable=false`); baseline and final match per call and
@@ -226,12 +228,15 @@ costs not present here.
 * AArch64 cross build: `aarch64-linux-musl-gcc` 11.2.1, static `-O3 -ffp-contract=off
   -fno-fast-math -fno-finite-math-only`, all four engine harness binaries built and run
   under `qemu-aarch64-static` 7.2.0.
-* ARMv7 checks: `arm-linux-musleabihf-gcc` built the OneCore engine with its default
-  ARMv5/scalar target and with `-march=armv7-a+neon`; both compile. There is no
-  `qemu-arm` here, so ARMv7 binaries were not run.
+* ARMv7 check: `arm-linux-musleabihf-gcc` 11.2.1 built all four engine harnesses static
+  with `-march=armv7-a -mfpu=neon -mfloat-abi=hard`, and all 20 voices x 4 texts ran under
+  `qemu-arm-static` 7.2.0 (installed from the multiarch 7.2.0-1 release). 76/80 cases
+  match baseline; all four OneCore Eva texts differ. The same Eva digest is produced by
+  the baseline d56a82e ARMv7 build and by a VFPv3 scalar-only ARMv7 build, so the mismatch
+  is pre-existing 32-bit ARM numeric behavior, not this tree's changes.
 * **Not measured:** native phone speed of the NEON paths, audio callback/binder timing on
-  Android, bionic-vs-glibc math edge cases, and an actual arm64-v8a APK build. QEMU proves
-  bit equality only.
+  Android, bionic-vs-glibc math edge cases, and an actual arm64-v8a or armeabi-v7a APK
+  build. QEMU proves bit equality only.
 
 ## Cleanup and bug-audit status
 
@@ -321,9 +326,9 @@ The cleanup and full bug hunt are recorded in `docs/BUGS.md`. All fixed corrupt-
 ## What is left to try
 
 * **ARM/NEON on-device measurement and APK build**: the NEON ports are cross-compiled and
-  qemu-verified bit-exact, but native phone speed, arm64-v8a APK packaging and Android
-  bionic math edge cases still need a CI/NDK build and a real device. ARMv7 was
-  compile-checked only.
+  qemu-verified bit-exact on AArch64; ARMv7 ran under qemu and matched 76/80 (the four
+  OneCore Eva texts differ at baseline too). Native phone speed, arm64-v8a/armeabi-v7a APK
+  packaging and Android bionic math edge cases still need a CI/NDK build and a real device.
 * **Eva recurrent weight stream**: Eva's per-step V matvec reads ~0.65 MB of int8 weights
   per LSTM step (~83 MB per utterance) and is L2/L3-bandwidth bound; rows are already
   contiguous, and the recurrent layers remain single-threaded. An exact multi-thread or
@@ -375,36 +380,52 @@ sample counts and per-call/all-sequence PCM digests (`samples`, `digest`, `all_d
 
 | Engine | Voice | Baseline ttfp (ms) | Final ttfp (ms) | Speed-up | Baseline total (ms) | Final total (ms) | Baseline open (ms) | Final open (ms) | Baseline cold ttfp (ms) | Final cold ttfp (ms) | Baseline cold total (ms) | Final cold total (ms) | PCM same |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
-| SAPI 4 | Sam | 1.059 | 0.944 | 1.12x | 3.749 | 3.506 | 3.313 | 3.389 | 1.159 | 1.108 | 3.926 | 3.745 | yes |
-| SAPI 4 | Mike | 1.052 | 0.945 | 1.11x | 4.078 | 3.823 | 3.558 | 3.558 | 1.142 | 1.042 | 4.211 | 3.956 | yes |
-| SAPI 4 | Mary | 1.052 | 0.944 | 1.11x | 3.995 | 3.743 | 3.596 | 3.632 | 1.115 | 1.027 | 4.112 | 3.867 | yes |
-| SAPI 5 | Sam | 0.296 | 0.218 | 1.36x | 2.556 | 1.929 | 1.240 | 1.138 | 0.381 | 0.411 | 2.791 | 2.873 | yes |
-| SAPI 5 | Mike | 0.761 | 0.496 | 1.53x | 2.814 | 1.816 | 1.350 | 1.195 | 0.913 | 0.960 | 3.041 | 3.256 | yes |
-| SAPI 5 | Mary | 0.733 | 0.448 | 1.64x | 2.590 | 1.649 | 1.365 | 1.276 | 0.871 | 0.935 | 2.742 | 2.988 | yes |
-| Anna | Anna | 1.862 | 0.536 | 3.47x | 14.858 | 2.063 | 6.437 | 5.672 | 2.256 | 1.914 | 15.238 | 11.907 | yes |
-| OneCore | David | 0.815 | 0.821 | 0.99x | 2.922 | 2.804 | 13.025 | 5.542 | 1.188 | 1.334 | 3.376 | 3.385 | yes |
-| OneCore (synthetic) | Zira | 3.600 | 0.939 | 3.83x | 3.715 | 3.396 | 10.708 | 5.415 | 4.017 | 1.340 | 4.136 | 3.931 | yes |
-| OneCore (synthetic) | Mark | 3.606 | 0.930 | 3.88x | 3.717 | 3.423 | 10.581 | 5.320 | 3.998 | 1.300 | 4.117 | 3.837 | yes |
-| OneCore (neural) | Eva | 40.060 | 11.299 | 3.55x | 40.154 | 14.511 | 10.348 | 5.692 | 41.698 | 11.821 | 41.799 | 15.028 | yes |
-| OneCore (neural) | Sarah | 18.522 | 8.230 | 2.25x | 18.648 | 11.729 | 10.089 | 5.702 | 18.714 | 8.894 | 18.835 | 12.400 | yes |
-| OneCore (neural) | Matilda | 16.178 | 4.285 | 3.78x | 16.297 | 6.592 | 10.334 | 5.621 | 16.632 | 6.272 | 16.750 | 8.585 | yes |
-| OneCore (synthetic) | George | 3.824 | 0.939 | 4.07x | 3.945 | 3.611 | 10.759 | 5.909 | 4.332 | 1.354 | 4.507 | 4.100 | yes |
-| OneCore (synthetic) | Susan | 4.086 | 1.005 | 4.07x | 4.219 | 3.823 | 10.710 | 5.446 | 4.571 | 1.368 | 4.703 | 4.273 | yes |
-| OneCore | Hazel | 0.894 | 0.893 | 1.00x | 3.105 | 2.970 | 11.560 | 5.291 | 1.234 | 1.291 | 3.522 | 3.465 | yes |
-| OneCore | James | 0.821 | 0.818 | 1.00x | 2.928 | 2.798 | 11.223 | 5.331 | 1.144 | 1.201 | 3.321 | 3.293 | yes |
-| OneCore | Linda | 0.821 | 0.816 | 1.01x | 2.824 | 2.706 | 12.008 | 5.528 | 1.167 | 1.256 | 3.272 | 3.220 | yes |
-| OneCore | Richard | 0.798 | 0.794 | 1.01x | 2.772 | 2.653 | 11.510 | 5.389 | 1.132 | 1.230 | 3.170 | 3.174 | yes |
-| OneCore | Catherine | 0.846 | 0.843 | 1.00x | 2.939 | 2.814 | 11.731 | 5.371 | 1.224 | 1.262 | 3.382 | 3.309 | yes |
+| SAPI 4 | Sam | 1.083 | 0.958 | 1.13x | 3.777 | 3.573 | 3.492 | 3.643 | 1.156 | 1.089 | 4.031 | 3.720 | yes |
+| SAPI 4 | Mike | 1.060 | 0.960 | 1.10x | 4.093 | 3.890 | 3.757 | 3.935 | 1.148 | 1.035 | 4.282 | 4.140 | yes |
+| SAPI 4 | Mary | 1.087 | 0.937 | 1.16x | 4.038 | 3.812 | 3.777 | 4.073 | 1.171 | 1.136 | 4.339 | 4.040 | yes |
+| SAPI 5 | Sam | 0.308 | 0.221 | 1.39x | 2.653 | 1.940 | 1.223 | 1.269 | 0.386 | 0.431 | 2.715 | 3.016 | yes |
+| SAPI 5 | Mike | 0.775 | 0.494 | 1.57x | 2.840 | 1.828 | 1.406 | 1.387 | 0.942 | 1.000 | 3.246 | 3.360 | yes |
+| SAPI 5 | Mary | 0.740 | 0.450 | 1.64x | 2.599 | 1.658 | 1.431 | 1.410 | 0.901 | 1.003 | 2.888 | 3.061 | yes |
+| Anna | Anna | 1.954 | 0.547 | 3.57x | 14.991 | 2.077 | 6.647 | 7.091 | 2.310 | 2.037 | 15.453 | 12.319 | yes |
+| OneCore | David | 0.820 | 0.826 | 0.99x | 2.930 | 2.830 | 13.210 | 7.260 | 1.211 | 1.493 | 3.413 | 3.570 | yes |
+| OneCore | Zira | 3.628 | 1.009 | 3.60x | 3.743 | 3.476 | 11.077 | 5.887 | 4.091 | 1.440 | 4.215 | 4.014 | yes |
+| OneCore | Mark | 3.635 | 0.976 | 3.72x | 3.753 | 3.478 | 10.820 | 5.911 | 4.112 | 1.399 | 4.222 | 4.009 | yes |
+| OneCore | Eva | 40.765 | 11.600 | 3.51x | 40.862 | 14.863 | 10.663 | 6.344 | 41.510 | 12.383 | 41.608 | 15.622 | yes |
+| OneCore | Sarah | 19.005 | 7.440 | 2.55x | 19.128 | 10.974 | 10.773 | 6.183 | 19.721 | 7.926 | 19.850 | 11.527 | yes |
+| OneCore | Matilda | 16.527 | 6.568 | 2.52x | 16.644 | 8.876 | 10.272 | 6.092 | 17.133 | 7.048 | 17.250 | 9.357 | yes |
+| OneCore | George | 3.845 | 0.967 | 3.98x | 3.962 | 3.648 | 10.672 | 5.862 | 4.304 | 1.409 | 4.420 | 4.192 | yes |
+| OneCore | Susan | 4.096 | 1.038 | 3.95x | 4.237 | 3.870 | 10.854 | 5.837 | 4.584 | 1.449 | 4.715 | 4.414 | yes |
+| OneCore | Hazel | 0.907 | 0.922 | 0.98x | 3.125 | 3.014 | 11.895 | 5.823 | 1.264 | 1.367 | 3.580 | 3.569 | yes |
+| OneCore | James | 0.822 | 0.838 | 0.98x | 2.929 | 2.824 | 11.584 | 5.789 | 1.182 | 1.288 | 3.411 | 3.357 | yes |
+| OneCore | Linda | 0.821 | 0.876 | 0.94x | 2.828 | 2.781 | 12.443 | 5.816 | 1.173 | 1.324 | 3.250 | 3.290 | yes |
+| OneCore | Richard | 0.803 | 0.835 | 0.96x | 2.789 | 2.713 | 11.868 | 5.882 | 1.137 | 1.289 | 3.190 | 3.247 | yes |
+| OneCore | Catherine | 0.853 | 0.888 | 0.96x | 2.944 | 2.878 | 11.862 | 5.823 | 1.223 | 1.367 | 3.401 | 3.440 | yes |
 
 ### What this rerun measured and rejected
 
+* **OneCore FST scatter pool (measured, rejected, reverted):** a compile-time option
+  (`ZF1_FSTPM_SCATTER_THREADS`) split the CSR scatter pass across two persistent pthreads
+  using per-thread counts, a prefix pass and a stable chunked scatter. On this 2-vCPU VM
+  the isolated parse loop was slower with two threads: scalar avg 4.03/4.03/4.13 ms vs
+  two-thread avg 4.66/4.81/4.45 ms (100 opens; phases: counts ~0.32 ms, prefix ~0.15 ms,
+  parallel scatter ~0.79 ms vs scalar scatter ~1.10 ms). PCM digest for David stayed
+  identical (`3e7398a9456c3545`), but the extra passes and thread creation dominate at two
+  cores. The option and code were reverted; no build flag or behavior change remains.
+* **Hardening in this tree:** OneCore FST/poly parser growth OOM and corrupt bstate, arc,
+  DLIST, label, CRF trie/weight indices now fail cleanly; SAPI 4 early-OOM helpers and
+  unitsel sites are guarded; Sapple IPA cache checks size + SHA-256; Anna `anna_norm.c`
+  full line review fixed null constructor inputs and XML lookahead cursor restore.
+  Failing-before/passing-after cases and test names are listed in `docs/BUGS.md`.
 * **Load/open path:** mapping APM/DAT read-only cut OneCore fresh-process open from about
-  10.1–13.0 ms to 5.3–5.9 ms (David 13.03 -> 5.54 ms; Zira 10.71 -> 5.42 ms; Mark
-  10.58 -> 5.32 ms). A warm 1,500-open loop showed a smaller gain (~5.8 -> ~5.2 ms) because
-  the pages were already cached; the fresh-process cold open is the user-visible win. Cold
-  first-utterance time is roughly flat (slight page-fault cost on first touch) while cold
-  total time is similar or lower (Anna 15.24 -> 11.91 ms; Matilda 16.75 -> 8.59 ms, noisy
-  two-thread scheduling). An in-memory read fallback still exists for non-POSIX targets.
+  10.3–13.2 ms to 5.8–7.3 ms in this rerun (David 13.21 -> 7.26 ms; Zira 11.08 -> 5.89 ms;
+  Mark 10.82 -> 5.91 ms). An earlier quieter run on this shared VM measured 5.3–5.9 ms
+  (David 13.03 -> 5.54; Zira 10.71 -> 5.42; Mark 10.58 -> 5.32), so the open win is real
+  but VM load shifts absolute medians. A warm 1,500-open loop showed a smaller gain
+  (~5.8 -> ~5.2 ms) because the pages were already cached; the fresh-process cold open is
+  the user-visible win. Cold first-utterance time is roughly flat (slight page-fault cost
+  on first touch) while cold total time is similar or lower (Anna 15.45 -> 12.32 ms;
+  Matilda 17.25 -> 9.36 ms, noisy two-thread scheduling). An in-memory read fallback still
+  exists for non-POSIX targets.
 * **David / OneCore synthesis:** David's synth loop is HMM/MLPG bounded; its measured ttfp
   is 0.82 ms (baseline 0.82 ms), so no change was kept there. The exact SSE2/NEON noise
   kernels in `zb_vocoder_int.c`/`zb_vocoder.c` were verified by random-vector tests and by
@@ -428,9 +449,21 @@ sample counts and per-call/all-sequence PCM digests (`samples`, `digest`, `all_d
 ### ARM / qemu final verification
 
 Rebuilt static AArch64 musl binaries from current HEAD (`-O3 -ffp-contract=off
--fno-fast-math`) and ran all 20 voices x 4 texts under `qemu-aarch64-static`: **80 cases,
-0 mismatches**, same sample counts and digests as baseline (SAPI 4 compared with x86 musl
-for the known glibc/musl `libm` rounding case; SAPI 5, Anna and OneCore compared directly
-with glibc baseline/current). Cross-compiled and ran the kernel tests under qemu AArch64:
-`anna_wmav_kernel_test` and `zb_noise_simd_host_test` both passed. ARMv7+NEON and
-ARMv5/scalar OneCore builds still compile; ARMv7 binaries were not run (no qemu-arm).
+-fno-fast-math -fno-finite-math-only`) and ran all 20 voices x 4 texts under
+`qemu-aarch64-static` 7.2.0: **80 cases, 0 mismatches**, same sample counts and digests as
+baseline (SAPI 4 compared with x86 musl for the known glibc/musl `libm` rounding case;
+SAPI 5, Anna and OneCore compared directly with glibc baseline/current). Rebuilt
+`anna_wmav_kernel_test` and `zb_noise_simd_host_test` for AArch64 and ran them under qemu:
+both passed (host x86 also passed).
+
+Rebuilt static ARMv7 musl binaries (`arm-linux-musleabihf-gcc` 11.2.1, `-march=armv7-a
+-mfpu=neon -mfloat-abi=hard`) and ran the same 80 cases under `qemu-arm-static` 7.2.0:
+**76/80 match**, with 4 mismatches all in OneCore Eva (text 0: baseline `a7661151a3c4fe46`
+vs ARMv7 `62fa770d67ce56e3`, same 37,826 samples; text 1: `72010d714bf21430` vs
+`5b4fa93cce534699`, same 79,813; text 2: `a167fae760368aae` vs `7b1dbf4a8ece5975`,
+30,849 vs 30,859 samples; text 3: `1a800b3812d6e3d9` vs `b0152b50685220e8`, same 94,641).
+The baseline d56a82e ARMv7 build reproduces the same Eva digest (`62fa770d67ce56e3`) and a
+VFPv3 scalar-only ARMv7 build also produces it, so the difference predates this turn and
+is not caused by NEON flags or the hardening changes. All other 76 cases (SAPI 4, SAPI 5,
+Anna and the other 15 OneCore voices) match baseline. Fixing the Eva ARMv7 numeric
+difference remains open.

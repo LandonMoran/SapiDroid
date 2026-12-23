@@ -4,7 +4,8 @@ Audit date: 2026-12-23. Scope: every tracked source, test, build and documentati
 file. The audit used parallel file-by-file reviews, ASan/UBSan runs, randomized
 corrupt-input tests, a scalar-vs-SIMD kernel test, and the existing native and JVM
 test suites. PCM digests stayed identical on all 20 voices and four texts on x86
-and on AArch64 under qemu-user.
+and on AArch64 under qemu-user (80/80). The new ARMv7 qemu run matched 76/80; all four
+OneCore Eva texts differ at baseline too (see open items).
 
 ## Fixed bugs (proved or high-confidence)
 
@@ -20,6 +21,7 @@ and on AArch64 under qemu-user.
 | Voice installer | Truncated `Data.Cab` entry accepted when Inflater did not finish | `DownloadCheckTest` | Throw `IOException` when stream is unfinished |
 | File download | HTTP 200 after a partial file reset the file but reported old progress | `DownloadCheckTest` local HTTP server | Start progress at 0 after reset |
 | Sapple voice extract | Failed copy left a partial file in place | Sapple extraction path | Write `.part` and move atomically |
+| Sapple voice cache | Cached IPA was accepted by size only; a 199,534,081-byte sparse wrong-content file passed (`PROBE_FAIL`) | `SappleVoicesCacheTest` (2 tests); local probe passes after (`PROBE_OK`) | Verify size and SHA-256 before use; log cache read failures |
 | TTS service | Warm-up/load thread could publish a worker after `onDestroy`, leaking a bound process | Lifecycle review / compile check | Locked `publishWorker` / `takeWorkerOnDestroy`; retire late workers |
 | TTS service | `onDestroy` could block the main thread up to 5 s | Lifecycle review | Retire worker and close fallback on a daemon thread |
 | Fallback TTS | Candidate construction/init exception could leak candidates or abort fallback | Review | Log and continue to the next engine; close candidates on failure; catch binder `stop`/`close` errors |
@@ -54,6 +56,7 @@ and on AArch64 under qemu-user.
 | OneCore load | Whole APM and DAT files were copied into private memory on every open (cold open ~10–13 ms) | Fresh-process open benchmark, ASan tests | Read-only `mmap` with portable read fallback; `zb_apm_unload` unmaps; DAT padding no longer required |
 | FST PM post filter | `sbuf_add` ignored allocation failure; `zf1_post_words`/`zf1_post_sentence` returned success with a partial buffer | `zf1_post_oom_host_test` (realloc fail injection, before/after) | Propagate failure, free partial buffers, return -1 |
 | FST/poly loader | Unchecked allocations and corrupt indices could null-deref or read past tables | `zf1_loader_hardening_host_test` ASan/UBSan (2 OOM + 5 corrupt cases) | Check `zf1_pron_set`, rule/word tables, network category/state/arc bounds and allocation failures |
+| FST/poly parser (residual) | Runtime parse growth (`ht_grow`/`ht_set`, `list_add`, `new_edge`, `ag_alloc`, `poslist`, `map_list`/`map_add`, tree/result allocations) and CRF template args/acronym temporary allocations leaked or crashed on OOM; corrupt bstate/arc/DLIST/label/trie/weight indices read past tables | `zf1_loader_hardening_host_test` ASan/UBSan/LSan: before fix `net_parse_bstate_oob` heap-buffer-overflow, `net_parse_arc_oob` SEGV, `net_parse_oom_sweep` null store, `poly_crf_zero_labels` SEGV, `poly_crf_trie_oob` heap-buffer-overflow, `poly_crf_oom` 90 bytes/6 allocations leaked; all 13 cases pass after | Transactional growth and OOM propagation through parser; checked rule/B/arc/DLIST/label/trie/weight reads; clean partial CRF args; hardened acronym tokens |
 | OneCore SIMD | Noise excitation loops were scalar; output had to stay bit-identical | `zb_noise_simd_host_test` (x86 and qemu AArch64), 20-voice PCM digests | Exact SSE2/NEON signed-multiply/truncating-shift kernel; scalar tail and fallback |
 
 ### Anna engine
@@ -71,6 +74,7 @@ and on AArch64 under qemu-user.
 | Thread safety | Lazy statics (`g_win`, `vol_gain`, front-end scratch), `anna_have_avx2` data race, pitch table reload leak | Concurrent two-instance PCM hash test; code review | Per-call/thread-local scratch, atomic CPU cache, free on reload |
 | LTS | String-table offsets could point outside buffer | `anna_edge_bounds_test` malformed offsets | Validate offsets before use |
 | WMAV kernels | `synth16` lags 4–16 and `fir16` did four scalar passes | `anna_wmav_kernel_test` scalar reference sections; x86 and qemu AArch64 | Exact SSE2/NEON four-lane paths (same k order, no contraction) |
+| Normalizer | Full 4,145-line review found null reads in `anna_norm_new(NULL)` / `anna_norm_new_w(NULL,0)` and lost trailing special XML fragments after a failed ZIP lookahead consumed the cursor (`TX<silence/>`) | `anna_norm_bounds_test` ASan/UBSan/LSan; four Anna voice digests match baseline | Null checks; restore `fe`/`e`/`fi`/cursor on failed lookahead; no other line-level defect found |
 
 ### SAPI 4 and SAPI 5
 
@@ -83,6 +87,7 @@ and on AArch64 under qemu-user.
 | SAPI 4 runtime | Empty `vc_stm_read` passed NULL to `memcpy`; stream bounds unchecked | `sapi4_voice_bounds_test` / review | NULL/bounds handling; feature macro for `strdup` |
 | SAPI 4 lifecycle | `s4_close` leaked inner buffers and word slots (140th open failed); failed opens leaked and reserved engine slots; double frees | `sapi4_lifecycle_test` + allocation-wrap ASan/LSan (208,364 bytes / 133 allocations leaked before; 140 cycles failed at open 128) | Transactional open/close cleanup across `sapi4tts.c` and SAPI 4 helpers; reuse word/engine slots; no double free |
 | SAPI 4 containers | Full hash table infinite loop, `str_dup0` NULL, out-of-range phoneset, line parse OOB | Voice tests | Bounds and allocation fixes |
+| SAPI 4 early OOM / unitsel | Shared helpers (`intvec_reserve`, `vecarray_init`, `blob_copy80`, `vc_FindFirstFileA`, `wide_path`, `lex_pron_*`, `user_lex_*`, `fe_*`, `unitsel` recs/cap/lattice/append) could null-deref, leak or return success on OOM; unitsel accepted corrupt indices | `sapi4_oom_hardening_test` ASan/UBSan/LSan: before fix `find_realloc_fail`, `find_second_realloc_fail`, `find_strdup_fail`, `prosody_cap_oob`, `intvec_oom`, `vecarray_init_oom`, `blob_copy_oom`, `lattice_apply_realloc_oom`, `user_lex_null`, `user_lex_builtin_oom`, `user_lex_load_oom`; all 12 pass after | Allocation/index checks, partial-load cleanup, `intvec_reserve` status return; corrected the residual sites that had been mislabeled SAPI 5 (`unitsel.c` is SAPI 4) |
 | SAPI 4 voices | `voc_inventory_load`, `alt_parse`, `alt_units_load`, `unit_init`, senone header/tree/lookup and `unitsel` trusted corrupt voice data | `sapi4_voice_bounds_test` ASan/UBSan; 24 random VCE opens | Bounded parsers, checks, leak cleanup, table/index checks |
 | SAPI 5 effects | `sam_tts_set_effect` freed old engine before reload; failed reload left NULL engine; huge/negative XML silence | `sapi5_set_effect_test` | Transactional reload; clamp silence; safe allocation failure |
 | SAPI 5 voice/synth | `.spd` sections, LSF/FFT/units/codebook/noise bounds and synthesis durations could overflow or read OOB | `sapi5_voice_bounds_test` ASan/UBSan | Section/offset/count checks, duration and epoch guards |
@@ -108,39 +113,32 @@ and on AArch64 under qemu-user.
 
 ## Open items (not fixed; reasons)
 
-* **OneCore residual loader OOM/corrupt-index paths**: `zf1_fst.c` runtime growth helpers
-  (`ht_grow`/`ht_set`, `list_add`, `new_edge`, `ag_alloc`, `poslist`, `map_list`/`map_add`,
-  `tn_add`, `collect`), `zf1_poly.c` CRF/trie internals and `zf1_acro_apply` temporary
-  allocations are not exhaustively failure-checked. The tested loader paths are fixed; a
-  complete fix needs error propagation through the parser and a parse-time OOM harness.
-* **SAPI 4 remaining hardening**: some shared port helpers (`vc_FindFirstFileA`,
-  `vc_MultiByteToWideChar_cp1252`, `user_lex_builtin`) can crash on very early OOM; shared
-  voice/lexicon data and the DLL image are intentionally process-lifetime. UBSan also reports
-  pre-existing packed/misaligned SAPI 4 structures on voice loads.
-* **SAPI 5 `unitsel.c`**: residual unchecked allocation/index sites were not all
-  converted; the main synthesis paths are covered.
-* **Sapple voice cache**: cached IPA files are still checked by size, not SHA-256.
-* **Anna `anna_norm.c`**: 4,100 lines were reviewed by risky-area inspection and
-  3,000-input ASan fuzzing, not a full manual line review. Some loader error paths call
-  `snprintf(err, errlen, ...)` without guarding `err == NULL` if that matters to embedders.
-* **ARMv7 runtime**: ARMv5/scalar and ARMv7+NEON build compile, but there is no
-  `qemu-arm` here, so ARMv7 binaries were not run. AArch64 NEON was run under qemu-user.
-* **Device timing**: no Android device/emulator, real binder/AudioTrack timing, bionic
-  `libm` edge cases, or APK/NDK/Gradle build was run. Kotlin changes were compile-checked
-  with stubs and `UiCallbackGateTest`, not device-tested.
-* **Untested safe avenue next turn**: split the OneCore FST CSR scatter across a
-  persistent worker pool (it costs ~0.76 ms/open on x86); measure on real multi-core
-  hardware before keeping. Eva recurrent layers still run single-threaded: their V matrix
-  is ~0.65 MB per LSTM step and each step is memory-bound; a pooled output-row split would
-  need several synchronizations per step and was not kept without a measured win.
+* **OneCore FST scatter pool**: built as a compile option and measured on this 2-vCPU VM;
+  two threads were slower than scalar (avg 4.66/4.81/4.45 ms vs 4.03/4.03/4.13 ms per open,
+  100 opens; PCM David digest `3e7398a9456c3545` unchanged). Rejected and reverted; a real
+  >2-core device was not available to test.
+* **ARMv7 Eva numeric difference**: qemu-arm-static 7.2.0 is installed and the 20x4 run
+  matched 76/80 cases; the four OneCore Eva texts differ. Baseline d56a82e ARMv7 and a
+  VFPv3 scalar ARMv7 build produce the same Eva digest, so this is pre-existing 32-bit ARM
+  arithmetic/libm behavior, not a regression. It needs a fix or explicit limitation before
+  claiming bit-exact armeabi-v7a PCM.
+* **SAPI 4 remaining notes**: shared voice/lexicon data and the DLL image are intentionally
+  process-lifetime; UBSan reports pre-existing packed/misaligned SAPI 4 structures on voice
+  loads. Early-OOM helpers and unitsel residual sites are fixed.
+* **Sapple / device verification**: Sapple cache hash logic is covered by a local JUnit test
+  with stubs; the full Gradle test, APK build and bionic `libm` edge cases were not run.
+* **Untested safe avenues**: scatter pool on real >2-core hardware (lost on 2 vCPUs);
+  Eva recurrent LSTM rows are single-threaded and memory-bound (~0.65 MB V matrix per
+  step), so an exact pooled output-row split or compression scheme remains untested.
+  Device timing (binder/AudioTrack/NDK/APK) remains untested.
 * **Rejected (measured / proof)**: linked-list FST adjacency (saves scatter but adds ~1 MB
   per voice and slows FST matching/ttfp); two-pass arc parse (+~1.1 ms); branchless varint
-  decode (slower than branchy); SAPI 4 `dsp_allpole` and SAPI 5 `lpc_filter` (each tap
-  rounds to float in order, so samples/taps cannot be lane-parallel); Anna lags 1–3 and
-  OneCore/David all-pole recurrence (serial rounding dependency); Android per-chunk
-  `setRate`/`setPitch`/`toByteArray` setup (handles already cached; one small JNI call per
-  chunk, no measurable gain); Eva weight layout change (weights already contiguous row-major;
-  gathers would not help).
+  decode (slower than branchy); scatter pool on 2 vCPUs (slower, see above); SAPI 4
+  `dsp_allpole` and SAPI 5 `lpc_filter` (each tap rounds to float in order, so samples/taps
+  cannot be lane-parallel); Anna lags 1–3 and OneCore/David all-pole recurrence (serial
+  rounding dependency); Android per-chunk `setRate`/`setPitch`/`toByteArray` setup (handles
+  already cached; no measurable gain); Eva weight layout change (weights already contiguous
+  row-major; gathers would not help).
 
 ## Rerun
 
