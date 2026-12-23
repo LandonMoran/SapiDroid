@@ -7,6 +7,14 @@
 #include <string.h>
 #include <math.h>
 #include "zb_internal.h"
+
+/* Exact-order specialisations, on by default (1 = on, 0 = off). */
+#ifndef ZB_POLE_24
+#define ZB_POLE_24 1
+#endif
+#ifndef ZB_SOFTCLIP_FAST
+#define ZB_SOFTCLIP_FAST 1
+#endif
 #include "zb_voctab.h"
 #if defined(__aarch64__) && defined(__ARM_NEON)
 #include <arm_neon.h>
@@ -469,6 +477,9 @@ static void lsp2lpc(const float *c, int p, float *a) {
 
 static short softclip(float y)
 {
+#if ZB_SOFTCLIP_FAST
+    if (y <= 31000.0f && y >= -31000.0f) return (short)(int)y;
+#endif
     double x = fabs((double)y);
     if (x > 31000.0) {
         float r = (float)(32767.0 - exp((x - 31000.0) * -1.0 * 0.0005000000237487257) * 1767.0);
@@ -498,6 +509,29 @@ static void synth(const float *lsf, int p, const float *gain, const float *exc, 
         for (;;) {
             int bad = 0;
             tries++;
+#if ZB_POLE_24
+            if (p == 24) {
+                for (n = 0; n < shift; n++) {
+                    float acc = g * exc[u * shift + n];
+                    const float *bp = B + n;
+                    acc = acc - bp[23] * a[0]; acc = acc - bp[22] * a[1];
+                    acc = acc - bp[21] * a[2]; acc = acc - bp[20] * a[3];
+                    acc = acc - bp[19] * a[4]; acc = acc - bp[18] * a[5];
+                    acc = acc - bp[17] * a[6]; acc = acc - bp[16] * a[7];
+                    acc = acc - bp[15] * a[8]; acc = acc - bp[14] * a[9];
+                    acc = acc - bp[13] * a[10]; acc = acc - bp[12] * a[11];
+                    acc = acc - bp[11] * a[12]; acc = acc - bp[10] * a[13];
+                    acc = acc - bp[9] * a[14]; acc = acc - bp[8] * a[15];
+                    acc = acc - bp[7] * a[16]; acc = acc - bp[6] * a[17];
+                    acc = acc - bp[5] * a[18]; acc = acc - bp[4] * a[19];
+                    acc = acc - bp[3] * a[20]; acc = acc - bp[2] * a[21];
+                    acc = acc - bp[1] * a[22]; acc = acc - bp[0] * a[23];
+                    B[n + 24] = acc;
+                    if (tries < 5 && (acc > 31000.0f || acc < -31000.0f)) { bad = 1; break; }
+                    out[u * shift + n] = softclip(acc);
+                }
+            } else
+#endif
             for (n = 0; n < shift; n++) {
                 float acc = g * exc[u * shift + n];
                 for (k = 0; k < p; k++) acc = acc - B[n + p - 1 - k] * a[k];
