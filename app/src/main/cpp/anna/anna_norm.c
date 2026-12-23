@@ -2935,7 +2935,12 @@ static int h_state_zip(anna_norm *nm, int **out, anna_wlist *l)
     r = adv(nm, &nm->p, &nm->fe, &nm->fi, &sp);
     if (r < 0) return r;
     if (!nm->p) {
+        /* The lookahead consumed trailing special fragments before reaching the end: restore the
+         * whole cursor so the tokenizer can emit those fragments instead of losing them. */
         nm->p = p0;
+        nm->fe = fe0;
+        nm->e = e0;
+        nm->fi = fi0;
         return DECLINE;
     }
     nm->e = strip_trailing(token_end(nm->p, nm->fe));
@@ -4070,6 +4075,7 @@ static anna_norm *norm_new(wc *buf, int n, int flags)
 anna_norm *anna_norm_new_w(const uint16_t *text, int len, int flags)
 {
     wc *buf;
+    if (!text) return NULL;
     if (len < 0) {
         len = 0;
         while (text[len]) len++;
@@ -4084,9 +4090,12 @@ anna_norm *anna_norm_new_w(const uint16_t *text, int len, int flags)
 
 anna_norm *anna_norm_new(const char *utf8, int flags)
 {
-    size_t i = 0, len = strlen(utf8);
+    size_t i = 0, len;
     int n = 0;
-    wc *buf = walloc_guarded((int)len);
+    wc *buf;
+    if (!utf8) return NULL;
+    len = strlen(utf8);
+    buf = walloc_guarded((int)len);
     if (!buf) return NULL;
     while (i < len) { /* UTF-8 -> UTF-16 (invalid bytes read as Windows-1252) */
         unsigned c = (unsigned char)utf8[i], cp = c;
