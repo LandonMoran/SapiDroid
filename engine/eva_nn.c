@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <limits.h>
 #if defined(__unix__) || defined(__ANDROID__)
 #include <pthread.h>
 #include <unistd.h>
@@ -35,13 +36,17 @@
 #endif
 
 uint8_t *eva_map_file(const char *path, long *size, size_t *maplen) {
-    FILE *f = fopen(path, "rb");
+    FILE *f;
     uint8_t *p;
     long n;
-    *maplen = 0;
+    if (!path || !size || !maplen) return NULL;
+    *maplen = 0; *size = 0;
+    f = fopen(path, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END); n = ftell(f); fseek(f, 0, SEEK_SET);
-    if (n <= 0) { fclose(f); return NULL; }
+    if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return NULL; }
+    n = ftell(f);
+    if (n <= 0 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return NULL; }
+    if ((uint64_t)n > (uint64_t)SIZE_MAX) { fclose(f); return NULL; }
 #ifdef EVA_MMAP
     {
         void *m = mmap(NULL, (size_t)n, PROT_READ, MAP_PRIVATE, fileno(f), 0);
@@ -70,6 +75,55 @@ static float rdf(const uint8_t *p) { float f; uint32_t u = rd32(p); memcpy(&f, &
 static int pad64(int n) { return (n + 63) & ~63; }
 static void *zalloc(size_t n) { void *p = calloc(1, n ? n : 1); return p; }
 
+/* TDAT bounds checks: every offset and size is validated before making a pointer into the file. */
+#define EVA_MAX_DIM 1048576u
+static void set_err(char *err, int errlen, const char *msg) {
+    if (err && errlen > 0) snprintf(err, (size_t)errlen, "%s", msg);
+}
+static int eva_dim_ok(uint32_t v) { return v > 0 && v <= EVA_MAX_DIM; }
+static int eva_region_ok(size_t avail, uint32_t off, size_t len) {
+    return (uint64_t)off <= (uint64_t)avail && (uint64_t)len <= (uint64_t)avail - (uint64_t)off;
+}
+static int eva_mul_ok(size_t a, size_t b, size_t *out) {
+    if (a && b > SIZE_MAX / a) return 0;
+    *out = a * b;
+    return 1;
+}
+/* Check one linear layer layout.  bias_mode: 0 = heap zero bias of bias_cap floats, 1 = file bias,
+ * 2 = no bias (INT16 with the bias offset equal to the weight offset). */
+static int lin_layout_ok(int type, size_t avail, uint32_t woff, int stride, uint32_t in, uint32_t out,
+                         uint32_t boff, int bias_mode, uint32_t bias_cap, int has_rowscale, uint32_t roff) {
+    size_t nbytes, rbytes;
+    if (!eva_dim_ok(in) || !eva_dim_ok(out)) return 0;
+    if (type == EVA_LIN_INT8) {
+        uint32_t inpad = (in + 63u) & ~63u;
+        if (inpad > EVA_MAX_DIM || stride <= 0 || (uint32_t)stride < inpad) return 0;
+        if (!eva_mul_ok(out, (size_t)(uint32_t)stride, &nbytes) || !eva_region_ok(avail, woff, nbytes)) return 0;
+        if (has_rowscale && (!eva_mul_ok(out, 8, &rbytes) || !eva_region_ok(avail, roff, rbytes))) return 0;
+        if (bias_mode == 1) {
+            if (!eva_mul_ok(out, 4, &rbytes) || !eva_region_ok(avail, boff, rbytes)) return 0;
+        } else if (bias_mode == 0 && out > bias_cap) return 0;
+        return 1;
+    }
+    if (type == EVA_LIN_INT16) {
+        if (stride <= 0) return 0;
+        if (!eva_mul_ok(in, 2, &rbytes) || (uint32_t)stride < rbytes) return 0;
+        if (!eva_mul_ok(out, (size_t)(uint32_t)stride, &nbytes) || !eva_region_ok(avail, woff, nbytes)) return 0;
+        if (bias_mode == 1) {
+            if (!eva_mul_ok(out, 4, &rbytes) || !eva_region_ok(avail, boff, rbytes)) return 0;
+        } else if (bias_mode == 0 && out > bias_cap) return 0;
+        return 1;
+    }
+    if (type == EVA_LIN_SCALING) {
+        if (!eva_mul_ok(out, 4, &rbytes) || !eva_region_ok(avail, woff, rbytes)) return 0;
+        if (bias_mode == 1) {
+            if (!eva_mul_ok(out, 4, &rbytes) || !eva_region_ok(avail, boff, rbytes)) return 0;
+        } else if (bias_mode == 0 && out > bias_cap) return 0;
+        return 1;
+    }
+    return 0;
+}
+
 /* ---- MLPLinearTransform ---- */
 
 /* SSE3Int8Impl init FUN_180127050 (base FUN_180126d14) */
@@ -93,12 +147,46 @@ static int lin_init(EvaLin *L, int type, const uint8_t *W, int stride, const uin
         L->scale = (const float *)W; L->bias = (const float *)bias;
         return 0;
     }
-    return -1;                       /* float / int16 layers do not occur in Eva */
+    return -1;                       /* unsupported linear type */
 }
 
 /* x86 scalar semantics used by the engine */
 static float sse_max(float a, float b) { return a > b ? a : b; }   /* maxss a,b */
 static float sse_min(float a, float b) { return a < b ? a : b; }   /* minss a,b */
+
+static float lin8_quantize_scalar(const EvaLin *L, const float *x, int8_t *q, int16_t *q16) {
+    float mx = x[0], mn = x[0];
+    for (int i = 1; i < L->in; i++) { mx = sse_max(mx, x[i]); mn = sse_min(mn, x[i]); }
+    float am = fabsf(mn);
+    float m = (mx > am) ? mx : am;
+    float range = m * 4.0f;
+    float inv = 127.5f / range;
+    float deq = range / 127.5f;
+    for (int i = 0; i < L->in; i++) {
+        float v = inv * x[i];
+        v = v + 128.5f;
+        int t = (int)v;
+        int8_t qv = (int8_t)(uint8_t)((unsigned)t + 0x80u);
+        q[i] = qv;
+        q16[i] = qv;
+    }
+    return deq;
+}
+
+static float lin16_quantize_scalar(const EvaLin *L, const float *x, int16_t *q16) {
+    float mx = x[0], mn = x[0];
+    for (int i = 1; i < L->in; i++) { if (mx <= x[i]) mx = x[i]; if (x[i] <= mn) mn = x[i]; }
+    float am = fabsf(mn);
+    if (mx <= am) mx = am;
+    float range = mx * 8.0f;
+    float inv = 32767.5f / range, deq = range / 32767.5f;
+    for (int i = 0; i < L->in; i++) {
+        float v = x[i] * inv;
+        v = v + 32768.5f;
+        q16[i] = (int16_t)(uint16_t)((unsigned)(int)v - 0x8000u);
+    }
+    return deq;
+}
 
 /* SSE3Int8Impl forward FUN_180052810 (batch 1).  Dynamic symmetric int8 quantisation of the input:
  *   FUN_18005295c: m = max(max x, |min x|) (maxss/minss chain, then comiss), range = 4*m
@@ -109,25 +197,6 @@ static float sse_min(float a, float b) { return a < b ? a : b; }   /* minss a,b 
  * and the product range cannot overflow int32 (int8) or wraps mod 2^32 the same way for int16, so a
  * SIMD sum in a different order returns the identical value. */
 #if defined(EVA_HAVE_AVX2)
-__attribute__((target("avx2")))
-static int32_t dot8_avx2(const int16_t *restrict q16, const int8_t *restrict w, int n) {
-    int i = 0;
-    __m256i acc = _mm256_setzero_si256();
-    for (; i + 15 < n; i += 16) {
-        __m256i qv = _mm256_loadu_si256((const __m256i *)(q16 + i));
-        __m256i wv = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w + i)));
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(qv, wv));
-    }
-    __m128i lo = _mm256_castsi256_si128(acc), hi = _mm256_extracti128_si256(acc, 1);
-    __m128i s128 = _mm_add_epi32(lo, hi);
-    int32_t s = _mm_cvtsi128_si32(s128);
-    s += _mm_cvtsi128_si32(_mm_srli_si128(s128, 4));
-    s += _mm_cvtsi128_si32(_mm_srli_si128(s128, 8));
-    s += _mm_cvtsi128_si32(_mm_srli_si128(s128, 12));
-    for (; i < n; i++) s += (int32_t)q16[i] * (int32_t)w[i];
-    return s;
-}
-
 __attribute__((target("avx2")))
 static inline uint32_t hsum256_i32(__m256i a) {
     __m128i lo = _mm256_castsi256_si128(a), hi = _mm256_extracti128_si256(a, 1);
@@ -145,7 +214,8 @@ static void lin8_mv4_avx2(const int16_t *restrict q16, const int8_t *restrict W,
     for (; j + 3 < out; j += 4) {
         const int8_t *w0 = W + (size_t)j * stride, *w1 = w0 + stride, *w2 = w1 + stride, *w3 = w2 + stride;
         __m256i a0 = _mm256_setzero_si256(), a1 = a0, a2 = a0, a3 = a0;
-        for (int i = 0; i < inpad; i += 16) {
+        int i = 0;
+        for (; i + 15 < inpad; i += 16) {
             __m256i qv = _mm256_loadu_si256((const __m256i *)(q16 + i));
             __m256i wv = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w0 + i)));
             a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(qv, wv));
@@ -156,20 +226,26 @@ static void lin8_mv4_avx2(const int16_t *restrict q16, const int8_t *restrict W,
             wv = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w3 + i)));
             a3 = _mm256_add_epi32(a3, _mm256_madd_epi16(qv, wv));
         }
-        y[j] = (float)(int32_t)hsum256_i32(a0);
-        y[j + 1] = (float)(int32_t)hsum256_i32(a1);
-        y[j + 2] = (float)(int32_t)hsum256_i32(a2);
-        y[j + 3] = (float)(int32_t)hsum256_i32(a3);
+        int32_t s0 = (int32_t)hsum256_i32(a0), s1 = (int32_t)hsum256_i32(a1);
+        int32_t s2 = (int32_t)hsum256_i32(a2), s3 = (int32_t)hsum256_i32(a3);
+        for (; i < inpad; i++) {
+            s0 += (int32_t)q16[i] * (int32_t)w0[i]; s1 += (int32_t)q16[i] * (int32_t)w1[i];
+            s2 += (int32_t)q16[i] * (int32_t)w2[i]; s3 += (int32_t)q16[i] * (int32_t)w3[i];
+        }
+        y[j] = (float)s0; y[j + 1] = (float)s1; y[j + 2] = (float)s2; y[j + 3] = (float)s3;
     }
     for (; j < out; j++) {
         const int8_t *w = W + (size_t)j * stride;
         __m256i a = _mm256_setzero_si256();
-        for (int i = 0; i < inpad; i += 16) {
+        int i = 0;
+        for (; i + 15 < inpad; i += 16) {
             __m256i qv = _mm256_loadu_si256((const __m256i *)(q16 + i));
             __m256i wv = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(w + i)));
             a = _mm256_add_epi32(a, _mm256_madd_epi16(qv, wv));
         }
-        y[j] = (float)(int32_t)hsum256_i32(a);
+        int32_t s = (int32_t)hsum256_i32(a);
+        for (; i < inpad; i++) s += (int32_t)q16[i] * (int32_t)w[i];
+        y[j] = (float)s;
     }
 }
 
@@ -208,10 +284,12 @@ static int have_avx2(void) {
 }
 #endif
 #if defined(EVA_HAVE_AVX2)
+/* Vector min/max for the finite fast path; non-finite rows use lin*_quantize_scalar. */
 __attribute__((target("avx2")))
 static inline void quant_minmax_avx2(const float *x, int n, float *out_mx, float *out_mn) {
     float mx, mn;
     int i = 0;
+    if (n <= 0) { *out_mx = 0.0f; *out_mn = 0.0f; return; }
     if (n >= 8) {
         __m256 vmax = _mm256_loadu_ps(x), vmin = vmax;
         i = 8;
@@ -233,9 +311,28 @@ static inline void quant_minmax_avx2(const float *x, int n, float *out_mx, float
     *out_mx = mx; *out_mn = mn;
 }
 
-/* Exact vector form of the int8 quantisation (same mul, add, truncation and sign extension per element). */
+__attribute__((target("avx2")))
+static int lin_inputs_finite_avx2(const float *x, int n) {
+    const __m256i lim = _mm256_set1_epi32(0x7f7fffff);
+    const __m256i absm = _mm256_set1_epi32(0x7fffffff);
+    int i = 0;
+    for (; i + 7 < n; i += 8) {
+        __m256i a = _mm256_and_si256(_mm256_castps_si256(_mm256_loadu_ps(x + i)), absm);
+        __m256i bad = _mm256_cmpgt_epi32(a, lim);
+        if (!_mm256_testz_si256(bad, bad)) return 0;
+    }
+    for (; i < n; i++) {
+        uint32_t u; memcpy(&u, &x[i], 4);
+        if ((u & 0x7f800000u) == 0x7f800000u) return 0;
+    }
+    return 1;
+}
+
+/* Exact vector form of the int8 quantisation (same mul, add, truncation and sign extension per element).
+ * Non-finite inputs use the scalar routine so NaN/Inf follow the scalar min/max and cast semantics. */
 __attribute__((target("avx2")))
 static float lin8_quantize_avx2(const EvaLin *L, const float *x, int8_t *q, int16_t *q16) {
+    if (!lin_inputs_finite_avx2(x, L->in)) return lin8_quantize_scalar(L, x, q, q16);
     float mx, mn;
     quant_minmax_avx2(x, L->in, &mx, &mn);
     float am = fabsf(mn);
@@ -272,6 +369,7 @@ static float lin8_quantize_avx2(const EvaLin *L, const float *x, int8_t *q, int1
 /* Exact vector form of the int16 quantisation (same mul, add, truncation and 16-bit wrap per element). */
 __attribute__((target("avx2")))
 static float lin16_quantize_avx2(const EvaLin *L, const float *x, int16_t *q16) {
+    if (!lin_inputs_finite_avx2(x, L->in)) return lin16_quantize_scalar(L, x, q16);
     float mx, mn;
     quant_minmax_avx2(x, L->in, &mx, &mn);
     float am = fabsf(mn);
@@ -287,6 +385,9 @@ static float lin16_quantize_avx2(const EvaLin *L, const float *x, int16_t *q16) 
         __m256i t = _mm256_cvttps_epi32(v);
         t = _mm256_sub_epi32(t, _mm256_set1_epi32(0x8000));
         __m128i lo = _mm256_castsi256_si128(t), hi = _mm256_extracti128_si256(t, 1);
+        /* Truncate to the low 16 bits like the scalar cast; packs_epi32 saturates. */
+        lo = _mm_srai_epi32(_mm_slli_epi32(lo, 16), 16);
+        hi = _mm_srai_epi32(_mm_slli_epi32(hi, 16), 16);
         __m128i p16 = _mm_packs_epi32(lo, hi);
         _mm_storeu_si128((__m128i *)(q16 + i), p16);
     }
@@ -301,23 +402,16 @@ static float lin16_quantize_avx2(const EvaLin *L, const float *x, int16_t *q16) 
 
 #if defined(EVA_HAVE_NEON_A64)
 static inline int eva_neon_any_u32(uint32x4_t v) {
-#if defined(__aarch64__)
     return vmaxvq_u32(v) != 0;
-#else
-    return vgetq_lane_u32(v, 0) | vgetq_lane_u32(v, 1) | vgetq_lane_u32(v, 2) | vgetq_lane_u32(v, 3);
-#endif
 }
 static inline uint32_t eva_neon_hsum_u32(int32x4_t a) {
-#if defined(__aarch64__)
     return (uint32_t)vaddvq_s32(a);
-#else
-    uint32x4_t u = vreinterpretq_u32_s32(a);
-    return vgetq_lane_u32(u, 0) + vgetq_lane_u32(u, 1) + vgetq_lane_u32(u, 2) + vgetq_lane_u32(u, 3);
-#endif
 }
+/* Vector min/max for the finite fast path; non-finite rows use lin*_quantize_scalar. */
 static inline void quant_minmax_neon(const float *x, int n, float *out_mx, float *out_mn) {
     float mx, mn;
     int i = 0;
+    if (n <= 0) { *out_mx = 0.0f; *out_mn = 0.0f; return; }
     if (n >= 4) {
         float32x4_t vmax = vld1q_f32(x), vmin = vmax;
         i = 4;
@@ -338,7 +432,22 @@ static inline void quant_minmax_neon(const float *x, int n, float *out_mx, float
     *out_mx = mx; *out_mn = mn;
 }
 
+static int lin_inputs_finite_neon(const float *x, int n) {
+    const uint32x4_t lim = vdupq_n_u32(0x7f7fffffu), absm = vdupq_n_u32(0x7fffffffu);
+    int i = 0;
+    for (; i + 3 < n; i += 4) {
+        uint32x4_t a = vandq_u32(vreinterpretq_u32_f32(vld1q_f32(x + i)), absm);
+        if (eva_neon_any_u32(vcgtq_u32(a, lim))) return 0;
+    }
+    for (; i < n; i++) {
+        uint32_t u; memcpy(&u, &x[i], 4);
+        if ((u & 0x7f800000u) == 0x7f800000u) return 0;
+    }
+    return 1;
+}
+
 static float lin8_quantize_neon(const EvaLin *L, const float *x, int8_t *q, int16_t *q16) {
+    if (!lin_inputs_finite_neon(x, L->in)) return lin8_quantize_scalar(L, x, q, q16);
     float mx, mn;
     quant_minmax_neon(x, L->in, &mx, &mn);
     float am = fabsf(mn);
@@ -371,6 +480,7 @@ static float lin8_quantize_neon(const EvaLin *L, const float *x, int8_t *q, int1
 }
 
 static float lin16_quantize_neon(const EvaLin *L, const float *x, int16_t *q16) {
+    if (!lin_inputs_finite_neon(x, L->in)) return lin16_quantize_scalar(L, x, q16);
     float mx, mn;
     quant_minmax_neon(x, L->in, &mx, &mn);
     float am = fabsf(mn);
@@ -486,10 +596,9 @@ static void lin16_mv_batch_neon(const int16_t *restrict q, int qstride, const in
 }
 #endif
 
-static int32_t dot8(const int8_t *restrict q, const int16_t *restrict q16, const int8_t *restrict w, int n) {
+static int32_t dot8(const int8_t *restrict q, const int8_t *restrict w, int n) {
     int i = 0;
     int32_t s = 0;
-    (void)q16;
 #if defined(EVA_HAVE_SSE2)
     __m128i acc = _mm_setzero_si128();
     for (; i + 15 < n; i += 16) {
@@ -568,23 +677,7 @@ static void lin8_fwd(const EvaLin *L, const float *x, float *y) {
         deq = lin8_quantize_neon(L, x, L->q, q16);
     }
 #else
-    {
-        float mx = x[0], mn = x[0];
-        for (int i = 1; i < L->in; i++) { mx = sse_max(mx, x[i]); mn = sse_min(mn, x[i]); }
-        float am = fabsf(mn);
-        float m = (mx > am) ? mx : am;
-        float range = m * 4.0f;
-        float inv = 127.5f / range;
-        deq = range / 127.5f;
-        for (int i = 0; i < L->in; i++) {
-            float v = inv * x[i];
-            v = v + 128.5f;
-            int t = (int)v;                              /* cvttss2si */
-            int8_t qv = (int8_t)(uint8_t)((unsigned)t + 0x80u);
-            L->q[i] = qv;
-            q16[i] = qv;
-        }
-    }
+    deq = lin8_quantize_scalar(L, x, L->q, q16);
 #endif
 #if defined(EVA_HAVE_AVX2)
     if (have_avx2()) {
@@ -598,7 +691,7 @@ static void lin8_fwd(const EvaLin *L, const float *x, float *y) {
 #else
     for (int j = 0; j < L->out; j++) {
         const int8_t *w = L->W + (size_t)j * L->stride;
-        y[j] = (float)dot8(L->q, q16, w, L->inpad);
+        y[j] = (float)dot8(L->q, w, L->inpad);
     }
 #endif
     for (int j = 0; j < L->out; j++) {
@@ -655,18 +748,7 @@ static float lin16_quantize_row(const EvaLin *L, const float *x, int16_t *q16) {
 #elif defined(EVA_HAVE_NEON_A64)
     return lin16_quantize_neon(L, x, q16);
 #endif
-    float mx = x[0], mn = x[0];
-    for (int i = 1; i < L->in; i++) { if (mx <= x[i]) mx = x[i]; if (x[i] <= mn) mn = x[i]; }
-    float am = fabsf(mn);
-    if (mx <= am) mx = am;
-    float range = mx * 8.0f;
-    float inv = 32767.5f / range, deq = range / 32767.5f;
-    for (int i = 0; i < L->in; i++) {
-        float v = x[i] * inv;
-        v = v + 32768.5f;
-        q16[i] = (int16_t)(uint16_t)((unsigned)(int)v - 0x8000u);
-    }
-    return deq;
+    return lin16_quantize_scalar(L, x, q16);
 }
 
 #if defined(EVA_HAVE_AVX2)
@@ -801,13 +883,9 @@ static int eva_tanh8_avx2(__m256 x, __m256 *out)
     __m256i xsb = _mm256_and_si256(_mm256_castps_si256(arg), _mm256_set1_epi32((int)0x80000000u));
     __m256i neg_i = _mm256_cmpeq_epi32(xsb, _mm256_set1_epi32((int)0x80000000u));
 
-    __m256i gt_i = _mm256_cmpgt_epi32(hx, _mm256_set1_epi32(0x3eb17217)); /* hx > 0x3eb17218 -> compare > 0x3eb17218? fix later */
-    /* fix: hx > 0x3eb17218 */
-    gt_i = _mm256_cmpgt_epi32(hx, _mm256_set1_epi32(0x3eb17218));
+    __m256i gt_i = _mm256_cmpgt_epi32(hx, _mm256_set1_epi32(0x3eb17218));
     __m256i lt_i = _mm256_cmpgt_epi32(_mm256_set1_epi32(0x3f851592), hx);
     __m256i isA_i = _mm256_and_si256(gt_i, lt_i);
-    __m256i isB_i = _mm256_and_si256(gt_i, _mm256_xor_si256(lt_i, _mm256_set1_epi32(-1)));
-    __m256i zero = _mm256_setzero_si256();
 
     __m256 ln2hi = _mm256_castsi256_ps(_mm256_set1_epi32(0x3f317180));
     __m256 ln2lo = _mm256_castsi256_ps(_mm256_set1_epi32(0x3717f7d1));
@@ -1092,7 +1170,7 @@ static void eva_tanhf_neon_to(float *dst, const float *src, int n)
 }
 #endif
 
-#if defined(EVA_HAVE_NEON_A64) && defined(__aarch64__)
+#if defined(EVA_HAVE_NEON_A64)
 static inline float64x2_t eva_expf2_neon(float64x2_t xd)
 {
     const float64x2_t invln2n = vdupq_n_f64(0x1.71547652b82fep+5);
@@ -1203,7 +1281,7 @@ static void gate_mul(float *restrict dst, const float *restrict a, const float *
 static void sigm_fwd(float *y, int n) {
 #if defined(EVA_HAVE_AVX2)
     if (have_avx2()) { eva_sigmf_avx2(y, n); return; }
-#elif defined(EVA_HAVE_NEON_A64) && defined(__aarch64__)
+#elif defined(EVA_HAVE_NEON_A64)
     eva_sigmf_neon(y, n); return;
 #endif
     for (int i = 0; i < n; i++) y[i] = sigm(y[i]);
@@ -1218,12 +1296,21 @@ static void act_fwd(int act, float *y, int n) {
 /* CMLPDNNLayer init FUN_1801239a0.  Header (0x28 bytes, data offsets relative to header+0x28):
  *   +0 in, +4 out, +8 activation, +0xc linear type, +0x10 weight row stride, +0x14 weights, +0x18 bias,
  *   +0x1c alignment, +0x20 row scales (8-byte records), +0x24 float (unused by the int8 path) */
-static int dnn_init(EvaLayer *l, const uint8_t *h) {
+static int dnn_init(EvaLayer *l, const uint8_t *file, size_t size, size_t lo) {
+    const uint8_t *h = file + lo;
     const uint8_t *d = h + 0x28;
-    l->kind = 0; l->in = (int)rd32(h); l->out = (int)rd32(h + 4); l->act = (int)rd32(h + 8);
-    int lt = (int)rd32(h + 0xc), stride = (int)rd16(h + 0x10);
-    if (l->act != EVA_ACT_NOOP && l->act != EVA_ACT_SIGMOID && l->act != EVA_ACT_TANH) return -1;
-    if (lin_init(&l->lin, lt, d + rd32(h + 0x14), stride, d + rd32(h + 0x18), l->in, l->out, d + rd32(h + 0x20)))
+    uint32_t in = rd32(h), out = rd32(h + 4), act = rd32(h + 8), lt = rd32(h + 0xc);
+    int stride = (int)rd16(h + 0x10);
+    if (!eva_dim_ok(in) || !eva_dim_ok(out)) return -1;
+    if (act != EVA_ACT_NOOP && act != EVA_ACT_SIGMOID && act != EVA_ACT_TANH) return -1;
+    size_t avail = size - (lo + 0x28);
+    uint32_t woff = rd32(h + 0x14), boff = rd32(h + 0x18), roff = rd32(h + 0x20);
+    int bias_mode = (lt == EVA_LIN_INT16 && boff == woff) ? 2 : 1;
+    if (!lin_layout_ok((int)lt, avail, woff, stride, in, out, boff, bias_mode, 0, lt == EVA_LIN_INT8, roff))
+        return -1;
+    l->kind = 0; l->in = (int)in; l->out = (int)out; l->act = (int)act;
+    const uint8_t *rp = (lt == EVA_LIN_INT8) ? d + roff : d;
+    if (lin_init(&l->lin, (int)lt, d + woff, stride, d + boff, l->in, l->out, rp))
         return -1;
     if (lt == EVA_LIN_INT16) {   /* FUN_180126ddc: pf[1] = w * 3.0518044e-5f (0x38000080 = 1/32767.5) */
         float w = rdf(h + 0x24);
@@ -1239,28 +1326,48 @@ static int dnn_init(EvaLayer *l, const uint8_t *h) {
  * +0x28 proj rowscales, +0x30 V rowscales, +0x38 U rowscales, +0x40 gate bias, +0x4c V weights, +0x50 U weights,
  * +0x54 u16 U stride, +0x56 u16 V stride, +0x58 proj weights, +0x5c u16 proj stride (0 = no projection),
  * +0x60 peephole i (nonzero = 4 gates; 0 = coupled input/forget), +0x64 peephole f, +0x68 peephole o */
-static int lstm_init(EvaLayer *l, const uint8_t *h) {
-    l->kind = 1; l->in = (int)rd32(h); l->out = (int)rd32(h + 4);
-    l->rank = rd16(h + 0xe); l->cell = rd16(h + 0x10);
-    int ptype = rd16(h + 0x12), gtype = rd16(h + 0x14);
+static int lstm_init(EvaLayer *l, const uint8_t *h, size_t avail) {
+    uint32_t in = rd32(h), out = rd32(h + 4);
+    uint32_t rank = rd16(h + 0xe), cell = rd16(h + 0x10);
+    uint32_t ptype = rd16(h + 0x12), gtype = rd16(h + 0x14);
+    if (!eva_dim_ok(in) || !eva_dim_ok(out) || (uint64_t)in + out > EVA_MAX_DIM) return -1;
+    uint32_t ng = 4u * cell;
+    if (rank == 0 || cell == 0 || rank > ng || out > ng) return -1;
+    uint32_t catpad = (uint32_t)pad64((int)(in + out));
+    uint32_t rankpad = (uint32_t)pad64((int)rank);
+    if (catpad > EVA_MAX_DIM || rankpad > EVA_MAX_DIM) return -1;
+    int us = (int)rd16(h + 0x54), vs = (int)rd16(h + 0x56), ps = (int)rd16(h + 0x5c);
+    uint32_t Psc = rd32(h + 0x28), Vsc = rd32(h + 0x30), Usc = rd32(h + 0x38), bias = rd32(h + 0x40);
+    uint32_t Vw = rd32(h + 0x4c), Uw = rd32(h + 0x50), Pw = rd32(h + 0x58);
+    uint32_t pi = rd32(h + 0x60), pf = rd32(h + 0x64), po = rd32(h + 0x68);
+    if (pi == 0 || ps == 0) return -1;   /* only the 4-gate projected variant is ported */
+    if (!lin_layout_ok((int)gtype, avail, Uw, us, catpad, rank, 0, 0, ng, gtype == EVA_LIN_INT8, Usc)) return -1;
+    if (!lin_layout_ok((int)gtype, avail, Vw, vs, rankpad, ng, bias, 1, 0, gtype == EVA_LIN_INT8, Vsc)) return -1;
+    if (!lin_layout_ok((int)ptype, avail, Pw, ps, cell, out, 0, 0, ng, ptype == EVA_LIN_INT8, Psc)) return -1;
+    size_t plen = (size_t)cell * 4;
+    if (!eva_region_ok(avail, pi, plen) || !eva_region_ok(avail, pf, plen) || !eva_region_ok(avail, po, plen))
+        return -1;
+    l->kind = 1; l->in = (int)in; l->out = (int)out;
+    l->rank = (int)rank; l->cell = (int)cell;
     l->c0 = rdf(h + 0x18); l->h0 = rdf(h + 0x1c);
-    if (rd32(h + 0x60) == 0 || rd16(h + 0x5c) == 0) return -1;   /* only the 4-gate projected variant is ported */
-    l->catpad = pad64(l->in + l->out); l->rankpad = pad64(l->rank);
-    int ng = 4 * l->cell;
+    l->catpad = (int)catpad; l->rankpad = (int)rankpad;
     float *zeros = zalloc(sizeof(float) * (size_t)ng);          /* param_1[5]: zero bias for U and P */
     if (!zeros) return -1;
-    if (lin_init(&l->U, gtype, h + rd32(h + 0x50), rd16(h + 0x54), (const uint8_t *)zeros, l->catpad, l->rank,
-                 h + rd32(h + 0x38))) return -1;
-    if (lin_init(&l->V, gtype, h + rd32(h + 0x4c), rd16(h + 0x56), h + rd32(h + 0x40), l->rankpad, ng,
-                 h + rd32(h + 0x30))) return -1;
-    if (lin_init(&l->P, ptype, h + rd32(h + 0x58), rd16(h + 0x5c), (const uint8_t *)zeros, l->cell, l->out,
-                 h + rd32(h + 0x28))) return -1;
-    l->peep_i = (const float *)(h + rd32(h + 0x60));
-    l->peep_f = (const float *)(h + rd32(h + 0x64));
-    l->peep_o = (const float *)(h + rd32(h + 0x68));
-    size_t C = (size_t)l->cell;
-    l->c = zalloc(4 * C); l->h = zalloc(4 * (size_t)l->out); l->cat = zalloc(4 * (size_t)l->catpad);
-    l->urank = zalloc(4 * (size_t)l->rankpad); l->gates = zalloc(4 * (size_t)ng); l->tmp = zalloc(4 * C);
+    const uint8_t *urp = (gtype == EVA_LIN_INT8) ? h + Usc : h;
+    const uint8_t *vrp = (gtype == EVA_LIN_INT8) ? h + Vsc : h;
+    const uint8_t *prp = (ptype == EVA_LIN_INT8) ? h + Psc : h;
+    if (lin_init(&l->U, (int)gtype, h + Uw, us, (const uint8_t *)zeros, l->catpad, l->rank, urp)) {
+        if (l->U.bias != (const float *)zeros) free(zeros);
+        return -1;
+    }
+    if (lin_init(&l->V, (int)gtype, h + Vw, vs, h + bias, l->rankpad, (int)ng, vrp)) return -1;
+    if (lin_init(&l->P, (int)ptype, h + Pw, ps, (const uint8_t *)zeros, l->cell, l->out, prp)) return -1;
+    l->peep_i = (const float *)(h + pi);
+    l->peep_f = (const float *)(h + pf);
+    l->peep_o = (const float *)(h + po);
+    size_t C = (size_t)cell;
+    l->c = zalloc(4 * C); l->h = zalloc(4 * (size_t)out); l->cat = zalloc(4 * (size_t)catpad);
+    l->urank = zalloc(4 * (size_t)rankpad); l->gates = zalloc(4 * (size_t)ng); l->tmp = zalloc(4 * C);
     l->ig = zalloc(4 * C); l->fg = zalloc(4 * C); l->og = zalloc(4 * C); l->cnew = zalloc(4 * C); l->m = zalloc(4 * C);
     l->y = zalloc(4 * (size_t)pad64(l->out));
     return (l->c && l->h && l->cat && l->urank && l->gates && l->tmp && l->ig && l->fg && l->og && l->cnew && l->m && l->y)
@@ -1310,22 +1417,45 @@ static struct EvaPool *eva_pool_get(EvaNet *n);
  *   +0x00 GUID(16), +0x10 u32 version (3), +0x14 u32 offset of {u32 in, u32 out}, +0x18 u32 offset of the layer
  *   table {u32 n; u32 off[n]} (layer offsets relative to the table), +0x1c optional (0) */
 EvaNet *eva_net_load(const char *path, char *err, int errlen) {
+    if (err && errlen > 0) err[0] = 0;
+    if (!path) { set_err(err, errlen, "no TDAT path"); return NULL; }
     EvaNet *n = zalloc(sizeof *n);
-    if (!n) return NULL;
+    if (!n) { set_err(err, errlen, "out of memory"); return NULL; }
     n->file = eva_map_file(path, &n->size, &n->maplen);
-    if (!n->file) { snprintf(err, errlen, "cannot read %s", path); free(n); return NULL; }
+    if (!n->file) { set_err(err, errlen, "cannot read TDAT file"); free(n); return NULL; }
     const uint8_t *d = n->file;
-    if (n->size < 0x30 || rd32(d + 0x10) != 3) { eva_net_free(n); snprintf(err, errlen, "not a version-3 TDAT"); return NULL; }
-    n->in = (int)rd32(d + rd32(d + 0x14)); n->out = (int)rd32(d + rd32(d + 0x14) + 4);
+    size_t sz = (size_t)n->size;
+    if (sz < 0x30 || rd32(d + 0x10) != 3) { set_err(err, errlen, "not a version-3 TDAT"); eva_net_free(n); return NULL; }
+    uint32_t ioff = rd32(d + 0x14);
+    if (!eva_region_ok(sz, ioff, 8)) { set_err(err, errlen, "bad input/output offset"); eva_net_free(n); return NULL; }
+    uint32_t in = rd32(d + ioff), out = rd32(d + ioff + 4);
+    if (!eva_dim_ok(in) || !eva_dim_ok(out)) { set_err(err, errlen, "bad network dimensions"); eva_net_free(n); return NULL; }
     uint32_t t = rd32(d + 0x18);
-    n->nlayers = (int)rd32(d + t);
-    n->L = zalloc(sizeof(EvaLayer) * (size_t)n->nlayers);
-    for (int i = 0; i < n->nlayers; i++) {
-        uint32_t o = t + rd32(d + t + 4 + 4 * i);
-        if (o + 0x70 > (uint32_t)n->size) { snprintf(err, errlen, "layer %d out of range", i); eva_net_free(n); return NULL; }
+    if (!eva_region_ok(sz, t, 4)) { set_err(err, errlen, "bad layer table offset"); eva_net_free(n); return NULL; }
+    uint32_t nl = rd32(d + t);
+    size_t maxnl = (sz - t - 4) / 4;
+    size_t lbytes;
+    if (nl == 0 || (uint64_t)nl > (uint64_t)maxnl || nl > (uint32_t)INT_MAX ||
+        !eva_mul_ok((size_t)nl, sizeof(EvaLayer), &lbytes)) {
+        set_err(err, errlen, "bad layer count");
+        eva_net_free(n); return NULL;
+    }
+    n->in = (int)in; n->out = (int)out; n->nlayers = (int)nl;
+    n->L = zalloc(lbytes);
+    if (!n->L) { set_err(err, errlen, "out of memory"); eva_net_free(n); return NULL; }
+    for (uint32_t i = 0; i < nl; i++) {
+        uint64_t o64 = (uint64_t)t + rd32(d + t + 4 + 4 * (size_t)i);
+        if (o64 > (uint64_t)sz || (uint64_t)sz - o64 < 0x70) {
+            if (err && errlen > 0) snprintf(err, (size_t)errlen, "layer %u out of range", i);
+            eva_net_free(n); return NULL;
+        }
+        size_t o = (size_t)o64;
         uint32_t type = rd32(d + o + 8);
-        int r = type < 0xff ? dnn_init(&n->L[i], d + o) : type == 0x101 ? lstm_init(&n->L[i], d + o) : -1;
-        if (r) { snprintf(err, errlen, "layer %d (type %#x) unsupported", i, type); eva_net_free(n); return NULL; }
+        int r = type < 0xff ? dnn_init(&n->L[i], d, sz, o) : type == 0x101 ? lstm_init(&n->L[i], d + o, sz - o) : -1;
+        if (r) {
+            if (err && errlen > 0) snprintf(err, (size_t)errlen, "layer %u (type %#x) unsupported or invalid", i, type);
+            eva_net_free(n); return NULL;
+        }
     }
     eva_net_reset(n);
 #if defined(EVA_THREADS)
@@ -1336,10 +1466,12 @@ EvaNet *eva_net_load(const char *path, char *err, int errlen) {
 }
 
 void eva_net_reset(EvaNet *n) {
+    if (!n) return;
     for (int i = 0; i < n->nlayers; i++) if (n->L[i].kind == 1) lstm_reset(&n->L[i]);
 }
 
 const float *eva_net_forward(EvaNet *n, const float *x) {
+    if (!n || !x) return NULL;
     const float *cur = x;
     for (int i = 0; i < n->nlayers; i++) {
         EvaLayer *l = &n->L[i];
@@ -1470,9 +1602,11 @@ static struct EvaPool *eva_pool_get(EvaNet *n) {
     int nworkers = online > 4 ? 3 : (online > 1 ? (int)online - 1 : 0);
     struct EvaPool *p = (struct EvaPool *)calloc(1, sizeof *p);
     if (!p) return NULL;
-    pthread_mutex_init(&p->mu, NULL);
-    pthread_cond_init(&p->cv, NULL);
-    pthread_cond_init(&p->done, NULL);
+    if (pthread_mutex_init(&p->mu, NULL) != 0) { free(p); return NULL; }
+    if (pthread_cond_init(&p->cv, NULL) != 0) { pthread_mutex_destroy(&p->mu); free(p); return NULL; }
+    if (pthread_cond_init(&p->done, NULL) != 0) {
+        pthread_cond_destroy(&p->cv); pthread_mutex_destroy(&p->mu); free(p); return NULL;
+    }
     for (int i = 0; i < nworkers; i++) {
         p->slots[i].pool = p;
         p->slots[i].idx = i;
