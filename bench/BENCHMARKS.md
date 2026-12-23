@@ -148,15 +148,23 @@ measured in this sandbox.
 * **`engine/zb_vocoder.c`:** NEON two-lane double LSP-to-LPC recurrence, preserving each
   tap's multiply/add order.
 * **`engine/zb_vocoder_int.c`:** NEON four-tap int64 all-pole filter sum (exact integer
-  sum, no overflow; source state order unchanged).
+  sum, no overflow; source state order unchanged), plus exact NEON/SSE2 integer excitation
+  noise (`iexc_noise_add`, `zb_noise_simd_host_test` random vector check).
+* **`engine/zb_vocoder.c`:** exact SSE2/NEON noise loops in `excitation` and
+  `excitation_mbe` (plus two-lane double voiced-noise accumulation in `excitation_mbe`).
+  PCM matched baseline for David, Eva, Sarah and Matilda.
 * **`app/src/main/cpp/anna/anna_dec_wmav.c`:** NEON `logf`/`cosf`/`powf`/`expf` bin
-  helpers, LSP-to-LPC and spectral post-filter with scalar fallback for mismatch/edge lanes.
-  `anna_decoder_open` now reads the whole IDX block with one allocation/fread instead of a
-  2-byte `fread` loop (Anna open median ~6.48 -> ~5.65 ms).
-* **No new SIMD path existed in `zb_synth_int.c` or `eva_voice.c`:** their synthesis
-  all-pole/streaming loops are serial with rounding-order dependence and remain scalar.
-  Anna `synth16`, SAPI 4 `dsp_allpole` and SAPI 5 `sam_synth_segment` are likewise scalar;
-  no new vector path was added there.
+  helpers, LSP-to-LPC and spectral post-filter with scalar fallback for mismatch/edge lanes,
+  and exact SSE2/NEON four-lane `synth16` (lags 4..16) and `fir16` kernels (lags 1..3 stay
+  scalar; `anna_wmav_kernel_test` checks both against scalar references on x86 and qemu
+  AArch64). `anna_decoder_open` reads the whole IDX block in one allocation/fread (Anna
+  open median ~6.44 -> ~5.67 ms).
+* **Serial loops left scalar (proof-based rejection):** OneCore `zb_synth_int.c` / David
+  `eva_voice.c` synthesis all-pole recurrences have a rounding dependency from each sample
+  to the next; SAPI 4 `dsp_allpole` and SAPI 5 `lpc_filter` round every tap to float in a
+  fixed serial order; Anna lags 1..3 are similarly serial. Lanes cannot be packed without
+  changing rounding, so these stay scalar. Eva recurrent LSTM layers remain sequential and
+  single-threaded (see below); feed-forward pool is persistent.
 * **Android build:** `app/src/main/cpp/CMakeLists.txt` already had `-O3 -fno-math-errno
   -ffp-contract=off -fno-fast-math -fno-finite-math-only`; added explicit per-ABI
   `-march=armv8-a+simd` for `arm64-v8a` and `-march=armv7-a` for `armeabi-v7a` (no forced
@@ -355,3 +363,74 @@ JAVA_HOME=/path/to/jdk17 KOTLIN_HOME=/path/to/kotlinc \
 
 To reproduce the baseline, extract the tree at the commit before these optimisation commits
 and copy `bench/` into it, then run the same `build_engines.sh` with a different `BENCH_OUT`.
+
+
+## Final rerun — 2026-12-23 (mmap open path and exact SIMD)
+
+Fresh process benchmark: 3 interleaved baseline/final repetitions of `ROUNDS=15`, fixed text
+"Hello, this is a latency test."; median of the three repetition medians. `open` is the
+first voice open in the process; `cold` is the first utterance immediately after open.
+Baseline is `/tmp/sapidroid-bench-base` (same harness/flags). All 20 voices had identical
+sample counts and per-call/all-sequence PCM digests (`samples`, `digest`, `all_digest`).
+
+| Engine | Voice | Baseline ttfp (ms) | Final ttfp (ms) | Speed-up | Baseline total (ms) | Final total (ms) | Baseline open (ms) | Final open (ms) | Baseline cold ttfp (ms) | Final cold ttfp (ms) | Baseline cold total (ms) | Final cold total (ms) | PCM same |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|:---:|
+| SAPI 4 | Sam | 1.059 | 0.944 | 1.12x | 3.749 | 3.506 | 3.313 | 3.389 | 1.159 | 1.108 | 3.926 | 3.745 | yes |
+| SAPI 4 | Mike | 1.052 | 0.945 | 1.11x | 4.078 | 3.823 | 3.558 | 3.558 | 1.142 | 1.042 | 4.211 | 3.956 | yes |
+| SAPI 4 | Mary | 1.052 | 0.944 | 1.11x | 3.995 | 3.743 | 3.596 | 3.632 | 1.115 | 1.027 | 4.112 | 3.867 | yes |
+| SAPI 5 | Sam | 0.296 | 0.218 | 1.36x | 2.556 | 1.929 | 1.240 | 1.138 | 0.381 | 0.411 | 2.791 | 2.873 | yes |
+| SAPI 5 | Mike | 0.761 | 0.496 | 1.53x | 2.814 | 1.816 | 1.350 | 1.195 | 0.913 | 0.960 | 3.041 | 3.256 | yes |
+| SAPI 5 | Mary | 0.733 | 0.448 | 1.64x | 2.590 | 1.649 | 1.365 | 1.276 | 0.871 | 0.935 | 2.742 | 2.988 | yes |
+| Anna | Anna | 1.862 | 0.536 | 3.47x | 14.858 | 2.063 | 6.437 | 5.672 | 2.256 | 1.914 | 15.238 | 11.907 | yes |
+| OneCore | David | 0.815 | 0.821 | 0.99x | 2.922 | 2.804 | 13.025 | 5.542 | 1.188 | 1.334 | 3.376 | 3.385 | yes |
+| OneCore (synthetic) | Zira | 3.600 | 0.939 | 3.83x | 3.715 | 3.396 | 10.708 | 5.415 | 4.017 | 1.340 | 4.136 | 3.931 | yes |
+| OneCore (synthetic) | Mark | 3.606 | 0.930 | 3.88x | 3.717 | 3.423 | 10.581 | 5.320 | 3.998 | 1.300 | 4.117 | 3.837 | yes |
+| OneCore (neural) | Eva | 40.060 | 11.299 | 3.55x | 40.154 | 14.511 | 10.348 | 5.692 | 41.698 | 11.821 | 41.799 | 15.028 | yes |
+| OneCore (neural) | Sarah | 18.522 | 8.230 | 2.25x | 18.648 | 11.729 | 10.089 | 5.702 | 18.714 | 8.894 | 18.835 | 12.400 | yes |
+| OneCore (neural) | Matilda | 16.178 | 4.285 | 3.78x | 16.297 | 6.592 | 10.334 | 5.621 | 16.632 | 6.272 | 16.750 | 8.585 | yes |
+| OneCore (synthetic) | George | 3.824 | 0.939 | 4.07x | 3.945 | 3.611 | 10.759 | 5.909 | 4.332 | 1.354 | 4.507 | 4.100 | yes |
+| OneCore (synthetic) | Susan | 4.086 | 1.005 | 4.07x | 4.219 | 3.823 | 10.710 | 5.446 | 4.571 | 1.368 | 4.703 | 4.273 | yes |
+| OneCore | Hazel | 0.894 | 0.893 | 1.00x | 3.105 | 2.970 | 11.560 | 5.291 | 1.234 | 1.291 | 3.522 | 3.465 | yes |
+| OneCore | James | 0.821 | 0.818 | 1.00x | 2.928 | 2.798 | 11.223 | 5.331 | 1.144 | 1.201 | 3.321 | 3.293 | yes |
+| OneCore | Linda | 0.821 | 0.816 | 1.01x | 2.824 | 2.706 | 12.008 | 5.528 | 1.167 | 1.256 | 3.272 | 3.220 | yes |
+| OneCore | Richard | 0.798 | 0.794 | 1.01x | 2.772 | 2.653 | 11.510 | 5.389 | 1.132 | 1.230 | 3.170 | 3.174 | yes |
+| OneCore | Catherine | 0.846 | 0.843 | 1.00x | 2.939 | 2.814 | 11.731 | 5.371 | 1.224 | 1.262 | 3.382 | 3.309 | yes |
+
+### What this rerun measured and rejected
+
+* **Load/open path:** mapping APM/DAT read-only cut OneCore fresh-process open from about
+  10.1–13.0 ms to 5.3–5.9 ms (David 13.03 -> 5.54 ms; Zira 10.71 -> 5.42 ms; Mark
+  10.58 -> 5.32 ms). A warm 1,500-open loop showed a smaller gain (~5.8 -> ~5.2 ms) because
+  the pages were already cached; the fresh-process cold open is the user-visible win. Cold
+  first-utterance time is roughly flat (slight page-fault cost on first touch) while cold
+  total time is similar or lower (Anna 15.24 -> 11.91 ms; Matilda 16.75 -> 8.59 ms, noisy
+  two-thread scheduling). An in-memory read fallback still exists for non-POSIX targets.
+* **David / OneCore synthesis:** David's synth loop is HMM/MLPG bounded; its measured ttfp
+  is 0.82 ms (baseline 0.82 ms), so no change was kept there. The exact SSE2/NEON noise
+  kernels in `zb_vocoder_int.c`/`zb_vocoder.c` were verified by random-vector tests and by
+  identical digests for all 16 OneCore voices, including David; timing effect is within
+  noise (~0.03 ms on the load test, no ttfp change beyond ±5%).
+* **Anna:** exact SSE2/NEON `synth16`/`fir16` kernels match scalar bit-for-bit on x86 and
+  qemu AArch64; real Anna timing is unchanged within noise because the compiler already
+  vectorised the safe parts. No new SIMD was added to Anna lags 1..3 (serial).
+* **Rejected OneCore FST parser ideas:** linked adjacency (about 0.3–0.5 ms open saved but
+  ~1 MB extra memory and slower FST match/cold ttfp), two-pass arc parser (previous turn;
+  slower), branchless arc decode (slower); all PCM-identical but reverted.
+* **Rejected Eva recurrent changes:** weights are already contiguous row-major and read
+  linearly; recurrent LSTM steps have a serial hidden-state dependency and ~0.65 MB V
+  matrix per step. A persistent worker pool exists only for the feed-forward rows (Sarah,
+  Matilda); a recurrent pool/layout experiment was not kept without a measured win.
+* **Rejected Android per-utterance work:** engine/wave handles are already cached/open
+  across sentences; `setRate`/`setPitch`/SAPI4 `toByteArray`/PCM chunk allocations are one
+  small JNI call per block and were not measurable in the JVM benchmark (~0.12 ms total
+  pipeline overhead); no behavior-changing rewrite was kept.
+
+### ARM / qemu final verification
+
+Rebuilt static AArch64 musl binaries from current HEAD (`-O3 -ffp-contract=off
+-fno-fast-math`) and ran all 20 voices x 4 texts under `qemu-aarch64-static`: **80 cases,
+0 mismatches**, same sample counts and digests as baseline (SAPI 4 compared with x86 musl
+for the known glibc/musl `libm` rounding case; SAPI 5, Anna and OneCore compared directly
+with glibc baseline/current). Cross-compiled and ran the kernel tests under qemu AArch64:
+`anna_wmav_kernel_test` and `zb_noise_simd_host_test` both passed. ARMv7+NEON and
+ARMv5/scalar OneCore builds still compile; ARMv7 binaries were not run (no qemu-arm).
