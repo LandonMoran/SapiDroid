@@ -1,8 +1,16 @@
+#define _POSIX_C_SOURCE 200809L
 /* zf1_dat.c - MSTTSLocEnUS.dat container reader (see notes/frontend.md 1.1).  Portable C99. */
 #include "zf1_int.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__unix__) || defined(__APPLE__) || defined(__ANDROID__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define ZF1_DAT_MMAP 1
+#endif
 
 static void walk(zf1_dat *d, size_t o, size_t end, int depth)
 {
@@ -40,6 +48,29 @@ int zf1_dat_load(zf1_dat *d, const char *path)
     long n;
     memset(d, 0, sizeof *d);
     if (!path) path = "C:\\Windows\\Speech_OneCore\\Engines\\TTS\\en-US\\MSTTSLocEnUS.dat";
+#ifdef ZF1_DAT_MMAP
+    {
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0x28 &&
+                (uint64_t)st.st_size <= (uint64_t)SIZE_MAX) {
+                void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+                if (m != MAP_FAILED) {
+                    close(fd);
+                    d->buf = (uint8_t *)m;
+                    d->size = (size_t)st.st_size;
+                    d->mapped = 1;
+                    walk(d, 0, d->size, 0);
+                    if (d->nres > 0) return 0;
+                    zf1_dat_free(d);
+                    return -5;
+                }
+            }
+            close(fd);
+        }
+    }
+#endif
     f = fopen(path, "rb");
     if (!f) return -1;
     if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) <= 0x28 || fseek(f, 0, SEEK_SET) != 0) { fclose(f); return -2; }
@@ -51,11 +82,16 @@ int zf1_dat_load(zf1_dat *d, const char *path)
     memset(d->buf + n, 0, 16);
     d->size = (size_t)n;
     walk(d, 0, d->size, 0);
-    return d->nres > 0 ? 0 : -5;
+    if (d->nres == 0) { zf1_dat_free(d); return -5; }
+    return 0;
 }
 
 void zf1_dat_free(zf1_dat *d)
 {
+#ifdef ZF1_DAT_MMAP
+    if (d->mapped) munmap((void *)d->buf, d->size);
+    else
+#endif
     free(d->buf);
     memset(d, 0, sizeof *d);
 }

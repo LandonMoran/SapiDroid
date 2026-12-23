@@ -32,7 +32,7 @@ void zb_voice_free(ZbVoice *v)
     for (i = 0; i < v->nq; i++) free(v->q[i].val);
     free(v->q);
     for (i = 0; i < v->nmodel; i++) { free(v->model[i].treeid); free(v->model[i].suboff); }
-    free(v->apm);
+    zb_apm_unload(v);
     zb_wave_free(v);
     free(v);
 }

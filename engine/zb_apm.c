@@ -1,3 +1,4 @@
+#define _POSIX_C_SOURCE 200809L
 /* zb_apm.c - voice data: APM (HTS acoustic models + question set), INI voice settings.
  * Formats: notes/backend.md section 1 (loader FUN_1800b3650 .. FUN_1800b34d8). */
 #include <stdio.h>
@@ -5,6 +6,13 @@
 #include <string.h>
 #include <ctype.h>
 #include "zb_internal.h"
+#if defined(__unix__) || defined(__APPLE__) || defined(__ANDROID__)
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#define ZB_APM_MMAP 1
+#endif
 
 const char *const zb_feature_path[ZB_NFEAT] = {
     "Phone.BwPosInSyllable", "Phone.FwPosInSyllable", "Phone.NextPhone.NextPhone.PhoneIdentity",
@@ -80,6 +88,44 @@ static uint8_t *readfile(const char *path, size_t *n)
     return d;
 }
 
+/* Map the APM read-only when possible: open only touches the pages the loader and synth read, instead of
+ * copying the whole file into private memory.  Fall back to readfile on systems without mmap. */
+static uint8_t *zb_apm_map(const char *path, size_t *n, int *mapped)
+{
+    *mapped = 0;
+#ifdef ZB_APM_MMAP
+    {
+        int fd = open(path, O_RDONLY);
+        if (fd >= 0) {
+            struct stat st;
+            if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode) && st.st_size > 0 &&
+                (uint64_t)st.st_size <= (uint64_t)SIZE_MAX) {
+                void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+                if (m != MAP_FAILED) {
+                    close(fd);
+                    *n = (size_t)st.st_size;
+                    *mapped = 1;
+                    return (uint8_t *)m;
+                }
+            }
+            close(fd);
+        }
+    }
+#endif
+    return readfile(path, n);
+}
+
+void zb_apm_unload(ZbVoice *v)
+{
+    if (!v || !v->apm) return;
+#ifdef ZB_APM_MMAP
+    if (v->apm_mapped) { munmap((void *)v->apm, v->apmsize); v->apm = NULL; v->apmsize = 0; v->apm_mapped = 0; return; }
+#endif
+    free(v->apm);
+    v->apm = NULL;
+    v->apmsize = 0;
+}
+
 /* string table: UTF-16LE, nonzero units XORed with key[j], j advancing mod 8 only on nonzero units (FUN_180039f60).
  * Decodes the string at byte offset off into ASCII. */
 static void apm_string(const uint8_t *tab, uint32_t size, uint32_t off, char *out, int outlen)
@@ -105,7 +151,7 @@ int zb_apm_load(ZbVoice *v, const char *path, char *err, int errlen)
     const uint8_t *d, *h, *p, *strtab;
     uint32_t qoff, moff, soff, ssize, nf, i, k, nmod;
     char name[256];
-    v->apm = readfile(path, &v->apmsize);
+    v->apm = zb_apm_map(path, &v->apmsize, &v->apm_mapped);
     if (!v->apm || v->apmsize < 0x58 || memcmp(v->apm, "APM ", 4)) { snprintf(err, errlen, "cannot read APM %s", path); return -1; }
     d = v->apm;
     h = d + 0x18;

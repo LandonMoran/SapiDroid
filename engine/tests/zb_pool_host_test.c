@@ -50,7 +50,7 @@ int main(void)
         assert(strstr(err, "directory truncated"));
         free(v.q[0].val);
         free(v.q);
-        free(v.apm);
+        zb_apm_unload(&v);
         assert(remove(path) == 0);
     }
     return 0;

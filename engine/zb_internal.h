@@ -79,6 +79,7 @@ static inline int zb_style_pct(int base, int emo) { return (emo && emo != 100) ?
 struct ZbVoice {
     uint8_t *apm;
     size_t apmsize;
+    int apm_mapped;                /* apm is a read-only mapping (zb_apm_unload unmaps it) */
     int isint;                     /* APM header flag B (file 0x24) */
     int rate, bits, shift;
     int nfeat;                     /* APM features */
@@ -117,6 +118,7 @@ static inline int zb_rand(ZbVoice *v) { v->rnd = v->rnd * 214013u + 2531011u; re
 
 /* zb_apm.c */
 int zb_apm_load(ZbVoice *v, const char *path, char *err, int errlen);
+void zb_apm_unload(ZbVoice *v);
 int zb_ini_load(ZbVoice *v, const char *path);
 const uint8_t *zb_tree_leaf(const ZbVoice *v, const ZbModel *m, int phoneid, int state, const int *f);
 int zb_state_gauss(const ZbVoice *v, const ZbModel *m, const uint8_t *leaf, ZbGauss *g);

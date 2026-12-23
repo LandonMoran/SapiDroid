@@ -27,8 +27,9 @@ typedef struct zf1_res {
 } zf1_res;
 
 typedef struct zf1_dat {
-    uint8_t *buf;                       /* whole file (malloc, 8-byte aligned) */
+    uint8_t *buf;                       /* whole file (read-only mapping or malloc, 8-byte aligned) */
     size_t size;
+    int mapped;                         /* buf is a read-only file mapping */
     int nres;
     zf1_res res[64];
 } zf1_dat;
