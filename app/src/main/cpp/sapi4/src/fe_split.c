@@ -717,7 +717,16 @@ char *text_sentences(char *text, int32_t spell) {
         in.start = 0;
     }
     GPSET(in.base, src);
-    char *buf = vc_malloc((size_t)(uint32_t)((in.total + 1) * 3)), *o = buf;
+    size_t nbuf = ((size_t)in.total + 1u) * 3u;
+    if (in.total < 0 || nbuf < (size_t)in.total + 1u) {
+        if (rewritten) vc_free(GP(char, rewritten));
+        return NULL;
+    }
+    char *buf = vc_malloc(nbuf), *o = buf;
+    if (!buf) {
+        if (rewritten) vc_free(GP(char, rewritten));
+        return NULL;
+    }
     while (in.start < in.total) {
         split_sentences(0, &in, 1, &s, &count, &eot);
         memcpy(o, src + s.start, (size_t)(uint32_t)s.raw_len);

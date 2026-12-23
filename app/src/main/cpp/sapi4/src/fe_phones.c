@@ -17,9 +17,24 @@ void tapes_copy(int32_t idx, GPTR(char) *a, GPTR(char) *b, GPTR(char) *c, GPTR(c
     int32_t n = W16(w, 2) + 1;
     GPTR(char) *dst[5] = { a, b, c, d, e };
     static const uint32_t off[5] = { 0x585, 0xb05, 0x1085, 0x1605, 0x438e };
-    for (int k = 0; k < 5; k++) GPSET(*dst[k], (char *)vc_malloc((size_t)(uint32_t)n));
-    for (int k = 0; k < 5; k++) memcpy(GP(char, *dst[k]), w + off[k], (size_t)(uint32_t)(n - 1));
-    for (int k = 0; k < 5; k++) GP(char, *dst[k])[n - 1] = 0;
+    char *p[5];
+    int ok = 1;
+    for (int k = 0; k < 5; k++) {
+        p[k] = vc_malloc((size_t)(uint32_t)n);
+        if (!p[k]) ok = 0;
+    }
+    if (!ok) {
+        for (int k = 0; k < 5; k++) {
+            if (p[k]) vc_free(p[k]);
+            GPSET(*dst[k], (char *)(void *)0);
+        }
+        return;
+    }
+    for (int k = 0; k < 5; k++) {
+        memcpy(p[k], w + off[k], (size_t)(uint32_t)(n - 1));
+        p[k][n - 1] = 0;
+        GPSET(*dst[k], p[k]);
+    }
 }
 
 int32_t phrase_init(Prosody *p, const char *s1, const char *s2, const char *s3, const char *s4, const char *s5,
@@ -27,31 +42,39 @@ int32_t phrase_init(Prosody *p, const char *s1, const char *s2, const char *s3, 
                     const uint8_t *ev, int32_t *marks) {
     const char *src[9] = { s1, s2, s3, s4, s5, s6, s7, s8, s0 };
     int32_t failed = 0;
-    for (int k = 0; k < 9; k++) GPSET(p->s[k], (char *)vc_malloc(strlen(src[k]) + 1));
-    GPSET(p->phone_pos, (int32_t *)vc_malloc(strlen(s2) * 4 + 4));
     for (int k = 0; k < 9; k++) {
-        if (p->s[k]) strcpy(GP(char, p->s[k]), src[k]);
+        const char *sk = src[k] ? src[k] : "";
+        if (!src[k]) failed = 1;
+        GPSET(p->s[k], (char *)vc_malloc(strlen(sk) + 1));
+    }
+    const char *s2s = s2 ? s2 : "";
+    GPSET(p->phone_pos, (int32_t *)vc_malloc(strlen(s2s) * 4 + 4));
+    for (int k = 0; k < 9; k++) {
+        if (p->s[k]) strcpy(GP(char, p->s[k]), src[k] ? src[k] : "");
         else failed = 1;
     }
     int32_t nm = 0, j = 0, q = 0;
     int32_t *pos = GP(int32_t, p->phone_pos);
-    for (int32_t i = 0; i < nev; i++) {
-        const uint8_t *e = ev + 0x18 * i;
-        int32_t kind = *(const int32_t *)(const void *)e;
-        if (kind == 8) {
-            marks[2 * nm + 1] = *(const int32_t *)(const void *)(e + 0x14);
-            marks[2 * nm] = *(const int32_t *)(const void *)(e + 0xc);
-            nm++;
-        } else if (kind == 4) {
-            pos[j] = *(const int32_t *)(const void *)(e + 0xc);
-            j++;
-            q++;
-            while (GP(char, p->s[1])[q] == '-') q++;
+    if (!pos) failed = 1;
+    if (pos && GP(char, p->s[1])) {
+        for (int32_t i = 0; i < nev; i++) {
+            const uint8_t *e = ev + 0x18 * i;
+            int32_t kind = *(const int32_t *)(const void *)e;
+            if (kind == 8) {
+                marks[2 * nm + 1] = *(const int32_t *)(const void *)(e + 0x14);
+                marks[2 * nm] = *(const int32_t *)(const void *)(e + 0xc);
+                nm++;
+            } else if (kind == 4) {
+                pos[j] = *(const int32_t *)(const void *)(e + 0xc);
+                j++;
+                q++;
+                while (GP(char, p->s[1])[q] == '-') q++;
+            }
         }
+        for (; (size_t)j <= strlen(s2s); j++) pos[j] = 0x713fb300;
+        marks[2 * nm + 1] = -1;
+        marks[2 * nm] = 0x77359400;
     }
-    for (; (size_t)j <= strlen(s2); j++) pos[j] = 0x713fb300;
-    marks[2 * nm + 1] = -1;
-    marks[2 * nm] = 0x77359400;
     p->g0 = *DLLVAR(int32_t, 0x63738b6c);
     p->g4 = *DLLVAR(int32_t, 0x63738b70);
     p->pitch = 0;
@@ -375,11 +398,19 @@ int32_t words_phrase(int32_t idx) {
     int32_t n = fe_word_event_count(idx);
     uint8_t *ev = vc_malloc((size_t)(uint32_t)(n * 24));
     GPSET(S->marks, (int32_t *)vc_malloc((size_t)(uint32_t)(n * 8)));
+    if (!ev || !GP(int32_t, S->marks)) {
+        if (ev) vc_free(ev);
+        vc_LeaveCriticalSection(CS);
+        return 0;
+    }
     fe_word_events(idx, (int32_t *)(void *)ev);
     vc_LeaveCriticalSection(CS);
-    phrase_init(&S->p, GP(char, S->out[1]), GP(char, S->out[2]), GP(char, S->out[3]), GP(char, S->out[4]),
-                GP(char, S->out[5]), GP(char, S->out[6]), GP(char, S->out[7]), GP(char, S->out[8]),
-                GP(char, S->out[0]), n, ev, GP(int32_t, S->marks));
+    if (phrase_init(&S->p, GP(char, S->out[1]), GP(char, S->out[2]), GP(char, S->out[3]), GP(char, S->out[4]),
+                    GP(char, S->out[5]), GP(char, S->out[6]), GP(char, S->out[7]), GP(char, S->out[8]),
+                    GP(char, S->out[0]), n, ev, GP(int32_t, S->marks))) {
+        vc_free(ev);
+        return 0;
+    }
     if (S->p.mode == 0) {
         pros_alt_a(&S->p);
         pros_alt_b(&S->p);

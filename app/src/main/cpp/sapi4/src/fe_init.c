@@ -210,6 +210,7 @@ int32_t words_open(int32_t mode, char *data) {
     vc_EnterCriticalSection(CS);
     fe_once();
     int32_t idx = word_obj_create();
+    if (idx < 0) { vc_LeaveCriticalSection(CS); return idx; }
     (*DLLVAR(int32_t, 0x63738b78))++;
     vc_LeaveCriticalSection(CS);
     user_lex_builtin(DLLPTR(UserLex, 0x63738b68));
@@ -218,7 +219,12 @@ int32_t words_open(int32_t mode, char *data) {
     WordInput *S = vc_malloc(sizeof(WordInput));
     GPSET(*slot, S);
     S = GP(WordInput, *slot);
-    if (!S) return -0x64;
+    if (!S) {
+        GPTR(uint8_t) *w = WOBJS + idx;
+        if (*w) { vc_free(GP(uint8_t, *w)); *w = 0; }
+        if (*DLLVAR(int32_t, 0x63738b78) > 0) (*DLLVAR(int32_t, 0x63738b78))--;
+        return -0x64;
+    }
     memset(S, 0, sizeof *S);
     S->buf = 0;
     S->_04 = idx;
@@ -314,6 +320,7 @@ void fe_entries_init(FrontEnd *fe) {
     fe->cap = 0x32;
     FeEntry *e = vc_malloc((size_t)(uint32_t)fe->cap * sizeof(FeEntry));
     fe->last = -1;
+    if (!e) { fe->cap = 0; GPSET(fe->entries, (FeEntry *)(void *)0); return; }
     GPSET(fe->entries, e);
     e[fe->cap - 1].pos = 2000000000;
 }
@@ -373,6 +380,7 @@ int32_t fe_setup(FrontEnd *fe, uint8_t *queue_in, uint8_t *queue_out, const uint
     fe->msg = msg;
     fe->_8c = f8c;
     fe->words = words_open(1, NULL);
+    if (fe->words < 0) return 0;
     words_set_f624(fe->words, fe->pitch);
     words_set_pitch(fe->words, fe->pitch);
     fe->next = 0;

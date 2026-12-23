@@ -565,6 +565,42 @@ The 3-rep 20-voice sweep also had 0 digest mismatches; small-engine totals moved
 neural timing is noisy on this shared 2-vCPU VM (3-rep medians varied widely between
 reps), so the paired table above is the reliable audit delta. No PCM changed.
 
+## Final speed rerun — 2026-12-23 (Anna select feature-row hoist)
+
+Safe micro-optimisation pass on the post-audit tree. Baseline is
+`/tmp/sapidroid-bench-relbase`; final is `/tmp/sapidroid-bench-new`, same harness, flags
+and voice data. Balanced alternating A/B runs: host x86_64 used 25 paired repetitions of
+`ROUNDS=40`; qemu used 15 paired repetitions of `ROUNDS=15`. Every paired run checked the
+sample count, per-call digest and `all_digest`.
+
+| Target | Metric | Before (ms) | After (ms) | Mean delta | Wins | PCM |
+|---|---|---:|---:|---:|---:|:---:|
+| x86_64 host | ttfp median | 0.593 | 0.565 | **-4.69%** | 25/25 | identical |
+| x86_64 host | total median | 2.116 | 2.099 | **-0.87%** | 25/25 | identical |
+| AArch64 qemu | ttfp median | 5.090 | 4.729 | **-7.26%** | 15/15 | identical |
+| AArch64 qemu | total median | 63.856 | 63.074 | **-1.37%** | 15/15 | identical |
+| ARMv7 qemu | ttfp median | 5.371 | 5.114 | **-5.10%** | 15/15 | identical |
+| ARMv7 qemu | total median | 60.173 | 59.937 | **-0.47%** | 14/15 | identical |
+
+* **Kept — Anna `anna_select` feature-row hoist:** the feature-table row pointer, row
+  dimension and feature index for each valid feature are computed once per candidate
+  list instead of once per candidate, using the same per-feature checks and the same
+  summation order (`app/src/main/cpp/anna/anna_voice.c`). Host ttfp 0.593 -> 0.565 ms and
+  total 2.116 -> 2.099 ms; qemu AArch64 ttfp 5.090 -> 4.729 ms and total 63.856 -> 63.074
+  ms; qemu ARMv7 ttfp 5.371 -> 5.114 ms and total 60.173 -> 59.937 ms. All paired digests
+  identical.
+* **Dropped — CART symbol-length precompute:** no repeatable win (within noise); not kept.
+* **Dropped — `sharpen_pass` branch split/direct write:** measured regression; reverted.
+* **Dropped — `zb_state_gauss` bulk `memcpy`:** mixed/no repeatable win; reverted.
+* **Profile note:** Eva's neural hot loops were already SIMD/optimized in the earlier
+  pass; no further safe obvious change was found for Eva or David, and no additional
+  micro-optimization measured a win.
+
+Final PCM verification on this build: **x86_64 80/80**, **AArch64 qemu 80/80**,
+**ARMv7 qemu 80/80** (20 voices x 4 texts, sample count + digest + all_digest, 0
+mismatches on every target). SAPI 4 is compared with the matching x86 musl build for the
+known glibc-vs-musl `libm` rounding case, as in the sections above.
+
 ## What is left untested
 
 * Real Android device/emulator timing (binder, `AudioTrack`, first-chunk scheduling,

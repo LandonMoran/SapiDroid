@@ -242,7 +242,7 @@ int zb_load_ziraprobe(const char *path, const ZbVoice *v, ZbGolden *g)
         if (n > 1 && u && sscanf(line, " f%d cnt=%d:", &fi, &cnt) == 2 && fi == row && fi < v->nfeat) {
             char *p = strchr(line, ':') + 1;
             int k;
-            if (cnt < 0) break;
+            if (cnt < 0 || cnt > 100000) break;
             if (!u->ph) {
                 u->nphone = cnt;
                 u->ph = cnt ? (ZbPhone *)calloc((size_t)cnt, sizeof(ZbPhone)) : NULL;

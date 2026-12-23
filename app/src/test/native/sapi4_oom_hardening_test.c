@@ -18,8 +18,10 @@
 #include "sapi4tts.h"
 #include "fe_init.h"
 #include "fe_reader.h"
+#include "fe_phones.h"
 #include "gptr.h"
 #include "vcrt.h"
+#include "dllimage.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -432,11 +434,67 @@ static int test_user_lex_builtin_success(void)
     return 0;
 }
 
+/* fe_entries_init must not write the sentinel through a NULL allocation. */
+static int test_fe_entries_init_oom(void)
+{
+    FrontEnd fe;
+    memset(&fe, 0, sizeof fe);
+    reset_fail();
+    fail_malloc_at = 1;
+    fe_entries_init(&fe);
+    reset_fail();
+    if (GP(FeEntry, fe.entries) != NULL || fe.cap != 0 || fe.last != -1) {
+        fprintf(stderr, "fe_entries_init_oom: bad state on failure\n");
+        return 1;
+    }
+    fe_entries_init(&fe);
+    if (!GP(FeEntry, fe.entries) || fe.cap != 0x32 || fe.last != -1 ||
+        GP(FeEntry, fe.entries)[fe.cap - 1].pos != 2000000000) {
+        fprintf(stderr, "fe_entries_init_oom: recovery failed\n");
+        return 1;
+    }
+    vc_free(GP(FeEntry, fe.entries));
+    return 0;
+}
+
+/* phrase_init's phone_pos allocation failure must not write through NULL. */
+static int test_phrase_init_phone_pos_oom(void)
+{
+    static Prosody p;
+    static uint8_t secdata[1];
+    static int image_ready;
+    uint8_t ev[24];
+    int32_t marks[4];
+    if (!image_ready) {
+        static const DllBlobSection sec = { 0, 1, secdata };
+        DllBlob blob = { 0x63739000u - 0x63670000u, 1, &sec, 0, NULL };
+        if (!dll_image_use(&blob)) return 1;
+        image_ready = 1;
+    }
+    memset(&p, 0, sizeof p);
+    memset(ev, 0, sizeof ev);
+    memset(marks, 0, sizeof marks);
+    *(int32_t *)(void *)ev = 4;
+    *(int32_t *)(void *)(ev + 0xc) = 7;
+    reset_fail();
+    fail_malloc_at = 10;   /* after the nine string copies */
+    int rc = phrase_init(&p, "x", "x", "x", "x", "x", "x", "x", "x", "x", 1, ev, marks);
+    reset_fail();
+    phrase_free(&p, 0);
+    if (rc == 0) {
+        fprintf(stderr, "phrase_init_phone_pos_oom: failure not reported\n");
+        return 1;
+    }
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     const char *which = argc > 1 ? argv[1] : NULL;
     int bad = 0;
 #define RUN(name, fn) do { if (!which || !strcmp(which, name)) { int r_ = (fn)(); fprintf(stderr, "%s: %s\n", name, r_ ? "FAIL" : "ok"); bad |= r_; } } while (0)
+    RUN("fe_entries_init_oom", test_fe_entries_init_oom);
+    RUN("phrase_init_phone_pos_oom", test_phrase_init_phone_pos_oom);
     RUN("find_realloc_fail", test_find_realloc_fail);
     RUN("find_second_realloc_fail", test_find_second_realloc_fail);
     RUN("find_strdup_fail", test_find_strdup_fail);

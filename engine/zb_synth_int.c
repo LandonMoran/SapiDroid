@@ -456,10 +456,22 @@ int zb_synth_int(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write_fn wri
         }
     }
     if (trace) {
+        int *tdur = (int *)malloc(sizeof(int) * (size_t)nst);
+        int *tvuv = (int *)malloc(sizeof(int) * ((size_t)T + 1));
+        int *tilf0 = (int *)malloc(sizeof(int) * ((size_t)T + 1));
+        int *tif0 = (int *)malloc(sizeof(int) * ((size_t)T + 1));
+        int *tilsf = (int *)calloc((size_t)T * (size_t)order + 1, sizeof(int));
+        int *tigain = (int *)calloc((size_t)T + 1, sizeof(int));
+        if (!tdur || !tvuv || !tilf0 || !tif0 || !tilsf || !tigain) {
+            free(tdur); free(tvuv); free(tilf0); free(tif0); free(tilsf); free(tigain);
+            rc = -1; goto done;
+        }
         trace->nphone = u->nphone; trace->nstate = ns; trace->nframe = T; trace->order = order;
-        trace->dur = (int *)malloc(sizeof(int) * nst); memcpy(trace->dur, um.dur, sizeof(int) * nst);
-        trace->vuv = (int *)malloc(sizeof(int) * (T + 1)); memcpy(trace->vuv, vuv, sizeof(int) * T);
-        trace->ilf0 = (int *)malloc(sizeof(int) * (T + 1)); memcpy(trace->ilf0, lf0, sizeof(int) * T);
+        trace->dur = tdur; trace->vuv = tvuv; trace->ilf0 = tilf0;
+        trace->if0 = tif0; trace->ilsf = tilsf; trace->igain = tigain;
+        memcpy(trace->dur, um.dur, sizeof(int) * (size_t)nst);
+        memcpy(trace->vuv, vuv, sizeof(int) * (size_t)T);
+        memcpy(trace->ilf0, lf0, sizeof(int) * (size_t)T);
     }
     /* export (FUN_1800a2488): log F0 (Q15) -> Hz */
     for (t = 0; t < T; t++)
@@ -505,17 +517,13 @@ int zb_synth_int(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write_fn wri
             }
         }
     }
-    if (trace) { trace->if0 = (int *)malloc(sizeof(int) * (T + 1)); memcpy(trace->if0, lf0, sizeof(int) * T); }
+    if (trace) memcpy(trace->if0, lf0, sizeof(int) * (size_t)T);
     /* LSF chunks + vocoder */
     lsf = (int32_t *)calloc((size_t)T * order + 1, sizeof(int32_t));
     gain = (int32_t *)calloc((size_t)T + 1, sizeof(int32_t));
     pcm = (short *)calloc((size_t)T * v->shift + 1, sizeof(short));
     wr = zb_wave_begin(v, u, sapi, um.dur, ns, um.stretch, NULL, 0);
     if (wr) rc = 0;
-    if (trace) {
-        trace->ilsf = (int *)calloc((size_t)T * order + 1, sizeof(int));
-        trace->igain = (int *)calloc((size_t)T + 1, sizeof(int));
-    }
     phfr = (int *)calloc((size_t)u->nphone + 1, sizeof(int));
     blk = (int *)calloc((size_t)u->nphone + 1, sizeof(int));
     for (p = 0; p < u->nphone; p++) {

@@ -114,6 +114,15 @@ jobs:
             app/src/main/cpp/anna/anna_morph.c app/src/main/cpp/anna/anna_pos.c app/src/main/cpp/anna/anna_prosody.c \
             -lm -o "$RUNNER_TEMP/anna_norm_bounds_test"
           "$RUNNER_TEMP/anna_norm_bounds_test"
+          cc -std=c99 -O1 -g -fsanitize=address,undefined -Iapp/src/main/cpp/anna -Iapp/src/main/cpp/sapi5 \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc app/src/test/native/norm_oom_test.c \
+            app/src/main/cpp/anna/anna_norm.c app/src/main/cpp/anna/anna_units.c app/src/main/cpp/anna/anna_lts.c \
+            app/src/main/cpp/anna/anna_voice.c app/src/main/cpp/anna/anna_render.c app/src/main/cpp/anna/anna_lex.c \
+            app/src/main/cpp/anna/anna_morph.c app/src/main/cpp/anna/anna_pos.c app/src/main/cpp/anna/anna_prosody.c \
+            app/src/main/cpp/sapi5/sam_norm.c \
+            -lm -o "$RUNNER_TEMP/norm_oom_test"
+          "$RUNNER_TEMP/norm_oom_test"
           cc -std=c99 -O1 -g -fsanitize=address,undefined -D_DEFAULT_SOURCE \
             -Iapp/src/main/cpp/sapi4/lib -Iapp/src/main/cpp/sapi4/src -Iapp/src/main/cpp/sapi4/port \
             -ffunction-sections -fdata-sections -Wl,--gc-sections \

@@ -16,7 +16,8 @@
 static int fail_malloc, fail_realloc, fail_calloc;
 static long fail_malloc_at, fail_calloc_at, fail_realloc_at;
 static long count_malloc, count_calloc, count_realloc;
-static size_t fail_malloc_min, fail_calloc_min, fail_realloc_min;
+static size_t fail_malloc_min, fail_calloc_min, fail_realloc_min, fail_realloc_exact;
+static long fail_realloc_exact_nth = 1, fail_realloc_exact_seen;
 void *__real_malloc(size_t);
 void *__real_calloc(size_t, size_t);
 void *__real_realloc(void *, size_t);
@@ -40,6 +41,11 @@ void *__wrap_calloc(size_t n, size_t z)
 }
 void *__wrap_realloc(void *p, size_t n)
 {
+    if (fail_realloc_exact) {
+        count_realloc++;
+        if (n == fail_realloc_exact && ++fail_realloc_exact_seen == fail_realloc_exact_nth) return NULL;
+        return __real_realloc(p, n);
+    }
     if (inject_fail(&fail_realloc, &count_realloc, fail_realloc_at, n, fail_realloc_min)) return NULL;
     return __real_realloc(p, n);
 }
@@ -47,7 +53,8 @@ static void clear_fail(void)
 {
     fail_malloc = fail_realloc = fail_calloc = 0;
     fail_malloc_at = fail_calloc_at = fail_realloc_at = 0;
-    fail_malloc_min = fail_calloc_min = fail_realloc_min = 0;
+    fail_malloc_min = fail_calloc_min = fail_realloc_min = fail_realloc_exact = 0;
+    fail_realloc_exact_nth = 1; fail_realloc_exact_seen = 0;
     count_malloc = count_calloc = count_realloc = 0;
 }
 
@@ -239,16 +246,20 @@ static int test_net_bstate_oob(void)
 
 /* Build a minimal valid network. kind=0: one rule accepts "a" through one terminal arc.
  * kind=1: rule 0 has 600 nonterminal arcs that predict empty rules 1..600, which grows the
- * parser edge/hash/map/agenda tables past their initial capacity. */
+ * parser edge/hash/map/agenda tables past their initial capacity.
+ * kind=2: rule 0 has 1200 nonterminal arcs, so the 1024th new processed-edge key grows htused
+ * inside add_edge (not in ht_set). */
 static size_t build_parse_net(int kind, uint8_t **out)
 {
-    int nsym = kind ? 601 : 1;
-    int nB = kind ? 2 : 1;
-    int nC = kind ? 600 : 1;
-    int nD = kind ? 0 : 2;
-    int nE = kind ? 0 : 2;
-    size_t s1 = kind ? 0 : 8;
-    size_t b3 = kind ? 4096 : 64;
+    int grow = kind != 0;
+    int N = kind == 2 ? 1200 : 600;
+    int nsym = grow ? N + 1 : 1;
+    int nB = grow ? 2 : 1;
+    int nC = grow ? N : 1;
+    int nD = grow ? 0 : 2;
+    int nE = grow ? 0 : 2;
+    size_t s1 = grow ? 0 : 8;
+    size_t b3 = kind == 2 ? 8192 : grow ? 4096 : 64;
     size_t size = 60 + 64 * (size_t)nsym + 12 * (size_t)nB + 16 * (size_t)nC + 4 * (size_t)nD +
                   28 * (size_t)nE + 3 * 8 + s1 + b3;
     uint8_t *blob = (uint8_t *)calloc(1, size);
@@ -272,19 +283,20 @@ static size_t build_parse_net(int kind, uint8_t **out)
     put32(blob + p, 1); p += 4; put32(blob + p, (uint32_t)s1); p += 4; s1p = p; p += s1;
     put32(blob + p, 1); p += 4; put32(blob + p, 0); p += 4;              /* empty s2 */
     put32(blob + p, 1); p += 4; put32(blob + p, (uint32_t)b3); p += 4; b3p = p;
-    if (kind == 1) {
+    if (grow) {
+        size_t empty_off = 4 * ((size_t)N + 1);
         put32(blob + A + 4, 0); put32(blob + A + 56, 1);                 /* rule 0: bstate 0, nullable */
         for (i = 1; i < nsym; i++) { put32(blob + A + 64 * (size_t)i + 4, 1); put32(blob + A + 64 * (size_t)i + 56, 1); }
-        put32(blob + B + 4, 0); put16(blob + B + 8, 600);
-        put32(blob + B + 12 + 4, 3000); put16(blob + B + 12 + 8, 0);
-        put16(blob + b3p + 0, 600);
-        for (i = 0; i < 600; i++) {
+        put32(blob + B + 4, 0); put16(blob + B + 8, (uint32_t)N);
+        put32(blob + B + 12 + 4, (uint32_t)empty_off); put16(blob + B + 12 + 8, 0);
+        put16(blob + b3p + 0, (uint32_t)N);
+        for (i = 0; i < N; i++) {
             put16(blob + b3p + 4 + 4 * (size_t)i, (uint32_t)i);
             put16(blob + C + 16 * (size_t)i + 2, 0);
             put16(blob + C + 16 * (size_t)i + 8, (uint32_t)(i + 1));
             put16(blob + C + 16 * (size_t)i + 12, 0);
         }
-        put16(blob + b3p + 3000, 0);
+        put16(blob + b3p + empty_off, 0);
     } else {
         put32(blob + A + 4, 0); put32(blob + A + 56, 1);                 /* rule 0: bstate 0, nullable */
         put32(blob + B + 4, 0); put16(blob + B + 8, 0);                  /* no nonterminal arcs */
@@ -476,6 +488,50 @@ static int test_net_parse_oom_sweep(void)
     return 0;
 }
 
+/* Direct guard test for add_edge's htused growth: kind=2 makes the 1024th new processed-edge key
+ * realloc htused (8192 bytes) from add_edge. The failure must abort cleanly; without the guard
+ * add_edge writes the hash slot through the NULL realloc result. */
+static int test_net_parse_add_edge_oom(void)
+{
+    uint8_t *blob;
+    size_t size = build_parse_net(2, &blob);
+    zf1_net *net = zf1_net_load(blob, size);
+    zf1_netres res;
+    int rc;
+    if (!net) { free(blob); fprintf(stderr, "add_edge net rejected\n"); return 1; }
+    memset(&res, 0, sizeof res);
+    rc = zf1_net_parse(net, (const zf_char *)"a", 1, 0, 0, NULL, 0, &res);
+    if (rc != 0 || res.err != 0 || res.found) {
+        fprintf(stderr, "add_edge net normal parse failed rc=%d err=%d found=%d\n", rc, res.err, res.found);
+        zf1_netres_free(&res); zf1_net_free(net); free(blob); return 1;
+    }
+    zf1_netres_free(&res);
+    zf1_net_free(net);
+    net = zf1_net_load(blob, size);
+    if (!net) { free(blob); fprintf(stderr, "add_edge net reload failed\n"); return 1; }
+    clear_fail();
+    fail_realloc_exact = 8192;
+    fail_realloc_exact_nth = 2;   /* first 8192 is map_list[512]; second is add_edge htused[2048] */
+    memset(&res, 0, sizeof res);
+    rc = zf1_net_parse(net, (const zf_char *)"a", 1, 0, 0, NULL, 0, &res);
+    clear_fail();
+    if (rc != 0 || res.err != -1 || res.found || res.nedges < 1024) {
+        fprintf(stderr, "add_edge OOM not clean: rc=%d err=%d found=%d nedges=%d\n",
+                rc, res.err, res.found, res.nedges);
+        zf1_netres_free(&res); zf1_net_free(net); free(blob); return 1;
+    }
+    zf1_netres_free(&res);
+    rc = zf1_net_parse(net, (const zf_char *)"a", 1, 0, 0, NULL, 0, &res);
+    if (rc != 0 || res.err != 0 || res.found) {
+        fprintf(stderr, "add_edge parse after OOM failed rc=%d err=%d\n", rc, res.err);
+        zf1_netres_free(&res); zf1_net_free(net); free(blob); return 1;
+    }
+    zf1_netres_free(&res);
+    zf1_net_free(net);
+    free(blob);
+    return 0;
+}
+
 /* A corrupt rule state table index must not make the terminal loop read past B. */
 static int test_net_parse_bstate_oob(void)
 {
@@ -537,6 +593,7 @@ int main(int argc, char **argv)
     RUN("net_parse_bstate_oob", test_net_parse_bstate_oob);
     RUN("net_parse_arc_oob", test_net_parse_arc_oob);
     RUN("net_parse_oom_sweep", test_net_parse_oom_sweep);
+    RUN("net_parse_add_edge_oom", test_net_parse_add_edge_oom);
 #undef RUN
     if (bad) { fprintf(stderr, "zf1_loader_hardening_host_test: FAILED\n"); return 1; }
     if (!which) fprintf(stderr, "zf1_loader_hardening_host_test: ok\n");

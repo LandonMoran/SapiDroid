@@ -230,8 +230,10 @@ int32_t cfg_read(int16_t idx, int16_t count, const char *path, VoiceCfg *cfg, co
         hr = vc_stm_read(stm, kl, 8, &got);
         if (got != 8 || hr < 0) { r = (int32_t)0x80030002; break; }
         if (cap < kl[1]) {
+            uint8_t *nb = vc_realloc(buf, kl[1]);
+            if (!nb) { r = 0x32; break; }
+            buf = nb;
             cap = kl[1];
-            buf = vc_realloc(buf, kl[1]);
         }
         hr = vc_stm_read(stm, buf, kl[1], &got);
         if (kl[1] != got || hr < 0) { r = (int32_t)0x80030002; break; }
@@ -380,7 +382,14 @@ uint8_t *cfg_load(const char *path, int32_t idx) {
     uint32_t size = 0, got = 0;
     vc_stm_seek(stm, 0, 2, &size);
     vc_stm_seek(stm, 0, 0, NULL);
-    uint8_t *buf = vc_malloc(size);
+    uint8_t *buf = vc_malloc(size ? size : 1);
+    if (!buf) {
+        vc_EnterCriticalSection(CS);
+        vc_com_release(stg);
+        vc_LeaveCriticalSection(CS);
+        vc_com_release(stm);
+        return NULL;
+    }
     int32_t hr = vc_stm_read(stm, buf, size, &got);
     vc_EnterCriticalSection(CS);
     vc_com_release(stg);
@@ -435,17 +444,30 @@ int32_t mode_table_add(const VoiceHdr *mode, const ModeList *paths, const ModeLi
             slot = k;
         }
     }
-    if (slot == -1) slot = VT_N++;
+    int new_slot = 0;
+    if (slot == -1) { slot = VT_N; new_slot = 1; }
     if (slot == VT_CAP) {
-        VT_CAP += 10;
-        GPSET(VT, (GPTR(ModeTable) *)vc_realloc(GPN(void, VT), (size_t)(uint32_t)VT_CAP * sizeof(GPTR(ModeTable))));
+        int32_t nc = VT_CAP + 10;
+        GPTR(ModeTable) *nv = (GPTR(ModeTable) *)vc_realloc(GPN(void, VT), (size_t)(uint32_t)nc * sizeof(GPTR(ModeTable)));
+        if (!nv) { vc_LeaveCriticalSection(CS); return (int32_t)0x8007000e; }
+        GPSET(VT, nv);
+        VT_CAP = nc;
     }
     ModeTable *e = vc_calloc(1, sizeof(ModeTable));
+    if (!e) { vc_LeaveCriticalSection(CS); return (int32_t)0x8007000e; }
     GPSET(GP(GPTR(ModeTable), VT)[slot], e);
+    if (new_slot) VT_N++;
     memcpy(e, id, 16);
     e->count = base->variants;
     if (base->variants) {
         GPTR(const uint8_t) *modes = vc_calloc((size_t)(uint32_t)(base->variants + 1), sizeof(GPTR(const uint8_t)));
+        if (!modes) {
+            GPSET(GP(GPTR(ModeTable), VT)[slot], (ModeTable *)(void *)0);
+            if (new_slot) VT_N--;
+            vc_free(e);
+            vc_LeaveCriticalSection(CS);
+            return (int32_t)0x8007000e;
+        }
         GPSET(e->modes, modes);
         uint32_t n2 = list_count(paths);
         int32_t neg = -1, at = 1;

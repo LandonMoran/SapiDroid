@@ -140,7 +140,7 @@ the JVM service lifecycle test runs with `bench/jvm/run_service_lifecycle_test.s
 | Loaders / APIs | `load_unt` count multiplication could overflow; null path/data/error/text/output arguments crashed in `anna_lex`, `anna_lts`, `anna_morph`, `anna_norm`, `anna_prosody`, `anna_tts`, `anna_units`, `anna_voice`, `anna_decoded_wmav`; `anna_norm_new` size overflow | `anna_audit_test.c`: `lexicon_lookup_null_out`, `null_and_error_apis`; ASan/UBSan/LSan | Size-overflow checks, null/zero-size/error-buffer guards across the public APIs and loaders |
 | Tests/PCM | — | `anna_audit_test` (4 cases), existing Anna tests, Anna digest `dfbf2a7e0e961fd7` / 43,507 samples unchanged | — |
 
-Open Anna items: `wl_new`/`wl_str`/`wl_span`/`wl_words` still ignore allocation failure in a few legacy front-end paths; broad OOM propagation was not done because it needs a wide rewrite of the word-list API and no failing input was found outside forced OOM. Intentional engine quirks were left to preserve PCM.
+Open Anna items: `wl_new`/`wl_str`/`wl_span`/`wl_words` remain void-returning helpers; the normalizer now records arena allocation failure in `nm->oom` and `anna_norm_sentence` returns `-1` instead of emitting a partial sentence (tested by `norm_oom_test`), so a wider API rewrite is not needed. `wl_words` now NUL-terminates its temporary word copy. Intentional engine quirks were left to preserve PCM.
 
 ### SAPI 4 (final sweep)
 
@@ -152,7 +152,7 @@ Open Anna items: `wl_new`/`wl_str`/`wl_span`/`wl_words` still ignore allocation 
 | Text / split / synload / CFG | Unchecked allocations and integer overflow in text rewrite; long word/number/name copy overflow; short voice record reads left partial state; null CFG/mode tables | `sapi4_audit_test.c`: `txt_rewrite_oom`, `word_number_name_long`, `voc_init_short_record`; `sapi4_text_bounds_test` | Checked allocation/growth, bounded copies, validate short reads and roll back on failure, null guards in `fe_input`/`vload` |
 | Tests/PCM | — | `sapi4_audit_test` (11 cases), existing SAPI 4 tests, all 18 modes and 4 texts match pre-audit digests | — |
 
-Open SAPI 4 items: legacy `txt_tags`/nested-bracket quirks were preserved to keep PCM; some broad early-OOM helpers in the legacy front end still swallow failure; pre-existing UBSan alignment reports on packed voice structures and trusted DLL tables remain. `sapi4_audit_test` runs under ASan/UBSan/LSan.
+Open SAPI 4 items: legacy `txt_tags`/nested-bracket quirks were preserved to keep PCM; some broad early-OOM helpers in the legacy front end still return void or have callers that ignore failure, so propagating them would need a wide API rewrite and they remain open. Pre-existing UBSan alignment reports on packed voice structures and trusted DLL tables remain. `sapi4_audit_test` and `sapi4_oom_hardening_test` run under ASan/UBSan/LSan.
 
 ### SAPI 5 (final sweep)
 
@@ -163,7 +163,7 @@ Open SAPI 4 items: legacy `txt_tags`/nested-bracket quirks were preserved to kee
 | FX / normalizer / POS / morph | Null `fx`/input/lookup args, null normalizer inputs/outputs, null POS node/entry/lexicon inputs, null word/out; null error buffer in `tts_finish` | `sapi5_audit_test.c` null-API checks | Null and range guards across `sam4fx`, `sam_norm`, `sam_pos`, `sam_morph`, `sam_tts` |
 | Tests/PCM | — | `sapi5_audit_test`, `sapi5_front_audit_test`, existing SAPI 5 tests; Sam/Mike/Mary 4 texts 12/12 digests unchanged | — |
 
-Open SAPI 5 items: `wl_*` still swallow OOM in a few front-end helpers; `h_zip` compression/decompression quirk is intentional and preserved. Test suite runs under ASan/UBSan.
+Open SAPI 5 items: `wl_*` helpers remain void-returning; `sam_norm` now records allocation failure in `nm->oom` and `sam_norm_next` returns `-1` (tested by `norm_oom_test`). `h_zip` compression/decompression quirk is intentional and preserved. Test suite runs under ASan/UBSan.
 
 ### OneCore front end (final sweep)
 
@@ -174,7 +174,7 @@ Open SAPI 5 items: `wl_*` still swallow OOM in a few front-end helpers; `h_zip` 
 | Pron / XML / TN / modules | Pronunciation table indices unchecked and `zf1_word_setpron` OOM; XML integer overflow and node-text OOM; TN segment realloc OOM; shared static `seg[16]` race; CRF null error buffer; FST malloc/`add_edge` realloc unchecked | `zf_audit_test.c`: `pron_tables`, `word_setpron_oom`, `frag_xml_overflow`, `frag_oom`, `tn_segment_oom`, `events_oom`, `evacrf_null_err`, `netres_oom`, `sapi_pron_concurrent` | Bounds/allocation/index checks, OOM propagation, thread-local/per-call scratch, null-safe error helpers |
 | Tests/PCM | — | `zf_audit_test` (12 cases), existing OneCore front-end tests, 13 OneCore voices x 4 texts 52/52 digests unchanged | — |
 
-Open front-end items: the `zf1_fst.c` `add_edge` OOM guard has no direct failing-before test (only the adjacent net/res OOM paths do); generated data tables were scanned and validated at load rather than redesigned.
+Open front-end items: generated data tables were scanned and validated at load rather than redesigned. The `zf1_fst.c` `add_edge` OOM guard now has a direct failing-before/passing-after test (`net_parse_add_edge_oom`).
 
 ### OneCore synth / vocoder / neural (final sweep)
 
@@ -185,16 +185,34 @@ Open front-end items: the `zf1_fst.c` `add_edge` OOM guard has no direct failing
 | Eva loader/neural | Malformed NNM stream offsets/dimensions and model null path/error buffer; `eva_synth` ignored negative wave output; null debug handle | `onecore_audit_test.c`, existing `eva_dot_host_test`; 13 voices x 3 texts 39/39 digests unchanged | Validate NNM stream bounds/equal dims, null/error guards, stop on negative output |
 | Tests/PCM | — | Existing OneCore tests plus new audit/OOM tests pass; OneCore PCM unchanged on all 4 texts | — |
 
-Open synth/vocoder items: a few trace-buffer allocations in `zb_synth_int.c`, `zb_synth.c` and `eva_voice.c` remain unchecked on OOM; `ziraprobe` accepts an unbounded `cnt` (large-value DoS) and was not changed because it is a diagnostic API with no untrusted caller.
+Open synth/vocoder items: the previously listed trace-buffer allocations in `zb_synth_int.c`, `zb_synth.c` and `eva_voice.c` are now checked before any PCM output (failure frees partial temporaries and returns `-1`), and `ziraprobe` rejects counts above 100,000 in `zb_io.c` (covered by `onecore_audit_test`).
 
 ### Note on audit timing
 
 The audit's validation checks added a small measured cost on small voices (paired 7-rep
 `ROUNDS=15` medians: David total 2.539 -> 2.600 ms, Eva 14.305 -> 14.309 ms; see
-`bench/BENCHMARKS.md`). PCM is identical. No sizable safe PCM-preserving optimization was identified in the
-remaining audit time; the only known candidates are micro-optimizations (precomputing CART
-symbol lengths, hoisting repeated checks), which are small and were not measured on a
-device.
+`bench/BENCHMARKS.md`). PCM is identical. In the final pass the safe Anna selection
+feature-row hoist measured a win on host and both qemu targets and was kept; CART
+symbol-length precompute, the `sharpen_pass` branch split and the `zb_state_gauss` bulk
+copy did not measure a win and were dropped (details in `bench/BENCHMARKS.md`).
+
+## Final hardening and release pass (2026-12-23)
+
+All items below were rebuilt and re-verified on the final tree. PCM stayed identical
+(`samples`, per-call `digest` and `all_digest`) for 20 voices x 4 texts = **80/80 on
+x86_64, 80/80 on AArch64 qemu and 80/80 on ARMv7 qemu**.
+
+| Area | Change | Test / proof |
+|---|---|---|
+| Anna normalizer OOM | `nm->oom` is set on arena allocation failure, reset per sentence and checked before returning a sentence; `wl_words` NUL-terminates its temporary copy | `norm_oom_test` (allocation-failure sweep, ASan/UBSan/LSan) |
+| SAPI 5 normalizer OOM | `nm->oom` is set on arena/pnode allocation failure, reset per sentence and checked before returning a sentence; `wl_words` NUL-terminates | `norm_oom_test` (allocation-failure sweep, ASan/UBSan/LSan) |
+| SAPI 4 helpers | `text_sentences` overflow/NULL/free handling; `words_feed` transactional buffer allocation returns `0x70` on OOM; `tapes_copy` allocates all five output buffers before NULLing outputs; `phrase_init` checks NULL sources, `phone_pos` and `s1`; `words_phrase` checks event/mark/phrase allocation; `words_open` rejects negative slots and rolls back a failed `WordInput`; `fe_entries_init`/`fe_setup`/`fe_entry_new` handle allocation failure; `fe_text_input` checks conversions and `phonemes_to_names` checks calloc; `cfg_load`/`mode_table_add` check allocation and roll back | `sapi4_oom_hardening_test`: new `fe_entries_init_oom` and `phrase_init_phone_pos_oom`, plus the existing 12 cases and `sapi4_audit_test`, all under ASan/UBSan/LSan |
+| OneCore trace buffers | `zb_synth.c`, `zb_synth_int.c` and `eva_voice.c` allocate all trace buffers before PCM output, free partial temporaries and return `-1` on failure; trace pointers are not left dangling | Final build and ASan/UBSan host tests; trace failure path has no dedicated test |
+| `ziraprobe` bound | `zb_load_ziraprobe` rejects `cnt < 0 || cnt > 100000` | `onecore_audit_test` new `ziraprobe` count case |
+| FST `add_edge` OOM | Direct test builds a kind=2 network (1,200 arcs) and injects a failure on the second 8192-byte realloc (`htused` in `add_edge`); without the guard ASan reports a SEGV write in `add_edge` (line 644, rc=1); with the guard it passes | `zf1_loader_hardening_host_test`: `net_parse_add_edge_oom` |
+
+Residual wider-API work: SAPI 4 legacy void-returning/ignored-return OOM helpers need a
+wider signature/caller rewrite and stay open (see SAPI 4 open items above).
 
 ## Open items (not fixed; reasons)
 

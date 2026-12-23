@@ -31,6 +31,7 @@ void fe_entries_clear(FrontEnd *fe) {
 }
 
 static FeEntry *fe_entry_new(FrontEnd *fe) {
+    if (!GP(FeEntry, fe->entries) || fe->cap <= 1) return NULL;
     fe->last++;
     if (fe->last == fe->cap - 1) {
         FeEntry *n;
@@ -407,6 +408,7 @@ int32_t fe_text_input(FrontEnd *fe, const uint16_t *text, int32_t *out, int32_t 
     uint32_t n = wlen(w);
     int32_t size = 1 - x87_ftol((double)n * -1.1);
     char *a = vc_malloc((size_t)(uint32_t)size);
+    if (!a) { if (mode == 1) free_if2(GP(uint16_t, wide)); return -1; }
     // WideCharToMultiByte(CP_ACP, 0, w, -1, a, size, NULL, NULL)
     if (size >= (int32_t)n + 1)
         for (uint32_t i = 0; i <= n; i++) a[i] = (char)uni_to_cp1252(w[i]);
@@ -414,17 +416,22 @@ int32_t fe_text_input(FrontEnd *fe, const uint16_t *text, int32_t *out, int32_t 
     if (strlen(a) == 1) fe->single_char = 1;
     fe_entries_clear(fe);
     fe_tags_to_escapes(fe, tags, mode, a, &conv);
-    char *res;
-    if (mode != 0 && mode != 4) {
-        GPTR(char) r = 0;
-        text_from_other(GP(char, conv), &r);
-        res = GP(char, r);
-    } else res = text_prepare(GP(char, conv), fe->single_char);
+    char *res = NULL;
+    if (GP(char, conv)) {
+        if (mode != 0 && mode != 4) {
+            GPTR(char) r = 0;
+            text_from_other(GP(char, conv), &r);
+            res = GP(char, r);
+        } else res = text_prepare(GP(char, conv), fe->single_char);
+    }
     vc_free(GP(char, conv));
-    *out = fe_set_text(fe, res);
+    if (res) *out = fe_set_text(fe, res);
+    else *out = 0x6f;
     vc_free(a);
-    if (mode == 0) vc_free(res);
-    else free_if(res);
+    if (res) {
+        if (mode == 0) vc_free(res);
+        else free_if(res);
+    }
     return 0;
 }
 
@@ -439,6 +446,7 @@ int32_t phonemes_to_names(const uint16_t *text, GPTR(uint16_t) *out, int32_t tag
     uint16_t tmp[2] = { 0, 0 };
     uint16_t *o = vc_calloc(2u * wlen(text) + 1u, 2);
     GPSET(*out, o);
+    if (!o) return -1;
     o[0] = 0;
     int32_t intag = 0;
     for (const uint16_t *p = text; *p; p++) {

@@ -158,6 +158,29 @@ int main(void)
         unlink(ini);
     }
 
+    /* A ziraprobe row with an absurd phone count must not allocate/parse it. */
+    {
+        ZbVoice v;
+        ZbGolden g;
+        FILE *f;
+        char zp[256];
+        snprintf(zp, sizeof zp, "/tmp/onecore_audit_%ld.probe", (long)getpid());
+        f = fopen(zp, "w");
+        if (!f) return 2;
+        fputs("FeatureExtract n=2\n f0 cnt=100001: 0:1\n", f);
+        fclose(f);
+        memset(&v, 0, sizeof v);
+        v.nfeat = 1;
+        v.featcol[0] = 0;
+        if (zb_load_ziraprobe(zp, &v, &g) != 0 || g.nutt != 1 ||
+            g.utt[0].nphone != 0 || g.utt[0].ph != NULL) {
+            fprintf(stderr, "ziraprobe accepted an excessive phone count\n");
+            bad = 1;
+        }
+        zb_golden_free(&g);
+        unlink(zp);
+    }
+
     /* A failed WAV write must report an error. */
     if (access("/dev/full", W_OK) == 0) {
         short pcm[4] = {1, 2, 3, 4};

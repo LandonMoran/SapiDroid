@@ -289,12 +289,25 @@ int zb_synth_cancelable(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write
     k = build_frames(v->m_lsf, um.ggain, um.dur, nst, T, NULL, 1, fr, pool);
     zb_mlpg_float(v->m_lsf, fr, k, 1, gain);
     if (trace) {
+        int *tdur = (int *)malloc(sizeof(int) * (size_t)nst);
+        int *tvuv = (int *)malloc(sizeof(int) * ((size_t)T + 1));
+        float *tlf0 = (float *)malloc(sizeof(float) * ((size_t)T + 1));
+        float *tlsf = (float *)malloc(sizeof(float) * ((size_t)T * D + 1));
+        float *tgain = (float *)malloc(sizeof(float) * ((size_t)T + 1));
+        float *tf0 = (float *)malloc(sizeof(float) * ((size_t)T + 1));
+        float *tlsf_fin = (float *)malloc(sizeof(float) * ((size_t)T * D + 1));
+        if (!tdur || !tvuv || !tlf0 || !tlsf || !tgain || !tf0 || !tlsf_fin) {
+            free(tdur); free(tvuv); free(tlf0); free(tlsf); free(tgain); free(tf0); free(tlsf_fin);
+            rc = -1; goto done;
+        }
         trace->nphone = u->nphone; trace->nstate = ns; trace->nframe = T; trace->order = D;
-        trace->dur = (int *)malloc(sizeof(int) * (size_t)nst); if (trace->dur) memcpy(trace->dur, um.dur, sizeof(int) * (size_t)nst);
-        trace->vuv = (int *)malloc(sizeof(int) * ((size_t)T + 1)); if (trace->vuv) memcpy(trace->vuv, vuv, sizeof(int) * (size_t)T);
-        trace->lf0 = (float *)malloc(sizeof(float) * ((size_t)T + 1)); if (trace->lf0) memcpy(trace->lf0, lf0, sizeof(float) * (size_t)T);
-        trace->lsf = (float *)malloc(sizeof(float) * ((size_t)T * D + 1)); if (trace->lsf) memcpy(trace->lsf, lsf, sizeof(float) * (size_t)T * D);
-        trace->gain = (float *)malloc(sizeof(float) * ((size_t)T + 1)); if (trace->gain) memcpy(trace->gain, gain, sizeof(float) * (size_t)T);
+        trace->dur = tdur; trace->vuv = tvuv; trace->lf0 = tlf0; trace->lsf = tlsf; trace->gain = tgain;
+        trace->f0 = tf0; trace->lsf_fin = tlsf_fin;
+        memcpy(trace->dur, um.dur, sizeof(int) * (size_t)nst);
+        memcpy(trace->vuv, vuv, sizeof(int) * (size_t)T);
+        memcpy(trace->lf0, lf0, sizeof(float) * (size_t)T);
+        memcpy(trace->lsf, lsf, sizeof(float) * (size_t)T * D);
+        memcpy(trace->gain, gain, sizeof(float) * (size_t)T);
     }
     /* export FUN_1800a25f4 */
     for (t = 0; t < T; t++)
@@ -302,8 +315,8 @@ int zb_synth_cancelable(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write
     zb_lsf_repair(lsf, T, D);
     zb_apply_pitch(v, u, sapi, um.dur, ns, lf0, T);
     if (trace) {
-        trace->f0 = (float *)malloc(sizeof(float) * ((size_t)T + 1)); if (trace->f0) memcpy(trace->f0, lf0, sizeof(float) * (size_t)T);
-        trace->lsf_fin = (float *)malloc(sizeof(float) * ((size_t)T * D + 1)); if (trace->lsf_fin) memcpy(trace->lsf_fin, lsf, sizeof(float) * (size_t)T * D);
+        memcpy(trace->f0, lf0, sizeof(float) * (size_t)T);
+        memcpy(trace->lsf_fin, lsf, sizeof(float) * (size_t)T * D);
     }
     /* vocoder and waveform stage, one synthesis block at a time: the first block reaches the sink while the
      * rest of the utterance is still being synthesized, so the time before the first PCM no longer includes

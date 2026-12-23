@@ -223,6 +223,7 @@ struct sam_norm {
     ablk *arena;
     pnode *pn;
     int npn, pcap;
+    int oom;                   /* an arena allocation failed during the current sentence */
     sam_sentence out;
 };
 
@@ -234,7 +235,7 @@ static void *amalloc(sam_norm *nm, size_t size)
     if (!b || b->used + size > b->cap) {
         size_t cap = size > 65536 ? size : 65536;
         ablk *nb = malloc(sizeof(ablk) + cap);
-        if (!nb) return NULL;
+        if (!nb) { nm->oom = 1; return NULL; }
         nb->next = b;
         nb->used = 0;
         nb->cap = cap;
@@ -303,7 +304,9 @@ static void wl_words(sam_norm *nm, wlist *l, const char *s)
         char *c = amalloc(nm, n + 1);
         if (!c) return;
         memcpy(c, s, n);
+        c[n] = 0;
         wl_str(nm, l, c);
+        if (nm->oom) return;
         s = sp ? sp + 1 : NULL;
     }
 }
@@ -961,7 +964,7 @@ static pnode *pn_add(sam_norm *nm, int type, uint32_t pos, const wc *s, int len)
     if (nm->npn == nm->pcap) {
         int cap = nm->pcap ? nm->pcap * 2 : 64;
         pnode *p = realloc(nm->pn, sizeof(pnode) * (size_t)cap);
-        if (!p) return NULL;
+        if (!p) { nm->oom = 1; return NULL; }
         nm->pn = p;
         nm->pcap = cap;
     }
@@ -3228,12 +3231,14 @@ int sam_norm_next(sam_norm *nm, const sam_lexicon *lex, const sam_lts *lts, sam_
     if (!nm || !lex || !lts || !out) return -1;
     if (!nm->frag) return 0;
     arena_reset(nm);
+    nm->oom = 0;
     nm->npn = 0;
     while (nm->frag && !sent_end && count < 50) {
         count++;
         r = next_token(nm, &sent_end);
-        if (r < 0) return -1;
+        if (r < 0 || nm->oom) return -1;
     }
+    if (nm->oom) return -1;
     if (!sent_end && !pn_add(nm, SAM_NODE_PERIOD, 0x400e, NULL, 1)) return -1;
     if (emit_sentence(nm, out)) return -1;
     if (sam_pos_process(lex, lts, out->nodes, out->nn, out->e) < 0) return -1;

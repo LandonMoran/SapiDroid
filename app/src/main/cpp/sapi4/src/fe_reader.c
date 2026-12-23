@@ -791,10 +791,13 @@ int32_t word_dispatch(int32_t idx, char *text, int32_t *len, int32_t flag) {
 int32_t words_feed(int32_t idx, char *text, int32_t *consumed, int32_t *last) {
     GPTR(WordInput) *slot = DLLPTR(WordInput, 0x63738968) + idx;
     WordInput *in = GP(WordInput, *slot);
+    if (!in) return 0x70;
+    size_t tlen = strlen(text);
+    char *b = vc_malloc(tlen + 2);
+    if (!b) { *consumed = 0; *last = -1; return 0x70; }
     if (in->buf) vc_free(GP(char, in->buf));
-    char *b = vc_malloc(strlen(text) + 2);
     GPSET(in->buf, b);
-    strcpy(b, text);
+    memcpy(b, text, tlen + 1);
     in->rd = in->buf;
     in->wr = in->buf;
     in->len = 0;

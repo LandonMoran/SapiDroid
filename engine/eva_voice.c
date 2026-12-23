@@ -560,9 +560,11 @@ int eva_synth(EvaModel *e, ZbVoice *vb, const zf2_sent *s, const ZbUtt *u, const
     zb_lsf_repair(lsf, T, D);
     zb_apply_pitch(vb, u, sapi, dur, NS, lf0, T);
     if (trace) {
+        int *tdur = malloc(sizeof(int) * (size_t)nst);
+        if (!tdur) { rc = -1; goto done; }
         trace->nphone = nph; trace->nstate = NS; trace->nframe = T; trace->order = D;
-        trace->dur = malloc(sizeof(int) * (size_t)nst);
-        if (trace->dur) memcpy(trace->dur, dur, sizeof(int) * (size_t)nst);
+        trace->dur = tdur;
+        memcpy(trace->dur, dur, sizeof(int) * (size_t)nst);
     }
     /* ---- the float LSF vocoder at the NNM's order (Eva / Sarah 40, Matilda 24 like the HMM voices; Eva's NNM has no
      *      Sew stream, so no ITFTE [S]) + wave stage ---- */

@@ -79,6 +79,7 @@ struct anna_norm {
     void *xmlmem; /* strings made by the XML parser (context ids, PhoneIDs) */
     int group_next; /* XML parser: the next fragment starts a new engine Speak() call */
     int gnext;      /* first fragment of the next group (-1 = none) */
+    int oom;        /* an arena allocation failed during the current sentence */
 };
 
 static const anna_vstate DEFAULT_STATE = {0, 0, 0, 100, 0, 0, 0, NULL, 0, NULL}; /* @0x0D5D9678 */
@@ -223,7 +224,7 @@ static void *amalloc(anna_norm *nm, size_t size)
     if (!b || b->used + size > b->cap) {
         size_t cap = size > 65536 ? size : 65536;
         ablk *nb = malloc(sizeof(ablk) + cap);
-        if (!nb) return NULL;
+        if (!nb) { nm->oom = 1; return NULL; }
         nb->next = b;
         nb->used = 0;
         nb->cap = cap;
@@ -293,7 +294,9 @@ static void wl_words_st(anna_norm *nm, anna_wlist *l, const char *s, const anna_
         char *c = amalloc(nm, n + 1);
         if (!c) return;
         memcpy(c, s, n);
+        c[n] = 0;
         wl_str_st(nm, l, c, st);
+        if (nm->oom) return;
         if (sp && l->n) l->w[l->n - 1].midword = 1;
         s = sp ? sp + 1 : NULL;
     }
@@ -3963,6 +3966,7 @@ int anna_norm_sentence(anna_norm *nm, const anna_token **toks, int *ntok)
         nm->fe = nm->p ? nm->p + nm->fr[nm->fi].len : NULL;
     }
     arena_reset(nm);
+    nm->oom = 0;
     nm->items.head = nm->items.tail = NULL;
     last = nm->fi;
     while (nm->fi >= 0 && !sent_end && count < 50) {
@@ -3970,11 +3974,11 @@ int anna_norm_sentence(anna_norm *nm, const anna_token **toks, int *ntok)
         count++;
         if (nm->fr[nm->fi].st.action == 0 || nm->fr[nm->fi].st.action == 4) {
             r = next_token(nm, &sent_end);
-            if (r < 0) return -1;
+            if (r < 0 || nm->oom) return -1;
             if (nm->p && nm->fe && nm->fe <= nm->p) advance = 1;
         } else {
             aitem *it = special_item(nm, nm->fi);
-            if (!it) return -1;
+            if (!it || nm->oom) return -1;
             il_append(&nm->items, it);
             advance = 1;
         }
@@ -3989,6 +3993,7 @@ int anna_norm_sentence(anna_norm *nm, const anna_token **toks, int *ntok)
             }
         }
     }
+    if (nm->oom) return -1;
     if (!sent_end) { /* no end mark: a period is added */
         aitem *it = item_new(nm);
         anna_nword *w;
@@ -3999,12 +4004,12 @@ int anna_norm_sentence(anna_norm *nm, const anna_token **toks, int *ntok)
         it->pos = 0x400e;
         it->ti = type_rec(nm, 9);
         w = wl_new(nm, &it->words);
-        if (!w || !it->ti) return -1;
+        if (!w || !it->ti || nm->oom) return -1;
         w->st = &DEFAULT_STATE;
         w->pos = 0x400e;
         il_append(&nm->items, it);
     }
-    if (emit_sentence(nm)) return -1;
+    if (nm->oom || emit_sentence(nm)) return -1;
     if (toks) *toks = nm->tok;
     if (ntok) *ntok = nm->ntok;
     return 1;

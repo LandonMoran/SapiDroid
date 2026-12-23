@@ -461,6 +461,8 @@ int anna_select(const anna_voice *v, const anna_unitspec *specs, int n, long *un
     for (i = 0; i < n; i++) {
         const anna_unitspec *s = &specs[i];
         lattice_pos *L;
+        const float *row[9];
+        int rdim[9], rk[9], nrow = 0;
         int c, k, j;
         units[i] = -1;
         if (s->type == 0) continue;
@@ -501,14 +503,23 @@ int anna_select(const anna_voice *v, const anna_unitspec *specs, int n, long *un
             rc = -1;
             goto done;
         }
+        for (k = 0; k < 9; k++)
+            if (v->tab[k] && s->f[k] >= 0 && s->f[k] < v->dim[k]) {
+                row[nrow] = v->tab[k] + s->f[k] * v->dim[k];
+                rdim[nrow] = v->dim[k];
+                rk[nrow] = k;
+                nrow++;
+            }
         for (j = 0; j < c; j++) { /* target cost (FUN_081a997e) */
             const anna_unit *u;
+            double t = 0.0;
+            int r;
             if (L->cand[j] < 0 || L->cand[j] >= v->nunits) { rc = -1; goto done; }
             u = &v->units[L->cand[j]];
-            double t = 0.0;
-            for (k = 0; k < 9; k++)
-                if (v->tab[k] && s->f[k] >= 0 && s->f[k] < v->dim[k] && u->f[k] < v->dim[k])
-                    t += (double)v->tab[k][s->f[k] * v->dim[k] + u->f[k]];
+            for (r = 0; r < nrow; r++) {
+                int uk = u->f[rk[r]];
+                if (uk < rdim[r]) t += (double)row[r][uk];
+            }
             L->tc[j] = t * (double)v->tw;
         }
         L->jc = 0.0;
