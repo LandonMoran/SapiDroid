@@ -22,14 +22,15 @@ static int parse_symtab(const uint8_t *res, size_t size, size_t *pp, uint32_t *n
     p += 4;
     if ((uint64_t)pb > (uint64_t)(st + sec - p)) return -1;
     *pool = res + p;
-    *poollen = (size_t)pb;
+    *poollen = size - p;                     /* readable bytes from the pool to the end of the resource */
     for (i = 0; i < *n; i++) {
         uint32_t o = zf_rd32(res + st + 8 + 4 * (size_t)i), len = 0;
         const uint8_t *s;
-        if (o > *poollen || *poollen - o < 2) return -1;
-        s = *pool + o;
-        while (2u * (size_t)len + 2u <= *poollen - o && zf_rd16(s + 2u * (size_t)len)) len++;
-        if (2u * (size_t)len + 2u > *poollen - o) return -1;
+        size_t bo = 2u * (size_t)o;
+        if (bo > *poollen || *poollen - bo < 2) return -1;
+        s = *pool + bo;
+        while (2u * (size_t)len + 2u <= *poollen - bo && zf_rd16(s + 2u * (size_t)len)) len++;
+        if (2u * (size_t)len + 2u > *poollen - bo) return -1;
     }
     *pp = st + sec;
     return 0;
@@ -125,10 +126,13 @@ static uint16_t sym_len(const uint8_t *off, const uint8_t *pool, size_t poollen,
     *str = NULL;
     if (!off || !pool || k >= count) return 0;
     o = zf_rd32(off + 4 * (size_t)k);
-    if (o > poollen || poollen - o < 2) return 0;
-    s = pool + o;
-    while (2u * n + 2u <= poollen - o && zf_rd16(s + 2u * n)) n++;
-    if (2u * n + 2u > poollen - o || n > 0xffffu) return 0;
+    {
+        size_t bo = 2u * (size_t)o;              /* offsets are word (UTF-16 unit) indexes into the pool */
+        if (bo > poollen || poollen - bo < 2) return 0;
+        s = pool + bo;
+        while (2u * n + 2u <= poollen - bo && zf_rd16(s + 2u * n)) n++;
+        if (2u * n + 2u > poollen - bo || n > 0xffffu) return 0;
+    }
     *str = s;
     return (uint16_t)n;
 }
@@ -229,7 +233,7 @@ static int beam_step(const zf1_cart *c, cbuf *src, cbuf *dst, const uint16_t *le
             if ((uint64_t)idx * 4u + 4u > (uint64_t)t->nleaf) return -1;
             e = t->leaf + 4 * (size_t)idx;
             n = zf_rd16(e) & 0x3f;
-            if (!n || (uint64_t)idx * 4u + 4u + 4u * (uint64_t)n > (uint64_t)t->nleaf) return -1;
+            if (!n || (uint64_t)idx * 4u + 4u * (uint64_t)n > (uint64_t)t->nleaf) return -1;
             for (k = 0; k < n; k++) tot += zf_rd16(e + 4 * k + 2);
             if (tot < 1) return -1;
             for (k = 0; k < n; k++) {
