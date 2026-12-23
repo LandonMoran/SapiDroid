@@ -161,11 +161,15 @@ static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
 static int codec_init(codec *c, const uint8_t *p, size_t avail)
 {
+    size_t need;
     if (avail < 12) return 0;
     c->nsym = rd32(p);
     c->nnodes = rd32(p + 4);
     c->root = rd32(p + 8);
-    if (12 + 2 * (size_t)c->nsym + 4 * (size_t)c->nnodes > avail || c->root >= c->nnodes) return 0;
+    if (c->nsym == 0 || c->nnodes == 0 || c->root >= c->nnodes) return 0;
+    if ((size_t)c->nsym > (avail - 12) / 2) return 0;
+    need = 12 + 2 * (size_t)c->nsym;
+    if ((size_t)c->nnodes > (avail - need) / 4) return 0;
     c->sym = p + 12;
     c->nodes = p + 12 + 2 * c->nsym;
     return 1;
@@ -192,15 +196,17 @@ anna_lexicon *anna_lexicon_load_mem(const void *data, size_t size)
     cb2 = rd32(x->data + 0x40);
     cb3 = rd32(x->data + 0x44);
     o = 0x48;
-    if (x->hbits == 0 || x->hbits > 32 || x->hsize == 0 || !codec_init(&x->wordc, x->data + o, size - o) ||
-        o + cb1 > size || !codec_init(&x->pronc, x->data + o + cb1, size - o - cb1) || o + cb1 + cb2 > size ||
-        !codec_init(&x->posc, x->data + o + cb1 + cb2, size - o - cb1 - cb2)) {
+    if (x->hbits == 0 || x->hbits > 32 || x->hsize == 0 ||
+        (size_t)cb1 > size - o || !codec_init(&x->wordc, x->data + o, size - o) ||
+        (size_t)cb2 > size - o - cb1 || !codec_init(&x->pronc, x->data + o + cb1, size - o - cb1) ||
+        (size_t)cb3 > size - o - cb1 - cb2 || !codec_init(&x->posc, x->data + o + cb1 + cb2, size - o - cb1 - cb2) ||
+        x->hsize > (SIZE_MAX - 7) / x->hbits) {
         anna_lexicon_free(x);
         return NULL;
     }
     o += (size_t)cb1 + cb2 + cb3;
     hlen = ((size_t)x->hsize * x->hbits + 7) >> 3;
-    if (o + hlen > size) {
+    if (hlen > size - o) {
         anna_lexicon_free(x);
         return NULL;
     }
@@ -218,10 +224,11 @@ anna_lexicon *anna_lexicon_load(const char *path)
     void *buf;
     anna_lexicon *x;
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    buf = n > 0 ? malloc((size_t)n) : NULL;
+    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    buf = malloc((size_t)n);
     if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
         free(buf);
         fclose(f);

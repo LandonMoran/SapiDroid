@@ -41,22 +41,32 @@ static int strtab(const uint8_t *d, size_t size, size_t *pos, int *n_out, char *
 {
     size_t p = *pos, sec, used, bufo;
     uint32_t n, nb, i;
-    if (p + 8 > size) return 0;
+    if (p > size || size - p < 8) return 0;
     sec = rd32(d + p);
     n = rd32(d + p + 4);
-    if (p + 8 + 4 * (size_t)n + 4 > size) return 0;
-    nb = rd32(d + p + 8 + 4 * n);
+    if (size - p - 8 < 4 || (size_t)n > (size - p - 12) / 4) return 0;
+    nb = rd32(d + p + 8 + 4 * (size_t)n);
     bufo = p + 12 + 4 * (size_t)n;
-    if (bufo + nb > size) return 0;
-    used = nb + 12 + (size_t)n * 4; /* including the size field */
-    if (used > sec || sec - used >= 4) return 0;
+    if (bufo > size || (size_t)nb > size - bufo) return 0;
+    if ((size_t)nb > SIZE_MAX - 12 - (size_t)n * 4) return 0;
+    used = (size_t)nb + 12 + (size_t)n * 4; /* including the size field */
+    if (used > sec || sec - used >= 4 || sec > size - p) return 0;
     if (strs) {
         *strs = (char **)calloc(n, sizeof(char *));
         if (!*strs) return 0;
     }
     for (i = 0; i < n; i++) {
-        size_t o = bufo + 2 * (size_t)rd32(d + p + 8 + 4 * i), k = 0;
+        size_t off = (size_t)rd32(d + p + 8 + 4 * i), o, k = 0;
         char tmp[64];
+        if ((size_t)nb < 2 || off > ((size_t)nb - 2) / 2) {
+            if (strs) {
+                while (i > 0) free((*strs)[--i]);
+                free(*strs);
+                *strs = NULL;
+            }
+            return 0;
+        }
+        o = bufo + 2 * off;
         while (o + 2 * k + 1 < bufo + nb && rd16(d + o + 2 * k) && k < 63) {
             tmp[k] = (char)rd16(d + o + 2 * k);
             k++;
@@ -65,7 +75,12 @@ static int strtab(const uint8_t *d, size_t size, size_t *pos, int *n_out, char *
         if (single && (int)i < maxsingle) single[i] = (uint16_t)(k ? rd16(d + o) : 0);
         if (strs) {
             (*strs)[i] = (char *)malloc(k + 1);
-            if (!(*strs)[i]) return 0;
+            if (!(*strs)[i]) {
+                while (i > 0) free((*strs)[--i]);
+                free(*strs);
+                *strs = NULL;
+                return 0;
+            }
             memcpy((*strs)[i], tmp, k + 1);
         }
     }
@@ -81,6 +96,7 @@ anna_lts *anna_lts_load_mem(const void *data, size_t size)
     int L;
     const uint8_t *d;
     if (!m) return NULL;
+    if (size > SIZE_MAX - 4) { free(m); return NULL; }
     m->data = (uint8_t *)malloc(size + 4);
     if (!m->data) {
         free(m);
@@ -97,41 +113,51 @@ anna_lts *anna_lts_load_mem(const void *data, size_t size)
     m->nls = rd32(d + p);
     m->wls = rd32(d + p + 4);
     p += 8;
+    if ((uint64_t)m->nls * m->wls * 4 > (uint64_t)(size - p)) goto fail;
     m->lsets = (const uint32_t *)(d + p);
-    p += 4 * (size_t)m->nls * m->wls;
+    p += (size_t)((uint64_t)m->nls * m->wls * 4);
     if (p + 8 > size) goto fail;
     m->nps = rd32(d + p);
     m->wps = rd32(d + p + 4);
     p += 8;
+    if ((uint64_t)m->nps * m->wps * 4 > (uint64_t)(size - p)) goto fail;
     m->psets = (const uint32_t *)(d + p);
-    p += 4 * (size_t)m->nps * m->wps;
+    p += (size_t)((uint64_t)m->nps * m->wps * 4);
     /* questions */
-    if (p + 8 > size) goto fail;
+    if (p > size || size - p < 8) goto fail;
     {
         size_t sec = rd32(d + p), used;
         m->nq = rd32(d + p + 4);
-        m->qs = (const uint16_t *)(d + p + 8);
+        if (sec > size - p) goto fail;
+        if ((uint64_t)m->nq * 2 + 8 > sec) goto fail;
         used = (size_t)m->nq * 2 + 8;
-        if (used > sec || sec - used >= 4) goto fail;
+        if (sec - used >= 4) goto fail;
+        m->qs = (const uint16_t *)(d + p + 8);
         p += sec;
     }
     for (L = 1; L < m->nletters; L++) {
         tree *t = &m->trees[L];
-        size_t sec, q;
-        if (p + 8 > size) goto fail;
+        size_t sec, q, endp;
+        if (p > size || size - p < 8) goto fail;
         sec = rd32(d + p);
+        if (sec < 8 || sec > size - p) goto fail;
+        endp = p + sec;
         t->nnodes = rd32(d + p + 4);
+        if ((uint64_t)t->nnodes > (sec - 8) / 4) goto fail;
         t->nodes = (const uint32_t *)(d + p + 8);
         q = p + 8 + 4 * (size_t)t->nnodes;
-        if (q + 4 > size) goto fail;
+        if (q > endp || endp - q < 4) goto fail;
         t->ndist = rd32(d + q);
         t->dist = d + q + 4;
-        q += 4 + t->ndist;
-        if (q + 4 > size) goto fail;
+        q += 4;
+        if ((size_t)t->ndist > endp - q) goto fail;
+        q += t->ndist;
+        if (endp - q < 4) goto fail;
         t->nql = rd32(d + q);
         t->ql = d + q + 4;
-        q += 4 + t->nql;
-        if (q > size || q - p > sec) goto fail;
+        q += 4;
+        if ((size_t)t->nql > endp - q) goto fail;
+        q += t->nql;
         p += sec;
     }
     return m;
@@ -147,10 +173,11 @@ anna_lts *anna_lts_load(const char *path)
     void *buf;
     anna_lts *m;
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    n = ftell(f);
-    fseek(f, 0, SEEK_SET);
-    buf = n > 0 ? malloc((size_t)n) : NULL;
+    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) <= 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
+    buf = malloc((size_t)n);
     if (!buf || fread(buf, 1, (size_t)n, f) != (size_t)n) {
         free(buf);
         fclose(f);
@@ -196,8 +223,9 @@ static uint32_t walk(const anna_lts *m, const tree *t, const uint16_t *letters, 
             const uint16_t *seq;
             int idx, off, step, j = 0, tv, op, ln, act;
             if (2 * (size_t)qp + 2 > t->nql) return 0;
-            q = rd16(t->ql + 2 * qp);
-            Q = rd16((const uint8_t *)(m->qs + (q & 0x3ff)));
+            q = rd16(t->ql + 2 * (size_t)qp);
+            if ((q & 0x3ff) >= m->nq) return 0;
+            Q = rd16((const uint8_t *)m->qs + 2 * (size_t)(q & 0x3ff));
             if (Q & 0x4000) {
                 seq = hist;
                 idx = hi;
@@ -207,11 +235,19 @@ static uint32_t walk(const anna_lts *m, const tree *t, const uint16_t *letters, 
             }
             off = (Q >> 9) & 15;
             step = (Q & 0x2000) ? 1 : -1;
+            if (idx < 0 || idx >= MAXL + 3) return 0;
             while (j < off && seq[idx] != 0) {
                 idx += step;
                 j++;
+                if (idx < 0 || idx >= MAXL + 3) return 0;
             }
-            tv = (Q & 0x4000) ? setmem(m->psets, m->wps, Q & 0x1ff, seq[idx]) : setmem(m->lsets, m->wls, Q & 0x1ff, seq[idx]);
+            if (Q & 0x4000) {
+                uint32_t s = Q & 0x1ff, id = seq[idx];
+                tv = (m->psets && s < m->nps && (id >> 5) < m->wps) ? setmem(m->psets, m->wps, s, id) : 0;
+            } else {
+                uint32_t s = Q & 0x1ff, id = seq[idx];
+                tv = (m->lsets && s < m->nls && (id >> 5) < m->wls) ? setmem(m->lsets, m->wls, s, id) : 0;
+            }
             op = q >> 13;
             ln = (q >> 10) & 7;
             /* act: 0 skip ln+1, 1 skip ln, 2 yes, 3 no */
@@ -349,7 +385,7 @@ recurse:
 int anna_lts_nbest(const anna_lts *m, const uint16_t *word, double *score, char (*prons)[1024], int max)
 {
     uint16_t ids[MAXL + 3];
-    static beam B[2]; /* not reentrant; small enough to move to the heap if needed */
+    static ANNA_TLS beam B[2]; /* one scratch pair per thread */
     beam *cur = &B[0], *nw = &B[1];
     int n = 0, p, i, cnt, out = 0;
     float sum, k;
@@ -385,6 +421,7 @@ int anna_lts_nbest(const anna_lts *m, const uint16_t *word, double *score, char 
                 float ftot;
                 if (o + 4 > t->ndist) continue;
                 ne = rd16(t->dist + o) & 0x3f;
+                if (o + 4 * (size_t)ne > t->ndist) continue;
                 for (c = 0; c < ne; c++) tot += rd16(t->dist + o + 4 * (size_t)c + 2);
                 ftot = (float)(int)tot;
                 for (c = 0; c < ne; c++) {
@@ -454,7 +491,7 @@ int anna_lts_nbest(const anna_lts *m, const uint16_t *word, double *score, char 
 
 int anna_lts_pronounce(const anna_lts *m, const uint16_t *word, char *out, size_t outsize)
 {
-    static char pr[10][1024];
+    static ANNA_TLS char pr[10][1024];
     double sc[10];
     int n = anna_lts_nbest(m, word, sc, pr, 10), best = 0, i;
     size_t o = 0;

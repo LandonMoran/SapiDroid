@@ -51,19 +51,20 @@ anna_udt *anna_udt_load(const char *path, char *err, size_t errlen)
     int n, i, k;
     const unsigned char *blob;
     unsigned bsz;
-    if (!f) { snprintf(err, errlen, "cannot open %s", path); return NULL; }
-    fseek(f, 0, SEEK_END);
-    sz = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (!f) { if (err && errlen) snprintf(err, errlen, "cannot open %s", path); return NULL; }
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f); if (err && errlen) snprintf(err, errlen, "read error"); return NULL;
+    }
+    if (sz < 12) { fclose(f); if (err && errlen) snprintf(err, errlen, "not a UDT v1 file"); return NULL; }
     d = malloc((size_t)sz);
-    if (!d || fread(d, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(d); snprintf(err, errlen, "read error"); return NULL; }
+    if (!d || fread(d, 1, (size_t)sz, f) != (size_t)sz) { fclose(f); free(d); if (err && errlen) snprintf(err, errlen, "read error"); return NULL; }
     fclose(f);
-    if (sz < 12 || memcmp(d, "UDT", 3) || rd32(d + 4) != 1) { free(d); snprintf(err, errlen, "not a UDT v1 file"); return NULL; }
+    if (memcmp(d, "UDT", 3) || rd32(d + 4) != 1) { free(d); if (err && errlen) snprintf(err, errlen, "not a UDT v1 file"); return NULL; }
     n = (int)rd32(d + 8);
-    if (n < 0 || 12 + (long)n * 24 + 4 > sz) { free(d); snprintf(err, errlen, "bad UDT count"); return NULL; }
+    if (n < 0 || (int64_t)12 + (int64_t)n * 24 + 4 > (int64_t)sz) { free(d); if (err && errlen) snprintf(err, errlen, "bad UDT count"); return NULL; }
     bsz = rd32(d + 12 + n * 24);
     blob = d + 16 + n * 24;
-    if ((long)(16 + n * 24) + (long)bsz > sz) { free(d); snprintf(err, errlen, "bad UDT blob"); return NULL; }
+    if ((int64_t)bsz > (int64_t)sz - ((int64_t)16 + (int64_t)n * 24)) { free(d); if (err && errlen) snprintf(err, errlen, "bad UDT blob"); return NULL; }
     u = calloc(1, sizeof *u);
     if (!u) { free(d); snprintf(err, errlen, "out of memory"); return NULL; }
     u->n = n;
@@ -84,7 +85,7 @@ anna_udt *anna_udt_load(const char *path, char *err, size_t errlen)
         x->front = (signed char)r[8];
         x->back = (signed char)r[9];
         x->type = (int)rd32(r + 12);
-        if (x->lang != 0x409 || x->idx < 1 || x->front < 0 || x->back < 0 || x->type > 4 || off >= bsz) {
+        if (x->lang != 0x409 || x->idx < 1 || x->idx > 260 || x->front < 0 || x->back < 0 || x->type > 4 || off >= bsz) {
             snprintf(err, errlen, "bad UDT record %d", i);
             anna_udt_free(u);
             free(d);
@@ -196,7 +197,9 @@ static int push(seg *s, const urec *r)
 {
     if (s->n == s->cap) {
         int c = s->cap ? s->cap * 2 : 64;
-        urec *nr = realloc(s->r, (size_t)c * sizeof *nr);
+        urec *nr;
+        if (c < 0 || (size_t)c > SIZE_MAX / sizeof *nr) return -1;
+        nr = realloc(s->r, (size_t)c * sizeof *nr);
         if (!nr) return -1;
         s->r = nr;
         s->cap = c;
@@ -473,7 +476,7 @@ static int seg_word(seg *s, const anna_word *w)
                 if (c < 0x11) match(s, w, i, 1, 1, &r, 0);
                 else if (match(s, w, i, 1, 0, &r, 0) != 1) match(s, w, i, 1, 2, &r, 0);
                 if (r.def != DEF_NONE) hr = add(s, &r, punct, stress, emphf, s->u->u[r.def].type);
-                if (hr < 0) return 0;
+                if (hr < 0) return hr;
             }
             return 0;
         }
@@ -597,6 +600,7 @@ int anna_words_to_units(const anna_udt *u, const anna_word *w, int nw, anna_unit
     seg s;
     spec *p = NULL;
     int i, k, n = 0, hr = 0, first = 1;
+    if (!u || !out || max <= 0 || nw < 0 || (nw > 0 && !w)) return -1;
     memset(&s, 0, sizeof s);
     s.u = u;
 
@@ -637,6 +641,7 @@ int anna_words_to_units(const anna_udt *u, const anna_word *w, int nw, anna_unit
     }
 
     /* 0x0D5E96EC: unit records -> specs (bookmarks produce none) */
+    if (s.n < 0 || (size_t)s.n + 2 > SIZE_MAX / sizeof *p) { free(s.r); return -1; }
     p = calloc((size_t)s.n + 2, sizeof *p);
     if (!p) { free(s.r); return -1; }
     for (i = 0; i < s.n; i++) {

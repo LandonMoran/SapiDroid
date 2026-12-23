@@ -104,9 +104,9 @@ void anna_tts_close(anna_tts *t)
     free(t);
 }
 
-void anna_tts_set_rate(anna_tts *t, int rate) { t->rate = rate < -10 ? -10 : rate > 18 ? 18 : rate; }
-void anna_tts_set_volume(anna_tts *t, int volume) { t->volume = volume < 0 ? 0 : volume > 100 ? 100 : volume; }
-void anna_tts_set_pitch(anna_tts *t, int pitch) { t->pitch = pitch < -10 ? -10 : pitch > 10 ? 10 : pitch; }
+void anna_tts_set_rate(anna_tts *t, int rate) { if (t) t->rate = rate < -10 ? -10 : rate > 18 ? 18 : rate; }
+void anna_tts_set_volume(anna_tts *t, int volume) { if (t) t->volume = volume < 0 ? 0 : volume > 100 ? 100 : volume; }
+void anna_tts_set_pitch(anna_tts *t, int pitch) { if (t) t->pitch = pitch < -10 ? -10 : pitch > 10 ? 10 : pitch; }
 void anna_tts_cancel(anna_tts *t)
 {
     if (t) anna_cancel_set(&t->cancel, 1);
@@ -116,8 +116,12 @@ void anna_tts_cancel(anna_tts *t)
  * way anna_norm_new decodes (invalid bytes are one Windows-1252 unit) */
 static long *utf16_to_utf8_map(const char *s, long *nunits)
 {
-    size_t len = strlen(s), i = 0;
-    long *m = malloc(sizeof(long) * (2 * len + 2)), n = 0;
+    size_t len, i = 0;
+    long *m, n = 0;
+    if (!s || !nunits) return NULL;
+    len = strlen(s);
+    if (len > (SIZE_MAX / sizeof(long) - 2) / 2) return NULL;
+    m = malloc(sizeof(long) * (2 * len + 2));
     if (!m) return NULL;
     while (i < len) {
         unsigned c = (unsigned char)s[i], cp = c;
@@ -196,8 +200,11 @@ static void emit_bookmarks(speak_ctx *c, uint64_t pos, long upos)
 static void on_item(void *user, int item, long long pos)
 {
     speak_ctx *c = user;
-    const anna_unitinfo *in = &c->t->info[item];
-    uint64_t at = c->sent_base + (uint64_t)pos;
+    const anna_unitinfo *in;
+    uint64_t at;
+    if (item < 0 || item >= MAX_UNITS) return;
+    in = &c->t->info[item];
+    at = c->sent_base + (uint64_t)pos;
     if (item == 0) return; /* the engine's leading copy of the first unit carries no events */
     if (in->ctrl & 2) emit(c, ANNA_EV_SENTENCE, at, in->sent_pos, in->sent_len, NULL);
     if (in->ctrl & 1) {
@@ -225,6 +232,7 @@ int anna_tts_speak_checked(anna_tts *t, const char *utf8, int flags, const anna_
     anna_norm *nm;
     anna_render_opts o;
     int rc = 0;
+    if (!t || !utf8 || !cb) return -1;
     memset(&c, 0, sizeof c);
     anna_cancel_set(&t->cancel, 0);
     if (check_cancel && check_cancel(check_user)) {
@@ -265,6 +273,10 @@ int anna_tts_speak_checked(anna_tts *t, const char *utf8, int flags, const anna_
         nw = anna_mid_sentence(t->mid, tok, n, t->words, MAX_WORDS);
         if (nw < 0) break; /* a word the engine cannot pronounce: it stops speaking, like the original */
         nu = anna_words_to_units(t->udt, t->words, nw, t->units, t->info, MAX_UNITS);
+        if (nu < 0 || nu > MAX_UNITS) {
+            rc = -1;
+            break;
+        }
         if (nu > 0) {
             r = anna_render_sentence_ex(t->voice, t->units, nu, &o, on_pcm, &c);
             if (r < 0) {

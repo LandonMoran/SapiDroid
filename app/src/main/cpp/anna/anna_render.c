@@ -3,6 +3,7 @@
  * FUN_081a39c8 and the core FUN_081ac3a9 / FUN_081ac575 / FUN_081ac44a / FUN_081ac3e0) and volume. */
 #include "anna_internal.h"
 
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,10 +26,15 @@ typedef struct {
 
 static int grow(pcmbuf *b, size_t add)
 {
+    if (add > SIZE_MAX - b->n) return -1;
     if (b->n + add > b->cap) {
-        size_t c = b->cap ? b->cap : 1 << 16;
+        size_t need = b->n + add, c = b->cap ? b->cap : 1 << 16;
         int16_t *p;
-        while (c < b->n + add) c *= 2;
+        while (c < need) {
+            if (c > SIZE_MAX / 2) { c = need; break; }
+            c *= 2;
+        }
+        if (c > SIZE_MAX / sizeof *p) return -1;
         p = realloc(b->d, c * sizeof *p);
         if (!p) return -1;
         b->d = p;
@@ -37,28 +43,26 @@ static int grow(pcmbuf *b, size_t add)
     return 0;
 }
 
-/* FUN_081a7e3b: w[i] = (float)cos((float)(i * (float)(pi / 199) - pi / 2)), pi as the engine's 3.1415926535 */
-static float g_win[100];
-static int g_win_ready;
-static void make_window(void)
+/* FUN_081a7e3b: w[i] = (float)cos((float)(i * (float)(pi / 199) - pi / 2)), pi as the engine's 3.1415926535.
+ * Kept per render call so two voices on different threads share no mutable state. */
+static void make_window(float *win)
 {
     float step = (float)(3.1415926535 / 199);
     int i;
     for (i = 0; i < 100; i++) {
         float arg = (float)((double)(float)i * (double)step - 1.57079632675);
-        g_win[i] = (float)cos((double)arg);
+        win[i] = (float)cos((double)arg);
     }
-    g_win_ready = 1;
 }
 
-static void fade(int16_t *x, long n, int fin, int fout)
+static void fade(int16_t *x, long n, int fin, int fout, const float *win)
 {
     int i;
     if (n <= 200) return;
     if (fin)
-        for (i = 0; i < 100; i++) x[i] = (int16_t)((double)x[i] * (double)g_win[i]);
+        for (i = 0; i < 100; i++) x[i] = (int16_t)((double)x[i] * (double)win[i]);
     if (fout)
-        for (i = 0; i < 100; i++) x[n - 100 + i] = (int16_t)((double)x[n - 100 + i] * (double)g_win[99 - i]);
+        for (i = 0; i < 100; i++) x[n - 100 + i] = (int16_t)((double)x[n - 100 + i] * (double)win[99 - i]);
 }
 
 /* ---- WSOLA ---- */
@@ -163,6 +167,7 @@ static int ws_run(anna_wsola *w, const int16_t *in, int n, int flag, pcmbuf *out
     while (a >= WB) {
         if (grow(out, WHS)) return -1;
         ws_step(w, buf, out);
+        if (w->ha > 0 && pos > INT_MAX - w->ha) return -1;
         pos += w->ha;
         a = ws_fill(w, in, n, pos, buf);
     }
@@ -199,12 +204,16 @@ static void grab(int16_t *dst, const int16_t *in, long len, long pos, long n)
 /* in: chunk PCM; wih: its epoch bytes; returns 0 and appends to out, or -1 */
 static int psola(const anna_voice *v, const int16_t *in, long n, const signed char *wih, long nw, int pitch, int r, pcmbuf *out)
 {
-    int *e = malloc(sizeof(int) * (size_t)(nw + 1)), *g = malloc(sizeof(int) * (size_t)(2 * nw + 2));
+    int *e = NULL, *g = NULL;
+    size_t gcap = 0;
     float pf, inv, gg, win[1800];
     long ne = 0, ng = 0, u, i, pos = 0;
     int rc = -1;
     int16_t s1[1800], s2[1800];
-    if (!e || !g || !v->hann) goto done;
+    if (nw < 0 || (nw > 0 && !wih) || !v || !v->hann) return -1;
+    if ((size_t)nw + 1 > SIZE_MAX / sizeof *e) return -1;
+    e = malloc(sizeof *e * ((size_t)nw + 1));
+    if (!e) goto done;
     for (i = 0; i < nw; i++) { /* decode the epoch bytes: 127 / -128 continue into the next byte */
         int x = wih[i];
         if (x == 127) {
@@ -222,6 +231,11 @@ static int psola(const anna_voice *v, const int16_t *in, long n, const signed ch
         }
         e[ne++] = x;
     }
+    if (ne < 0 || (size_t)ne > (SIZE_MAX - 4) / 14) goto done;
+    gcap = (size_t)ne * 14 + 4;
+    if (gcap > SIZE_MAX / sizeof *g) goto done;
+    g = malloc(sizeof *g * gcap);
+    if (!g) goto done;
     if (pitch > 10) pitch = 10;
     if (pitch < -10) pitch = -10;
     if (r > 20) r = 20;
@@ -235,6 +249,7 @@ static int psola(const anna_voice *v, const int16_t *in, long n, const signed ch
         float s = e[u] < 0 ? inv : gg;
         long used = 0, extra = 0;
         unsigned in_t = (unsigned)iabs(e[u]), out_t = in_t, thr = (unsigned)((double)out_t / (double)s);
+        if ((size_t)ng >= gcap) goto done;
         g[ng] = (int)u;
         for (;;) {
             if (eclass(e[u + used]) != eclass(e[u])) break;
@@ -247,6 +262,7 @@ static int psola(const anna_voice *v, const int16_t *in, long n, const signed ch
             if (u + used >= ne) break;
             if (eclass(e[u + used]) != eclass(e[u])) break;
             extra++;
+            if ((size_t)ng + (size_t)extra >= gcap) goto done;
             g[ng + extra] = (int)(u + used);
             out_t += (unsigned)iabs(e[u + used]);
             thr = (unsigned)((double)out_t / (double)s);
@@ -271,7 +287,8 @@ static int psola(const anna_voice *v, const int16_t *in, long n, const signed ch
         else src2 = pos, len2 = adv;
         memset(s2, 0, sizeof(int16_t) * (size_t)P);
         grab(s2, in, n, src2, len2 < P ? len2 : P);
-        for (k = 0; k < 2 * W; k++) win[k] = (float)v->hann[(unsigned)k * 4999u / (unsigned)(2 * W - 1)];
+        if (W > 1800 || (W > 0 && 2 * W - 1 <= 0)) goto done;
+        for (k = 0; k < W; k++) win[k] = (float)v->hann[(unsigned)k * 4999u / (unsigned)(2 * W - 1)];
         if (grow(out, (size_t)P)) goto done;
         for (k = 0; k < P; k++) {
             int16_t a = k < W ? (int16_t)((double)s1[k] * (double)win[W - 1 - k]) : 0; /* falling half */
@@ -287,7 +304,8 @@ static int psola(const anna_voice *v, const int16_t *in, long n, const signed ch
         W = sc < 1.0f ? iabs(T) : P;
         if (P > 0x707 || W > 0x708) goto done;
         grab(s1, in, n, pos, P);
-        for (k = 0; k < 2 * W; k++) win[k] = (float)v->hann[(unsigned)k * 4999u / (unsigned)(2 * W - 1)];
+        if (W > 1800 || (W > 0 && 2 * W - 1 <= 0)) goto done;
+        for (k = 0; k < W; k++) win[k] = (float)v->hann[(unsigned)k * 4999u / (unsigned)(2 * W - 1)];
         if (grow(out, (size_t)P)) goto done;
         for (k = 0; k < P; k++) out->d[out->n++] = W - 1 - k < 0 ? 0 : (int16_t)((double)s1[k] * (double)win[W - 1 - k]);
         rc = 0;
@@ -299,24 +317,22 @@ done:
 }
 
 /* FUN_081a06c9: volume 0..1 -> gain, -25 dB at 0.1 and a linear ramp below */
-static float vol_gain(float x)
+static float vol_gain(float x, float c10)
 {
-    static float c10;
-    static int ready;
-    if (!ready) {
-        c10 = (float)pow(10.0, -1.1249999981373549);
-        ready = 1;
-    }
     if ((double)x >= 0.10000000149011612) return (float)pow(10.0, (1.0 - (double)x) * -25.0 / 20.0);
     return (float)((double)x / 0.10000000149011612 * (double)c10);
 }
 
 static int wgrow(signed char **w, long *cap, long need)
 {
+    if (need < 0) return -1;
     if (need > *cap) {
         long c = *cap ? *cap : 4096;
         signed char *p;
-        while (c < need) c *= 2;
+        while (c < need) {
+            if (c > LONG_MAX / 2) { c = need; break; }
+            c *= 2;
+        }
         p = realloc(*w, (size_t)c);
         if (!p) return -1;
         *w = p;
@@ -353,18 +369,25 @@ int anna_render_sentence(anna_voice *v, const anna_unitspec *specs, int n, int s
 
 int anna_render_sentence_ex(anna_voice *v, const anna_unitspec *specs0, int n, const anna_render_opts *opt, anna_pcm_cb cb, void *user)
 {
-    int sapi_rate = opt->sapi_rate;
-    anna_unitspec *specs = malloc(sizeof(anna_unitspec) * (size_t)(n + 1));
+    int sapi_rate, i, rc = 0, st;
+    anna_unitspec *specs = NULL;
     long long sent_pos = 0;
-    long *units = malloc(sizeof(long) * (size_t)(n + 1));
-    rrec *rec = malloc(sizeof(rrec) * (size_t)(n + 1));
-    long *cnt = malloc(sizeof(long) * (size_t)(n + 1));
+    long *units = NULL, *cnt = NULL, tot, nwih = 0, wcap = 0;
+    rrec *rec = NULL;
     pcmbuf s = {0}, o = {0};
-    int i, rc = 0, st;
-    long tot, nwih = 0, wcap = 0;
     signed char *wih = NULL;
-    if (!g_win_ready) make_window();
-    if (specs) { /* the caller's pitch offset (screen reader pitch setting) is added to every item */
+    float win[100], c10;
+    if (!v || !opt || (!specs0 && n > 0) || n < 0) return -1;
+    sapi_rate = opt->sapi_rate;
+    if ((size_t)n + 1 > SIZE_MAX / sizeof(anna_unitspec) || (size_t)n + 1 > SIZE_MAX / sizeof(long) ||
+        (size_t)n + 1 > SIZE_MAX / sizeof(rrec)) return -1;
+    specs = malloc(sizeof(anna_unitspec) * ((size_t)n + 1));
+    units = malloc(sizeof(long) * ((size_t)n + 1));
+    rec = malloc(sizeof(rrec) * ((size_t)n + 1));
+    cnt = malloc(sizeof(long) * ((size_t)n + 1));
+    make_window(win);
+    c10 = (float)pow(10.0, -1.1249999981373549);
+    if (specs && n > 0) { /* the caller's pitch offset (screen reader pitch setting) is added to every item */
         memcpy(specs, specs0, sizeof(anna_unitspec) * (size_t)n);
         if (opt->pitch_offset)
             for (i = 0; i < n; i++) specs[i].pitch += opt->pitch_offset;
@@ -376,12 +399,15 @@ int anna_render_sentence_ex(anna_voice *v, const anna_unitspec *specs0, int n, c
     for (i = 0; i < n; i++) { /* render records (end of FUN_081a7ed2) */
         memset(&rec[i], 0, sizeof rec[i]);
         if (units[i] < 0) {
-            long ms = specs[i].pause_ms < 0 ? -specs[i].pause_ms : specs[i].pause_ms;
+            long ms = specs[i].pause_ms < 0 ? -(long)specs[i].pause_ms : (long)specs[i].pause_ms;
             rec[i].pause = 1;
             rec[i].marker = is_marker(&specs[i]);
             rec[i].n = ANNA_RATE * (ms > 65535 ? 65535 : ms) / 1000;
         } else {
-            const anna_unit *u = &v->units[units[i]];
+            const anna_unit *u;
+            if (units[i] >= v->nunits) { rc = -1; goto done; }
+            u = &v->units[units[i]];
+            if (u->len < 0) { rc = -1; goto done; }
             rec[i].n = u->len;
             rec[i].start = u->start;
             rec[i].join = u->join;
@@ -436,13 +462,17 @@ int anna_render_sentence_ex(anna_voice *v, const anna_unitspec *specs0, int n, c
                 while (b + 1 <= i && rec[b].cn) len += rec[++b].n;
                 if (grow(&s, (size_t)len) || anna_decoder_read(v->dec, rec[a].start, len, s.d + s.n)) rc = -1;
                 else {
-                    fade(s.d + s.n, len, !rec[a].cp, !rec[b].cn);
+                    fade(s.d + s.n, len, !rec[a].cp, !rec[b].cn, win);
                     s.n += (size_t)len;
                 }
                 if (pmode && rc == 0) {
                     long nb = 0, z;
-                    for (z = a; z <= b; z++) nb += rec[z].wih_n;
-                    if (!v->wih || wgrow(&wih, &wcap, nwih + nb) || fseek((FILE *)v->wih, 16 + (long)rec[a].wih_off, SEEK_SET) ||
+                    for (z = a; z <= b; z++) {
+                        if (nb > LONG_MAX - rec[z].wih_n) { rc = -1; break; }
+                        nb += rec[z].wih_n;
+                    }
+                    if (rc) break;
+                    if (!v->wih || nb > LONG_MAX - nwih || wgrow(&wih, &wcap, nwih + nb) || fseek((FILE *)v->wih, 16 + (long)rec[a].wih_off, SEEK_SET) ||
                         fread(wih + nwih, 1, (size_t)nb, (FILE *)v->wih) != (size_t)nb)
                         rc = -1;
                     else nwih += nb;
@@ -469,6 +499,7 @@ int anna_render_sentence_ex(anna_voice *v, const anna_unitspec *specs0, int n, c
         if (is_marker(&specs[first])) r = 0;
         for (j = st; j <= i; j++) cnt[j] = rec[j].n;
         o.n = 0;
+        if (s.n > (size_t)INT_MAX - WB) { rc = -1; break; }
         if (s.n == 0) {
         } else if (pmode) {
             if (specs[first].pitch == 0 && r == 0) {
@@ -491,7 +522,7 @@ int anna_render_sentence_ex(anna_voice *v, const anna_unitspec *specs0, int n, c
             for (j = st; j <= i; j++) {
                 if (opt->item_cb) opt->item_cb(opt->user, j, sent_pos + (long long)at); /* event positions */
                 if (cnt[j] > 0 && (specs[j].volume != 100 || sv != 100) && at + (size_t)cnt[j] <= o.n) {
-                    float g = (float)((double)vol_gain((float)(specs[j].volume / 100.0)) * (double)vol_gain((float)(sv / 100.0)));
+                    float g = (float)((double)vol_gain((float)(specs[j].volume / 100.0), c10) * (double)vol_gain((float)(sv / 100.0), c10));
                     long q;
                     for (q = 0; q < cnt[j]; q++) o.d[at + q] = (int16_t)((double)o.d[at + q] * (double)g);
                 }

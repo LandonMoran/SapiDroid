@@ -7,19 +7,25 @@
 
 static unsigned char *slurp(const char *fn, size_t *len)
 {
-    FILE *f = fopen(fn, "rb");
+    FILE *f;
     unsigned char *d;
     long n;
+    if (!fn || !len) return NULL;
+    *len = 0;
+    f = fopen(fn, "rb");
     if (!f) return NULL;
-    fseek(f, 0, SEEK_END);
-    n = ftell(f);
-    fseek(f, 0, SEEK_SET);
+    if (fseek(f, 0, SEEK_END) != 0 || (n = ftell(f)) < 0 || fseek(f, 0, SEEK_SET) != 0) {
+        fclose(f);
+        return NULL;
+    }
     d = malloc((size_t)n + 1);
-    if (d && fread(d, 1, (size_t)n, f) != (size_t)n) {
+    if (!d || (n > 0 && fread(d, 1, (size_t)n, f) != (size_t)n)) {
         free(d);
-        d = NULL;
+        fclose(f);
+        return NULL;
     }
     fclose(f);
+    d[n] = 0;
     *len = (size_t)n;
     return d;
 }
@@ -37,12 +43,20 @@ static float rdf(const unsigned char *p)
 /* ---- UNT ---- */
 static int load_unt(anna_voice *v, const char *fn)
 {
-    size_t len, i;
+    size_t len, i, nu;
     unsigned char *d = slurp(fn, &len);
+    int64_t prev;
     if (!d || len < 0x514) goto fail;
-    v->nunits = rd32(d + 0x14);
-    if ((size_t)0x514 + (size_t)v->nunits * 20 > len) goto fail;
+    nu = (size_t)(uint32_t)rd32(d + 0x14);
+    if (nu == 0 || nu > 0x7fffffffU || nu > (len - 0x514) / 20) goto fail;
+    v->nunits = (long)nu;
     for (i = 0; i < 261; i++) v->type0[i] = rd32(d + 0x100 + 4 * i);
+    if (v->type0[0] < -1 || v->type0[0] > v->nunits) goto fail;
+    prev = 0;
+    for (i = 1; i <= 260; i++) {
+        if (v->type0[i] < prev || v->type0[i] > v->nunits) goto fail;
+        prev = v->type0[i];
+    }
     v->type0[261] = v->nunits;
     v->units = malloc(sizeof *v->units * (size_t)v->nunits);
     if (!v->units) goto fail;
@@ -50,12 +64,15 @@ static int load_unt(anna_voice *v, const char *fn)
         const unsigned char *r = d + 0x514 + 20 * i;
         uint32_t f = (uint32_t)rd32(r), l = (uint32_t)rd32(r + 4);
         static const int sh[9] = {0, 4, 7, 10, 16, 22, 25, 28, 30}, mk[9] = {15, 7, 7, 63, 63, 7, 7, 3, 3};
+        int32_t start = rd32(r + 8), ulen = (int32_t)((l >> 1) & 0xFFFFFF);
         int k;
+        if (start < 0 || (int64_t)start + (int64_t)ulen > 0x7fffffffLL) goto fail;
         for (k = 0; k < 9; k++) v->units[i].f[k] = (unsigned char)((f >> sh[k]) & (unsigned)mk[k]);
         v->units[i].join = (unsigned char)(l & 1);
-        v->units[i].len = (int32_t)((l >> 1) & 0xFFFFFF);
-        v->units[i].start = (int32_t)rd32(r + 8);
+        v->units[i].len = ulen;
+        v->units[i].start = start;
         v->units[i].wih_off = (uint32_t)rd32(r + 12);
+        if (v->units[i].wih_off > 0x7ffffff0U) goto fail;
         v->units[i].wih_n = (uint16_t)(r[16] | r[17] << 8);
     }
     free(d);
@@ -68,40 +85,62 @@ fail:
 /* ---- APL ---- */
 static int load_apl(anna_voice *v, const char *fn)
 {
-    size_t len;
+    size_t len, rem, off;
     unsigned char *d = slurp(fn, &len);
-    const unsigned char *p;
-    float *arr[10] = {0};
+    const unsigned char *p, *arr[10];
     int cnt[10], k, i, n1, n2, dims[9];
+    uint32_t skip;
     if (!d || len < 16) goto fail;
-    p = d + rd32(d + 8);
+    off = (size_t)(uint32_t)rd32(d + 8);
+    if (off > len || len - off < 10) goto fail;
+    p = d + off;
+    rem = len - off;
     n1 = rd32(p + 2);
     n2 = rd32(p + 6);
+    if (n1 <= 0 || n2 <= 0 || n1 > 256 || n2 > 256) goto fail;
     p += 10;
+    rem -= 10;
     for (k = 0; k < 10; k++) {
+        if (rem < 4) goto fail;
         cnt[k] = rd32(p);
         p += 4;
-        arr[k] = (float *)p; /* unaligned view, copied below */
-        p += 4 * cnt[k];
+        rem -= 4;
+        if (cnt[k] < 0 || (size_t)cnt[k] > rem / 4) goto fail;
+        arr[k] = p; /* unaligned view, copied below */
+        p += 4 * (size_t)cnt[k];
+        rem -= 4 * (size_t)cnt[k];
     }
     if (cnt[9] != 9) goto fail;
     dims[0] = 12, dims[1] = 4, dims[2] = 5, dims[3] = n1, dims[4] = n1, dims[5] = n2, dims[6] = n2, dims[7] = 4, dims[8] = 2;
     for (k = 0; k < 9; k++) {
-        float w = rdf((const unsigned char *)arr[9] + 4 * k);
+        float w = rdf(arr[9] + 4 * k);
+        int64_t need = (int64_t)dims[k] * dims[k];
         v->dim[k] = dims[k];
         v->tab[k] = NULL;
         if (!cnt[k]) continue;
-        if (cnt[k] != dims[k] * dims[k]) goto fail;
+        if (need <= 0 || need > 65536 || cnt[k] != need) goto fail;
         v->tab[k] = malloc(sizeof(float) * (size_t)cnt[k]);
         if (!v->tab[k]) goto fail;
-        for (i = 0; i < cnt[k]; i++) v->tab[k][i] = rdf((const unsigned char *)arr[k] + 4 * i) * w; /* scaled in place (float) */
+        for (i = 0; i < cnt[k]; i++) v->tab[k][i] = rdf(arr[k] + 4 * i) * w; /* scaled in place (float) */
     }
+    if (rem < 8) goto fail;
     v->tw = rdf(p);
     p += 4;
     if (rd32(p) != 24) goto fail;
-    for (i = 0; i < 24; i++) v->jt[i] = rdf(p + 4 + 4 * i);
-    p += 4 + 96;
-    p += 4 + 4 * rd32(p);
+    p += 4;
+    rem -= 8;
+    if (rem < 96) goto fail;
+    for (i = 0; i < 24; i++) v->jt[i] = rdf(p + 4 * i);
+    p += 96;
+    rem -= 96;
+    if (rem < 4) goto fail;
+    skip = (uint32_t)rd32(p);
+    p += 4;
+    rem -= 4;
+    if ((size_t)skip > rem / 4) goto fail;
+    p += 4 * (size_t)skip;
+    rem -= 4 * (size_t)skip;
+    if (rem < 4) goto fail;
     v->jw = rdf(p);
     free(d);
     return 0;
@@ -116,6 +155,7 @@ typedef struct {
     size_t p, len;
     anna_voice *v;
     int bad;
+    int depth;
 } crt_reader;
 
 static int32_t crt_i(crt_reader *r)
@@ -132,9 +172,12 @@ static int32_t crt_i(crt_reader *r)
 
 static int crt_push(anna_voice *v)
 {
+    if (v->nnodes < 0 || v->nnodes >= 1000000) return -1;
     if (v->nnodes == v->capnodes) {
         int c = v->capnodes ? v->capnodes * 2 : 4096;
-        anna_node *n = realloc(v->nodes, sizeof *n * (size_t)c);
+        anna_node *n;
+        if (c <= 0 || c > 1000000) c = 1000000;
+        n = realloc(v->nodes, sizeof *n * (size_t)c);
         if (!n) return -1;
         v->nodes = n;
         v->capnodes = c;
@@ -145,12 +188,16 @@ static int crt_push(anna_voice *v)
 static int crt_node(crt_reader *r)
 {
     anna_voice *v = r->v;
-    int id = crt_push(v), kind;
-    if (id < 0) return -1;
+    int id, kind;
+    if (r->bad) return -1;
+    if (r->depth > 1024) { r->bad = 1; return -1; }
+    id = crt_push(v);
+    if (id < 0) { r->bad = 1; return -1; }
     kind = crt_i(r);
+    if (r->bad) return -1;
     if (kind == 1) {
         int ne = crt_i(r), root = crt_i(r), y, n;
-        if (ne < 0 || r->p + 12 * (size_t)ne > r->len) {
+        if (r->bad || ne < 0 || (size_t)ne > (r->len - r->p) / 12) {
             r->bad = 1;
             return -1;
         }
@@ -159,22 +206,28 @@ static int crt_node(crt_reader *r)
         v->nodes[id].root = root;
         v->nodes[id].expr = r->d + r->p;
         r->p += 12 * (size_t)ne;
+        r->depth++;
         y = crt_node(r);
         n = crt_node(r);
+        r->depth--;
+        if (y < 0 || n < 0 || r->bad) { r->bad = 1; return -1; }
         v->nodes[id].yes = y;
         v->nodes[id].no = n;
     } else {
-        int lo, hi, nb, nw;
+        int lo, hi, nb; int nw;
         crt_i(r); /* bitset kind 0 */
         lo = crt_i(r);
         hi = crt_i(r);
         crt_i(r); /* 1 */
         nb = crt_i(r);
         crt_i(r); /* popcount */
-        nw = (nb + 31) / 32;
-        if (nb != hi - lo + 1 || r->p + 4 * (size_t)nw > r->len) {
-            r->bad = 1;
-            return -1;
+        if (r->bad) return -1;
+        {
+            int64_t span = (int64_t)hi - (int64_t)lo + 1, nw64;
+            if (nb < 0 || span != (int64_t)nb) { r->bad = 1; return -1; }
+            nw64 = ((int64_t)nb + 31) / 32;
+            if (nw64 > (int64_t)((r->len - r->p) / 4)) { r->bad = 1; return -1; }
+            nw = (int)nw64;
         }
         v->nodes[id].leaf = 1;
         v->nodes[id].lo = lo;
@@ -187,37 +240,54 @@ static int crt_node(crt_reader *r)
 
 static int load_crt(anna_voice *v, const char *fn)
 {
-    size_t len;
+    size_t len, qoff, tree_off, node_off;
     unsigned char *d = slurp(fn, &len);
     crt_reader r;
     int nq, k, ntree;
-    if (!d || len < 32) return -1;
+    if (!d) return -1;
+    if (len < 32) { free(d); return -1; }
     v->crt = d;
-    r.d = d, r.len = len, r.v = v, r.bad = 0;
-    r.p = (size_t)rd32(d + 4);
+    r.d = d, r.len = len, r.v = v, r.bad = 0, r.depth = 0;
+    qoff = (size_t)(uint32_t)rd32(d + 4);
+    if (qoff > len) goto bad;
+    r.p = qoff;
     nq = crt_i(&r);
-    if (nq <= 0 || nq > 4096) return -1;
+    if (r.bad || nq <= 0 || nq > 4096) goto bad;
     v->nq = nq;
     v->qs = calloc((size_t)nq, sizeof *v->qs);
-    if (!v->qs) return -1;
+    if (!v->qs) goto bad;
     for (k = 0; k < nq; k++) {
-        int n = crt_i(&r), i;
+        int n, i;
+        if (r.bad) goto bad;
+        n = crt_i(&r);
         crt_i(&r); /* id */
         v->qs[k].feat = crt_i(&r);
+        if (r.bad || n < 0) goto bad;
+        if (n > 2 && (int64_t)(n - 2) > (int64_t)((r.len - r.p) / 4)) goto bad;
         for (i = 0; i < n - 2; i++) {
             int val = crt_i(&r);
+            if (r.bad) goto bad;
             if (val >= 0 && val < 64) v->qs[k].mask |= (uint64_t)1 << val;
         }
     }
     ntree = rd32(d + 16);
+    tree_off = (size_t)(uint32_t)rd32(d + 12);
+    node_off = (size_t)(uint32_t)rd32(d + 24);
+    if (ntree < 0 || tree_off > len || node_off > len) goto bad;
+    if (ntree > 0 && (size_t)ntree > (len - tree_off) / 12) goto bad;
     for (k = 0; k < 262; k++) v->tree[k] = -1;
     for (k = 0; k < ntree && !r.bad; k++) {
-        const unsigned char *e = d + rd32(d + 12) + 12 * k;
+        const unsigned char *e = d + tree_off + 12 * (size_t)k;
         int ty = rd16s(e);
-        r.p = (size_t)rd32(d + 24) + (size_t)rd32(e + 4);
+        size_t rel = (size_t)(uint32_t)rd32(e + 4);
+        if (rel > len - node_off) { r.bad = 1; break; }
+        r.p = node_off + rel;
         if (ty > 0 && ty < 262) v->tree[ty] = crt_node(&r);
     }
     return r.bad ? -1 : 0;
+bad:
+    r.bad = 1;
+    return -1;
 }
 
 anna_voice *anna_voice_load(const char *base, anna_decoder *dec, char *err, size_t errlen)
@@ -267,10 +337,14 @@ void anna_voice_free(anna_voice *v)
 /* the pitch changer's 5000-point Hann window, a table of doubles in MSTTSEngine.dll (file offset 0xd88) */
 int anna_voice_load_pitch_table(anna_voice *v, const char *path, long offset)
 {
-    FILE *f = fopen(path, "rb");
+    FILE *f;
     unsigned char b[8];
     int i;
+    if (!v || !path || offset < 0) return -1;
+    f = fopen(path, "rb");
     if (!f) return -1;
+    free(v->hann);
+    v->hann = NULL;
     v->hann = malloc(sizeof(double) * 5000);
     if (!v->hann || fseek(f, offset, SEEK_SET)) goto fail;
     for (i = 0; i < 5000; i++) {
@@ -326,16 +400,28 @@ static int expr(const anna_voice *v, const unsigned char *ex, int nexpr, int i, 
 }
 
 /* walk the unit type's tree; append candidate unit indexes (ascending) to out */
-static int candidates(const anna_voice *v, int type, const int *f, long *out)
+static int candidates(const anna_voice *v, int type, const int *f, long *out, long cap)
 {
-    int n = type > 0 && type < 262 ? v->tree[type] : -1, cnt = 0, i;
-    if (n < 0) return 0;
+    int n, cnt = 0, i;
+    long start, end;
+    if (!v || !out || cap <= 0 || type <= 0 || type > 260 || !v->nodes || !v->units) return 0;
+    n = v->tree[type];
+    start = v->type0[type];
+    end = v->type0[type + 1];
+    if (n < 0 || n >= v->nnodes || start < 0 || end > v->nunits || start > end) return 0;
     while (!v->nodes[n].leaf) {
         const anna_node *q = &v->nodes[n];
         n = expr(v, q->expr, q->nexpr, q->root, f, 0) ? q->yes : q->no;
+        if (n < 0 || n >= v->nnodes) return 0;
     }
-    for (i = 0; i < v->nodes[n].nbits; i++)
-        if (v->nodes[n].bits[i >> 3] >> (i & 7) & 1) out[cnt++] = v->type0[type] + v->nodes[n].lo + i;
+    if (v->nodes[n].nbits <= 0) return 0;
+    for (i = 0; i < v->nodes[n].nbits; i++) {
+        long long idx;
+        if (!(v->nodes[n].bits[i >> 3] >> (i & 7) & 1)) continue;
+        idx = (long long)start + (long long)v->nodes[n].lo + (long long)i;
+        if (idx < 0 || idx < start || idx >= end || idx >= v->nunits) continue;
+        if (cnt < cap) out[cnt++] = (long)idx;
+    }
     return cnt;
 }
 
@@ -349,14 +435,19 @@ typedef struct {
 
 int anna_select(const anna_voice *v, const anna_unitspec *specs, int n, long *units)
 {
-    lattice_pos *lat = calloc((size_t)n + 1, sizeof *lat);
+    lattice_pos *lat;
     long *tmp = NULL, *tmp2 = NULL;
     int npos = 0, i, rc = 0, prev = -1;
     size_t maxc = 0;
-    for (i = 0; i < 262; i++) { /* largest possible leaf, for scratch buffers */
-        long c = v->type0[i + 1 < 262 ? i + 1 : 261] - v->type0[i];
+    if (!v || !specs || !units || n < 0 || !v->units) return -1;
+    if (n == 0) return 0;
+    if ((size_t)n + 1 > SIZE_MAX / sizeof *lat) return -1;
+    lat = calloc((size_t)n + 1, sizeof *lat);
+    for (i = 1; i <= 260; i++) { /* largest possible leaf, for scratch buffers */
+        long c = v->type0[i + 1] - v->type0[i];
         if (c > (long)maxc) maxc = (size_t)c;
     }
+    if (maxc > SIZE_MAX / sizeof *tmp - 1) { free(lat); return -1; }
     tmp = malloc(sizeof *tmp * (maxc + 1));
     tmp2 = malloc(sizeof *tmp2 * (maxc + 1));
     if (!lat || !tmp || !tmp2) {
@@ -374,9 +465,9 @@ int anna_select(const anna_voice *v, const anna_unitspec *specs, int n, long *un
             int g[9], na, nb, a = 0, b = 0;
             memcpy(g, s->f, sizeof g);
             g[2] = 0;
-            na = candidates(v, s->type, g, tmp);
+            na = candidates(v, s->type, g, tmp, (long)maxc);
             g[2] = 1;
-            nb = candidates(v, s->type, g, tmp2);
+            nb = candidates(v, s->type, g, tmp2, (long)maxc);
             L->cand = malloc(sizeof(long) * (size_t)(na + nb + 1));
             if (!L->cand) {
                 rc = -1;
@@ -390,7 +481,7 @@ int anna_select(const anna_voice *v, const anna_unitspec *specs, int n, long *un
                 L->cand[c++] = x;
             }
         } else {
-            c = candidates(v, s->type, s->f, tmp);
+            c = candidates(v, s->type, s->f, tmp, (long)maxc);
             L->cand = malloc(sizeof(long) * (size_t)(c + 1));
             if (!L->cand) {
                 rc = -1;
@@ -407,7 +498,9 @@ int anna_select(const anna_voice *v, const anna_unitspec *specs, int n, long *un
             goto done;
         }
         for (j = 0; j < c; j++) { /* target cost (FUN_081a997e) */
-            const anna_unit *u = &v->units[L->cand[j]];
+            const anna_unit *u;
+            if (L->cand[j] < 0 || L->cand[j] >= v->nunits) { rc = -1; goto done; }
+            u = &v->units[L->cand[j]];
             double t = 0.0;
             for (k = 0; k < 9; k++)
                 if (v->tab[k] && s->f[k] >= 0 && s->f[k] < v->dim[k]) t += (double)v->tab[k][s->f[k] * v->dim[k] + u->f[k]];

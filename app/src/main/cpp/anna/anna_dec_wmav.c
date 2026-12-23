@@ -34,11 +34,15 @@
 static int anna_have_avx2(void)
 {
     static int have = -1;
-    if (have < 0) {
+    int h = __atomic_load_n(&have, __ATOMIC_ACQUIRE);
+    if (h < 0) {
+        int v;
         __builtin_cpu_init();
-        have = __builtin_cpu_supports("avx2") ? 1 : 0;
+        v = __builtin_cpu_supports("avx2") ? 1 : 0;
+        __atomic_store_n(&have, v, __ATOMIC_RELEASE);
+        h = v;
     }
-    return have;
+    return h;
 }
 #endif
 
@@ -369,7 +373,6 @@ static ANNA_AVX2_TARGET void wv_cosf_pair_avx2(const float *lsp, float *c1, floa
 
 static ANNA_AVX2_TARGET void wv_powf_bins_avx2(float *L, int n, float mn, float range, float scale, float y, float *sum_out)
 {
-    const __m256d one = _mm256_set1_pd(1.0);
     const __m256d rcp0 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_rcp[0]));
     const __m256d c10_0 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_c10[0]));
     const __m256d c10_1 = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)lm_powf_c10[1]));
@@ -382,7 +385,6 @@ static ANNA_AVX2_TARGET void wv_powf_bins_avx2(float *L, int n, float mn, float 
     const __m256d shift = _mm256_castsi256_pd(_mm256_set1_epi64x((long long)LM_POWF_SHIFT));
     const __m256i expbits = _mm256_set1_epi64x(0x3ff0000000000000ll);
     const __m256i manmask = _mm256_set1_epi64x(0x000fffffffffffffLL);
-    const __m256i low32 = _mm256_set1_epi64x(0xffffffffLL);
     const double y2s = (double)y * u2d(LM_POWF_YSCALE);
     const __m256d y2 = _mm256_set1_pd(y2s);
     const __m128 vmn = _mm_set1_ps(mn), vrange = _mm_set1_ps(range);
@@ -924,8 +926,11 @@ static void codec_init(wv_dec *d, const uint8_t *fmt)
     for (i = 0; i < 25; i++) d->vbm[i] = -1;
     for (n = 0; n < 17; n++) {
         int v = (int)getbits(ext + 22, (uint32_t)n * 3, 3);
-        if (v < 7) d->vbm[v * 3 + cnt[v]++] = (int16_t)n;
-        else d->vbm[21 + cnt[7]++] = (int16_t)n;
+        if (v < 7) {
+            if (cnt[v] < 3) d->vbm[v * 3 + cnt[v]++] = (int16_t)n;
+        } else {
+            if (cnt[7] < 4) d->vbm[21 + cnt[7]++] = (int16_t)n;
+        }
     }
     d->pf_on = (flags & 1) != 0 && (flags & 2) != 0;
     d->pf_mode = 5;
@@ -1799,16 +1804,22 @@ static int decode_superframe(wv_dec *d)
 /* one 450-byte packet (already descrambled); returns the number of samples written to pcm (at most cap), -1 on error */
 static int decode_packet(wv_dec *d, const uint8_t *p, int len, int16_t *pcm, int cap)
 {
-    uint32_t pos = 0, nb = (uint32_t)len * 8;
+    uint32_t pos = 0, nb;
     int seq, res, nsf = 0, spill, v, total = 0;
+    if (!d || !p || len <= 0 || len > (1 << 28) || !pcm || cap < 0) return -1;
+    nb = (uint32_t)len * 8;
+    if (nb < 5) return -1;
     seq = (int)getbits(p, 0, 4);
     res = (int)getbits(p, 4, 1);
     pos = 5;
     do {
+        if (pos + 6 > nb) return -1;
         v = (int)getbits(p, pos, 6);
         pos += 6;
         nsf += v;
+        if (nsf > 0xffff) return -1;
     } while (v == 63);
+    if (pos + 12 > nb) return -1;
     spill = (int)getbits(p, pos, 12);
     pos += 12;
     d->lsp_res = res;
@@ -1820,6 +1831,7 @@ static int decode_packet(wv_dec *d, const uint8_t *p, int len, int16_t *pcm, int
         d->sfb_bits = 0;
     } else {
         d->sf_left += nsf;
+        if (d->sf_left > 0xffff) d->sf_left = 0xffff;
         if (spill == 0) d->inprog = 0;
     }
     d->fresh = 0;
@@ -1834,6 +1846,7 @@ static int decode_packet(wv_dec *d, const uint8_t *p, int len, int16_t *pcm, int
             d->inprog = 1;
         }
         have = d->sfb_bits;
+        if (have < 0 || have > WV_SFBUF * 8) return -1;
         take = (int)(nb - pos);
         if (take > WV_SFBUF * 8 - have) take = WV_SFBUF * 8 - have;
         for (i = 0; i < take; i++) {
@@ -1852,6 +1865,7 @@ static int decode_packet(wv_dec *d, const uint8_t *p, int len, int16_t *pcm, int
             pos = nb;
             break;
         }
+        if (sz < have || (uint32_t)sz > nb - pos + (uint32_t)have) return -1;
         pos += (uint32_t)(sz - have);
         d->sfb_bits = sz;
         n = decode_superframe(d);
@@ -1899,7 +1913,7 @@ static int selftest(void)
 typedef struct {
     long long key;      /* read start sample (fixes block, offset and retry path) */
     int valid;
-    int next_block;     /* first block not yet decoded into pcm */
+    long next_block;    /* first block not yet decoded into pcm */
     size_t len;         /* decoded samples in pcm */
     int16_t *pcm;
     size_t cap;
@@ -1922,19 +1936,21 @@ struct anna_decoder {
 
 anna_decoder *anna_decoder_open(const char *csd_path, const char *idx_path, const unsigned char key[129], char *err, size_t errlen)
 {
-    anna_decoder *d = calloc(1, sizeof *d);
+    anna_decoder *d;
     FILE *f = NULL;
     unsigned char hdr[72];
     long i, sz;
+    if (!csd_path || !idx_path || !key) return NULL;
+    d = calloc(1, sizeof *d);
     if (!d) return NULL;
     if (!selftest()) {
-        snprintf(err, errlen, "anna_dec_wmav.c was compiled with FMA contraction or excess precision");
+        if (err && errlen) snprintf(err, errlen, "anna_dec_wmav.c was compiled with FMA contraction or excess precision");
         goto fail;
     }
     memcpy(d->key, key, 129);
     f = fopen(idx_path, "rb");
     if (!f || fread(hdr, 1, 72, f) != 72) {
-        snprintf(err, errlen, "cannot read %s", idx_path);
+        if (err && errlen) snprintf(err, errlen, "cannot read %s", idx_path);
         goto fail;
     }
     memcpy(d->fmt, hdr + 8, 64);
@@ -1943,22 +1959,39 @@ anna_decoder *anna_decoder_open(const char *csd_path, const char *idx_path, cons
     if ((d->fmt[0] | d->fmt[1] << 8) != 0x000a || (d->fmt[2] | d->fmt[3] << 8) != 1 || (d->fmt[4] | d->fmt[5] << 8) != 16000 ||
         (d->fmt[12] | d->fmt[13] << 8) != 450 || (d->fmt[16] | d->fmt[17] << 8) < 30 ||
         (d->fmt[36] | d->fmt[37] << 8 | (unsigned long)d->fmt[38] << 16 | (unsigned long)d->fmt[39] << 24) != 0x1a99a7ul) {
-        snprintf(err, errlen, "unsupported voice format");
+        if (err && errlen) snprintf(err, errlen, "unsupported voice format");
         goto fail;
     }
     d->block = 450;
-    fseek(f, 0, SEEK_END);
-    sz = ftell(f);
+    if (fseek(f, 0, SEEK_END) != 0 || (sz = ftell(f)) < 72 || (sz - 72) % 2 != 0 || fseek(f, 72, SEEK_SET) != 0) {
+        if (err && errlen) snprintf(err, errlen, "invalid IDX file %s", idx_path);
+        goto fail;
+    }
     d->nblk = (sz - 72) / 2;
-    fseek(f, 72, SEEK_SET);
-    d->pos = malloc(sizeof *d->pos * (size_t)(d->nblk + 1));
-    if (!d->pos) goto fail;
+    if ((size_t)d->nblk > SIZE_MAX / sizeof *d->pos - 1) {
+        if (err && errlen) snprintf(err, errlen, "IDX file too large");
+        goto fail;
+    }
+    d->pos = malloc(sizeof *d->pos * ((size_t)d->nblk + 1));
+    if (!d->pos) {
+        if (err && errlen) snprintf(err, errlen, "out of memory");
+        goto fail;
+    }
     d->pos[0] = 0;
     if (d->nblk > 0) {
         size_t nraw = (size_t)d->nblk * 2;
-        unsigned char *raw = (unsigned char *)malloc(nraw);
-        if (!raw) goto fail;
-        if (fread(raw, 1, nraw, f) != nraw) { free(raw); goto fail; }
+        unsigned char *raw;
+        if (nraw / 2 != (size_t)d->nblk) goto fail;
+        raw = (unsigned char *)malloc(nraw);
+        if (!raw) {
+            if (err && errlen) snprintf(err, errlen, "out of memory");
+            goto fail;
+        }
+        if (fread(raw, 1, nraw, f) != nraw) {
+            free(raw);
+            if (err && errlen) snprintf(err, errlen, "cannot read %s", idx_path);
+            goto fail;
+        }
         for (i = 0; i < d->nblk; i++) {
             unsigned c0 = raw[2 * i], c1 = raw[2 * i + 1];
             d->pos[i + 1] = d->pos[i] + (long long)((c0 | c1 << 8) / 2);
@@ -1969,11 +2002,14 @@ anna_decoder *anna_decoder_open(const char *csd_path, const char *idx_path, cons
     f = NULL;
     d->csd = fopen(csd_path, "rb");
     if (!d->csd) {
-        snprintf(err, errlen, "cannot open %s", csd_path);
+        if (err && errlen) snprintf(err, errlen, "cannot open %s", csd_path);
         goto fail;
     }
     d->in = malloc((size_t)d->block);
-    if (!d->in) goto fail;
+    if (!d->in) {
+        if (err && errlen) snprintf(err, errlen, "out of memory");
+        goto fail;
+    }
     return d;
 fail:
     if (f) fclose(f);
@@ -1986,34 +2022,48 @@ static long decode_block(anna_decoder *d, long k, int keep, size_t *have)
 {
     int16_t pcm[WV_SFRAME * 64];
     int j, n;
-    if (fseek(d->csd, k * d->block, SEEK_SET) != 0) return -1; /* the CSD is ~30 MB */
+    long off;
+    if (!d || !d->csd || !d->in || k < 0 || k >= d->nblk || k > LONG_MAX / d->block) return -1;
+    off = k * d->block;
+    if (fseek(d->csd, off, SEEK_SET) != 0) return -1; /* the CSD is ~30 MB */
     if (fread(d->in, 1, (size_t)d->block, d->csd) != (size_t)d->block) return -1;
     for (j = 0; j < d->block; j++) d->in[j] ^= d->key[j % 129];
     n = decode_packet(&d->dec, d->in, d->block, pcm, (int)(sizeof pcm / sizeof pcm[0]));
     if (n < 0) return -1;
     if (keep) {
-        size_t m = (size_t)n;
-        if (*have + m > d->scap) {
+        size_t m = (size_t)n, need;
+        if (!have || m > SIZE_MAX - *have || *have + m > SIZE_MAX / sizeof(int16_t)) return -1;
+        need = *have + m;
+        if (need > d->scap) {
             size_t c = d->scap ? d->scap : 1 << 16;
             int16_t *p;
-            while (c < *have + m) c *= 2;
+            while (c < need) {
+                if (c > SIZE_MAX / 2) { c = need; break; }
+                c *= 2;
+            }
+            if (c > SIZE_MAX / sizeof *p) return -1;
             p = realloc(d->scratch, c * sizeof *p);
             if (!p) return -1;
             d->scratch = p;
             d->scap = c;
         }
         memcpy(d->scratch + *have, pcm, m * 2);
-        *have += m;
+        *have = need;
     }
     return n;
 }
 
 static int cache_reserve(anna_block_cache *e, size_t need)
 {
+    if (need > SIZE_MAX / sizeof(int16_t)) return -1;
     if (need > e->cap) {
         size_t c = e->cap ? e->cap : 4096;
         int16_t *p;
-        while (c < need) c *= 2;
+        while (c < need) {
+            if (c > SIZE_MAX / 2) { c = need; break; }
+            c *= 2;
+        }
+        if (c > SIZE_MAX / sizeof *p) return -1;
         p = realloc(e->pcm, c * sizeof *p);
         if (!p) return -1;
         e->pcm = p;
@@ -2031,6 +2081,10 @@ int anna_decoder_read(anna_decoder *d, long start, long n, int16_t *out)
     anna_block_cache *ce;
     if (!d || start < 0 || n < 0 || (n > 0 && (!out || start > LONG_MAX - n))) return -1;
     if (n == 0) return 0;
+    if (d->nblk <= 0 || !d->pos) {
+        for (i = 0; i < n; i++) out[i] = 0;
+        return 0;
+    }
     hi = d->nblk;
     while (hi - lo > 1) { /* last block with pos <= start */
         long m = (lo + hi) / 2;

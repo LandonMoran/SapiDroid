@@ -5,6 +5,17 @@
 #define ANNA_LEX_H
 
 #include <stddef.h>
+/* Per-thread scratch for the reconstructed frontend tables (the engine keeps them in thread-local state). */
+#if !defined(ANNA_TLS)
+#if defined(_MSC_VER)
+#define ANNA_TLS __declspec(thread)
+#elif defined(__GNUC__) || defined(__clang__)
+#define ANNA_TLS __thread
+#else
+#define ANNA_TLS
+#endif
+#endif
+
 #include <stdint.h>
 
 #include "anna_front.h"

@@ -104,7 +104,7 @@ static void spell(const uint16_t *w, char *out, int cap)
 
 int anna_lts_word(const anna_lts *lts, const uint16_t *word, uint16_t *ph, int max)
 {
-    static char buf[0x2000];
+    static ANNA_TLS char buf[0x2000];
     int i, prev = ' ', toks = 0, n;
     uint16_t ids[ANNA_PRON_MAX];
     if (must_spell(word)) spell(word, buf, 0xf00);
@@ -133,7 +133,7 @@ int anna_lts_word(const anna_lts *lts, const uint16_t *word, uint16_t *ph, int m
 static int vendor(const anna_lexicon *lex, const uint16_t *w, int len, llist *out)
 {
     uint16_t buf[ANNA_WORD_MAX + 1];
-    static anna_pron pr[MAXE];
+    static ANNA_TLS anna_pron pr[MAXE];
     int i, c;
     out->n = 0;
     if (len <= 0) return 0;
@@ -154,9 +154,9 @@ static int vendor(const anna_lexicon *lex, const uint16_t *w, int len, llist *ou
 /* ------------------------------------------------------------------------------------------------ */
 /* morphology 0x0D5EDDA2                                                                            */
 
-static uint16_t rec_ph[31][10];
-static int rec_nph[31];
-static int rec_ready;
+static ANNA_TLS uint16_t rec_ph[31][10];
+static ANNA_TLS int rec_nph[31];
+static ANNA_TLS int rec_ready;
 
 static void init_records(void)
 {
@@ -270,7 +270,7 @@ static void fallback(const int *stack, int ns, llist *l)
 /* 0x0D5ED24B: combine each stem pronunciation with the records (innermost first) */
 static void combine(const int *stack, int ns, llist *l)
 {
-    static llist out;
+    static ANNA_TLS llist out;
     uint32_t seen[5];
     int nseen = 0, i, s;
     out.n = 0;
@@ -360,9 +360,12 @@ static int morph(const anna_lexicon *lex, const anna_lts *lts, const uint16_t *w
     W[n] = 0;
     cut = n;
     for (;;) {
-        int sl = cut, k = match_suffix(W, cut, &sl);
+        int sl, k;
         const morph_record *rec;
         uint16_t last;
+        if (cut <= 0 || cut >= ANNA_WORD_MAX) break;
+        sl = cut;
+        k = match_suffix(W, cut, &sl);
         if (k == -1) {
             if (ns && lts_list(lts, word, cut, l)) {
                 lts_used = found = 1;
@@ -370,6 +373,7 @@ static int morph(const anna_lexicon *lex, const anna_lts *lts, const uint16_t *w
             }
             break;
         }
+        if (sl <= 0 || sl >= ANNA_WORD_MAX) break;
         if (ns == 64) break;
         memmove(stack + 1, stack, sizeof(int) * (size_t)ns);
         stack[0] = k;
@@ -430,6 +434,7 @@ static int morph(const anna_lexicon *lex, const anna_lts *lts, const uint16_t *w
                 break;
             }
             cut = sl + 2;
+            if (cut >= ANNA_WORD_MAX) break;
             continue;
         } else if (k == 0x1C) { /* -ily: -y */
             uint16_t save = W[sl];
@@ -452,6 +457,7 @@ static int morph(const anna_lexicon *lex, const anna_lts *lts, const uint16_t *w
                 break;
             }
             cut = sl + 2;
+            if (cut >= ANNA_WORD_MAX) break;
             continue;
         }
         last = W[sl - 1];
@@ -540,7 +546,7 @@ static int has_pos(const llist *l, uint32_t pos)
 
 int anna_lookup_word(const anna_lexicon *lex, const anna_lts *lts, anna_entry *e)
 {
-    static llist l;
+    static ANNA_TLS llist l;
     int i, n = (int)wl(e->text);
     uint16_t stem[ANNA_WORD_MAX];
     stem[0] = 0;

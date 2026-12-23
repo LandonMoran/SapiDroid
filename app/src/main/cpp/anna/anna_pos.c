@@ -47,9 +47,9 @@ typedef struct {
     int n[3];
 } ids3;
 
-static ids3 ambig_ids[72], abbr_ids[178], post_ids[43];
-static uint16_t of_a[16], of_an[16];
-static int n_of_a, n_of_an, ids_ready;
+static ANNA_TLS ids3 ambig_ids[72], abbr_ids[178], post_ids[43];
+static ANNA_TLS uint16_t of_a[16], of_an[16];
+static ANNA_TLS int n_of_a, n_of_an, ids_ready;
 
 static void conv(const lex_entry *t, ids3 *d)
 {

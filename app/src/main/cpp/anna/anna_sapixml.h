@@ -18,6 +18,8 @@
  *   - hex character references "&#x41;" become U+200B, 'A', U+200B..., ';' (sapi.dll's own result); decimal
  *     references are left alone. */
 
+#include <limits.h>
+
 typedef struct xmem {
     struct xmem *next;
     wc data[1];
@@ -128,11 +130,29 @@ static const wc *x_attr(const wc *t, const wc *end, const char *name, int *len)
 static long x_long(const wc *v, int n)
 {
     long x = 0;
-    int i = 0, neg = 0;
+    int i = 0, neg = 0, over = 0;
     while (i < n && x_isws(v[i])) i++;
     if (i < n && (v[i] == '-' || v[i] == '+')) neg = v[i++] == '-';
-    while (i < n && v[i] >= '0' && v[i] <= '9') x = x * 10 + (v[i++] - '0');
-    return neg ? -x : x;
+    while (i < n && v[i] >= '0' && v[i] <= '9') {
+        int d = (int)(v[i++] - '0');
+        if (!over) {
+            if (x > (LONG_MAX - d) / 10) { x = LONG_MAX; over = 1; }
+            else x = x * 10 + d;
+        }
+    }
+    return neg ? (over ? LONG_MIN : -x) : x;
+}
+
+static int x_int(const wc *v, int n)
+{
+    long x = x_long(v, n);
+    return x < INT_MIN ? INT_MIN : x > INT_MAX ? INT_MAX : (int)x;
+}
+
+static int x_add_int(int base, const wc *v, int n)
+{
+    long long s = (long long)base + (long long)x_long(v, n);
+    return s < INT_MIN ? INT_MIN : s > INT_MAX ? INT_MAX : (int)s;
 }
 
 static int x_name_is(const wc *s, int n, const char *name)
@@ -226,7 +246,7 @@ static int sapi_xml_parse(anna_norm *nm)
                 x_name_is(nm0, nn, "sapi")) {
                 if (x_name_is(nm0, nn, "voice") || x_name_is(nm0, nn, "lang")) nm->group_next = 1;
                 if (close) {
-                    if (sp > 0) cur = stack[--sp];
+                    if (sp > 0) { sp--; if (sp < 64) cur = stack[sp]; }
                 } else {
                     const wc *v;
                     int vl;
@@ -235,13 +255,13 @@ static int sapi_xml_parse(anna_norm *nm)
                         long x = x_long(v, vl);
                         nst.vol = x < 0 ? 0 : x > 100 ? 100 : (int)x;
                     } else if (x_name_is(nm0, nn, "rate")) {
-                        if ((v = x_attr(b + ns, b + te, "absspeed", &vl)) != NULL) nst.rate = (int)x_long(v, vl);
-                        else if ((v = x_attr(b + ns, b + te, "speed", &vl)) != NULL) nst.rate += (int)x_long(v, vl);
+                        if ((v = x_attr(b + ns, b + te, "absspeed", &vl)) != NULL) nst.rate = x_int(v, vl);
+                        else if ((v = x_attr(b + ns, b + te, "speed", &vl)) != NULL) nst.rate = x_add_int(nst.rate, v, vl);
                     } else if (x_name_is(nm0, nn, "pitch")) {
-                        if ((v = x_attr(b + ns, b + te, "absmiddle", &vl)) != NULL) nst.pitch = (int)x_long(v, vl);
-                        else if ((v = x_attr(b + ns, b + te, "middle", &vl)) != NULL) nst.pitch += (int)x_long(v, vl);
-                        if ((v = x_attr(b + ns, b + te, "absrange", &vl)) != NULL) nst.range = (int)x_long(v, vl);
-                        else if ((v = x_attr(b + ns, b + te, "range", &vl)) != NULL) nst.range += (int)x_long(v, vl);
+                        if ((v = x_attr(b + ns, b + te, "absmiddle", &vl)) != NULL) nst.pitch = x_int(v, vl);
+                        else if ((v = x_attr(b + ns, b + te, "middle", &vl)) != NULL) nst.pitch = x_add_int(nst.pitch, v, vl);
+                        if ((v = x_attr(b + ns, b + te, "absrange", &vl)) != NULL) nst.range = x_int(v, vl);
+                        else if ((v = x_attr(b + ns, b + te, "range", &vl)) != NULL) nst.range = x_add_int(nst.range, v, vl);
                     } else if (x_name_is(nm0, nn, "emph")) {
                         nst.emph = 1;
                     } else if (x_name_is(nm0, nn, "spell")) {
@@ -262,8 +282,9 @@ static int sapi_xml_parse(anna_norm *nm)
                         for (k = 0; k < sizeof PS / sizeof *PS; k++)
                             if (x_name_is(v, vl, PS[k].n)) nst.pos = PS[k].pos;
                     }
-                    if (!selfclose && sp < 64) stack[sp++] = cur;
-                    cur = nst;
+                    if (selfclose) cur = nst;
+                    else if (sp < 64) { stack[sp++] = cur; cur = nst; }
+                    else sp++;
                 }
             } else if (x_name_is(nm0, nn, "silence")) {
                 if (!close) {
@@ -272,7 +293,7 @@ static int sapi_xml_parse(anna_norm *nm)
                     anna_vstate st = cur;
                     long x = (v = x_attr(b + ns, b + te, "msec", &vl)) != NULL ? x_long(v, vl) : 0;
                     st.action = 1;
-                    st.sil = x < 0 ? 0 : (int)x;
+                    st.sil = x < 0 ? 0 : x > INT_MAX ? INT_MAX : (int)x;
                     if (add_frag(nm, &st, s, 0, s) < 0) return -1;
                     nm->fr[nm->nfr - 1].t = NULL;
                 }
@@ -287,7 +308,7 @@ static int sapi_xml_parse(anna_norm *nm)
                 }
             } else if (x_name_is(nm0, nn, "pron")) {
                 if (close) {
-                    if (sp > 0) cur = stack[--sp];
+                    if (sp > 0) { sp--; if (sp < 64) cur = stack[sp]; }
                 } else {
                     const wc *v;
                     int vl = 0;
@@ -298,9 +319,11 @@ static int sapi_xml_parse(anna_norm *nm)
                     if (selfclose) {
                         if (add_frag(nm, &st, s, 0, s) < 0) return -1;
                         nm->fr[nm->nfr - 1].t = NULL;
-                    } else {
-                        if (sp < 64) stack[sp++] = cur;
+                    } else if (sp < 64) {
+                        stack[sp++] = cur;
                         cur = st;
+                    } else {
+                        sp++;
                     }
                 }
             } else {
