@@ -56,9 +56,11 @@ struct sam_speech {
 
 static int load_engine(sam_speech *t, char *err, size_t errlen)
 {
+    sam_tts *n = sam_tts_new(t->spd, t->lex, t->lts, &t->p, err, errlen);
+    if (!n) return -1;
     sam_tts_free(t->eng);
-    t->eng = sam_tts_new(t->spd, t->lex, t->lts, &t->p, err, errlen);
-    return t->eng ? 0 : -1;
+    t->eng = n;
+    return 0;
 }
 
 sam_speech *sam_tts_open(const char *dir, const char *voice, char *err, size_t errlen)
@@ -99,9 +101,9 @@ void sam_tts_close(sam_speech *t)
     free(t);
 }
 
-void sam_tts_set_rate(sam_speech *t, int rate) { t->rate = rate < -10 ? -10 : rate > 18 ? 18 : rate; }
-void sam_tts_set_volume(sam_speech *t, int v) { t->volume = v < 0 ? 0 : v > 100 ? 100 : v; }
-void sam_tts_set_pitch(sam_speech *t, int p) { t->pitch = p < -10 ? -10 : p > 10 ? 10 : p; }
+void sam_tts_set_rate(sam_speech *t, int rate) { if (t) t->rate = rate < -10 ? -10 : rate > 18 ? 18 : rate; }
+void sam_tts_set_volume(sam_speech *t, int v) { if (t) t->volume = v < 0 ? 0 : v > 100 ? 100 : v; }
+void sam_tts_set_pitch(sam_speech *t, int p) { if (t) t->pitch = p < -10 ? -10 : p > 10 ? 10 : p; }
 void sam_tts_cancel(sam_speech *t)
 {
     if (t) sam_cancel_set(&t->cancel, 1);
@@ -115,14 +117,23 @@ int sam_tts_set_effect(sam_speech *t, const char *name)
 {
     int preset = 0, mono = 0, whisper = 0;
     char err[256];
+    sam_params np;
+    sam_tts *n;
+    if (!t) return -1;
     if (!name || !*name) name = "none";
     if (sam4fx_lookup(name, &preset, &mono, &whisper)) return -1;
     if (preset == t->fx_preset && mono == t->p.monotone && whisper == t->p.whisper) return 0;
+    np = t->p;
+    np.monotone = mono;
+    np.whisper = whisper;
+    n = sam_tts_new(t->spd, t->lex, t->lts, &np, err, sizeof err); /* monotone / whisper live in the synthesizer */
+    if (!n) return -1; /* keep the old engine and effect intact on failure */
+    sam_tts_free(t->eng);
+    t->eng = n;
+    t->p = np;
     t->fx_preset = preset;
     t->fx_on = preset != 0 || whisper;
-    t->p.monotone = mono;
-    t->p.whisper = whisper;
-    return load_engine(t, err, sizeof err); /* monotone / whisper live in the synthesizer */
+    return 0;
 }
 
 /* ------------------------------------------------------------------ SAPI XML */
@@ -337,7 +348,12 @@ static xdoc *xml_prepare(const char *s, int rate, int volume, int pitch)
                         return NULL;
                     }
                     o->kind = 1;
-                    o->msec = (int)strtol(s + ne + vp, NULL, 10);
+                    {
+                        long ms = strtol(s + ne + vp, NULL, 10);
+                        if (ms < 0) ms = 0;
+                        if (ms > 3600000L) ms = 3600000L;
+                        o->msec = (int)ms;
+                    }
                     o->start = o->end = d->n;
                 }
             } else if (tag_name_is(s + ns, ne - ns, "rate") || tag_name_is(s + ns, ne - ns, "volume") ||
@@ -563,7 +579,11 @@ static void silence(sam_speech *t, size_t n, int volume)
     int16_t *b;
     if (!n || t->stopped) return;
     b = calloc(n, sizeof *b);
-    if (!b) return;
+    if (!b) {
+        t->stopped = 1;
+        sam_cancel_set(&t->cancel, 1);
+        return;
+    }
     deliver(t, b, n, volume);
     free(b);
 }
@@ -625,7 +645,8 @@ int sam_tts_speak_checked(sam_speech *t, const char *utf8, int flags, const sam_
         long n = o->end - o->start;
         const char *run_text;
         if (o->kind == 1) { /* <silence msec="..."/> */
-            silence(t, (size_t)((long long)o->msec * sam_tts_sample_rate(t) / 1000), o->volume);
+            if (o->msec > 0)
+                silence(t, (size_t)((long long)o->msec * sam_tts_sample_rate(t) / 1000), o->volume);
             continue;
         }
         if (n <= 0) continue;

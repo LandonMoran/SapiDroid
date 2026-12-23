@@ -15,39 +15,65 @@ LAYOUT(TreeQuery, _2c, 0x2c);
 
 static int is_mark(char ch) { return ch == '\\' || ch == '#'; }
 
+static void copy_name16(char dst[16], const char *src) {
+    if (!dst) return;
+    if (!src) { dst[0] = 0; return; }
+    size_t n = strlen(src);
+    if (n > 15) n = 15;
+    memcpy(dst, src, n);
+    dst[n] = 0;
+}
+
 void unit_select(UnitStage *u, const char *ph, int n) {
+    if (!u || !ph || n <= 0) return;
     int count = 0, prev = u->sil_phone, end = 0, begin = 0;
     for (int i = 0; i < n; i++)
         if (!is_mark(ph[100 * i])) count++;
-    if (u->cap < count) {
+    if (count <= 0 || count > 0x100000) return;
+    if (u->cap < 0 || count > u->cap) {
+        if ((uint64_t)(uint32_t)count * 0x4cu > (uint64_t)SIZE_MAX) return;
+        UnitRec *nr = (UnitRec *)vc_malloc((size_t)(uint32_t)count * 0x4cu);
+        int16_t *ni = (int16_t *)vc_malloc((size_t)(uint32_t)count * 2u);
+        int16_t *ns = (int16_t *)vc_malloc((size_t)(uint32_t)count * 2u);
+        if (!nr || !ni || !ns) { vc_free(nr); vc_free(ni); vc_free(ns); return; }
+        vc_free(GP(void, u->recs));
+        vc_free(GP(void, u->ids));
+        vc_free(GP(void, u->senones));
+        GPSET(u->recs, nr);
+        GPSET(u->ids, ni);
+        GPSET(u->senones, ns);
         u->cap = count;
-        GPSET(u->recs, (UnitRec *)vc_realloc(GP(void, u->recs), (size_t)(uint32_t)(count * 0x4c)));
-        GPSET(u->ids, (int16_t *)vc_realloc(GP(void, u->ids), (size_t)(uint32_t)(u->cap * 2)));
-        GPSET(u->senones, (int16_t *)vc_realloc(GP(void, u->senones), (size_t)(uint32_t)(u->cap * 2)));
     }
+    const NamedTable *pet = GP(const NamedTable, u->phone_names);
+    if (!pet || !pet->items || pet->count <= 0) return;
+    int sil = u->sil_phone;
+    if (sil < 0 || sil >= pet->count) sil = 0;
     int k = 0;
     for (int i = 0; i < n; i++) {
         const char *p = ph + 100 * i;
         if (is_mark(*p)) continue;
-        int16_t id = (int16_t)named_index(GP(const NamedTable, u->phone_names), p);
-        GP(int16_t, u->ids)[k] = id;
+        int32_t idx = named_index(pet, p);
+        if (idx < 0 || idx >= pet->count) idx = sil;
+        GP(int16_t, u->ids)[k] = (int16_t)idx;
         GP(UnitRec, u->recs)[k].phone = GP(int16_t, u->ids)[k];
         k++;
     }
     k = 0;
+    const SenoneTree *tree = GP(const SenoneTree, u->tree);
+    if (!tree && u->tree_mode == 1) return;
     for (int i = 0; i < n; i++) {
         const char *p = ph + 100 * i;
         if (is_mark(*p)) {
             begin = 1;
             continue;
         }
-        if (is_mark(p[100])) end = 1;   // (also reads the slot after the last phone, as the original)
-        int right = k + 1 < count ? GP(int16_t, u->ids)[k + 1] : u->sil_phone;
+        if (i + 1 < n && is_mark(ph[100 * (i + 1)])) end = 1;
+        int right = k + 1 < count ? GP(int16_t, u->ids)[k + 1] : sil;
         int8_t pos = end ? (begin ? 's' : 'e') : (begin ? 'b' : 0);
         UnitRec *r = GP(UnitRec, u->recs) + k;
         int32_t s;
         if (u->tree_mode == 1) {
-            s = senone_lookup(GP(const SenoneTree, u->tree), r->phone, prev, right, pos, 0);
+            s = senone_lookup(tree, r->phone, prev, right, pos, 0);
         } else {
             TreeQuery q;
             memset(&q, 0, sizeof q);   // (the original leaves the unnamed bytes as stack garbage)
@@ -56,7 +82,7 @@ void unit_select(UnitStage *u, const char *ph, int n) {
             q.right = (int16_t)right;
             q.pos = pos;
             q._2c = 0;
-            s = tree_query(GP(const SenoneTree, u->tree), &q);
+            s = tree_query(tree, &q);
         }
         r->senone = s;
         end = begin = 0;
@@ -75,11 +101,15 @@ LAYOUT(SenoneTree, phone_units, 0x30);
 LAYOUT(SenoneTree, nstates, 0x38);
 
 int unit_prosody(UnitStage *u, const PhoneIn *ph, int n, int32_t *last, int next_phone, UnitOutBuf *out) {
+    if (!u || !ph || !out || !last || n <= 0) return -1;
+    if (n > (INT32_MAX / 0x50) - 1) return -1;
     const double K = 0.0;
     float scale = (float)((double)u->amp * (double)1.5259021893143654e-05f);
     UnitRec *recs = GP(UnitRec, u->recs);
+    if (!recs || !GP(void, u->senones)) return -1;
     for (int i = 0; i < n; i++) {
         UnitRec *r = recs + i;
+        if (ph[i].nstates < 0 || ph[i].nstates > 5) return -1;
         r->dur = ph[i].dur;
         r->nstates = ph[i].nstates;
         for (int k = 0; k < r->nstates; k++) {
@@ -101,7 +131,15 @@ int unit_prosody(UnitStage *u, const PhoneIn *ph, int n, int32_t *last, int next
                 r->dur = (float)((double)u->dur_scale * r->dur + u->sil_dur);
             }
         } else {
-            const SenStat *st = GP(const SenStat, u->stats[r->phone]) + r->senone;
+            const SenoneTree *tree = GP(const SenoneTree, u->tree);
+            if (!tree || !tree->phone_units || r->phone < 0 || r->phone >= 150 || r->phone >= u->senone_base) return -1;
+            const uint32_t *units = (const uint32_t *)(const void *)GP(const uint16_t, tree->phone_units);
+            int32_t uc = (int32_t)(units[r->phone + 1] - units[r->phone]);
+            if (uc < 0) return -1;
+            if (r->senone < 0 || r->senone >= uc) return -1;
+            const SenStat *st = GP(const SenStat, u->stats[r->phone]);
+            if (!st) return -1;
+            st += r->senone;
             for (int k = 0; k < r->nstates; k++) {
                 if (x87_je(K, r->c[k])) r->c[k] = (float)sqrt((double)st->var);
                 else if (!x87_jae(K, r->c[k])) r->c[k] = (float)(sqrt((double)st->var) * r->c[k]);
@@ -124,11 +162,15 @@ int unit_prosody(UnitStage *u, const PhoneIn *ph, int n, int32_t *last, int next
     out->bytes *= 0x50;
     UnitOut *o = vc_malloc((size_t)(uint32_t)out->bytes);
     GPSET(out->units, o);
+    if (!o) return -1;
     recs = GP(UnitRec, u->recs);
     const SenoneTree *tree = GP(const SenoneTree, u->tree);
+    const NamedTable *pet = GP(const NamedTable, u->phone_names);
+    if (!tree || !pet || !tree->phone_units) return -1;
     for (int i = 0; i < n; i++, o++) {
         const UnitRec *r = recs + i;
-        strcpy(o->name, GP(const char, named_item(GP(const NamedTable, u->phone_names), r->phone)));
+        if (r->phone < 0 || r->phone >= pet->count || r->phone >= 150) return -1;
+        copy_name16(o->name, GP(const char, named_item(pet, r->phone)));
         if (r->phone == u->sil_phone) {
             o->unit = 0;
         } else {
@@ -146,12 +188,12 @@ int unit_prosody(UnitStage *u, const PhoneIn *ph, int n, int32_t *last, int next
         }
     }
     if (u->final_sil && next_phone != u->sil_phone) {
-        strcpy(o->name, "SIL");
+        copy_name16(o->name, "SIL");
         o->unit = 0;
         o->nstates = 0;
         memcpy(&o->dur, &u->sil_dur, 4);
         o->a[0] = 1.0f;
-        o->b[0] = o[-1].b[o[-1].nstates - 1];
+        o->b[0] = o[-1].nstates > 0 ? o[-1].b[o[-1].nstates - 1] : 0;
         o->c[0] = 0.0f;
     }
     *last = recs[n - 1].phone;
@@ -542,12 +584,14 @@ static const QItem *tag_item(const TagOut *t, QItem *tmp) {
 }
 
 void unit_send(UnitStage *u, UnitOutBuf *units) {
+    if (!u || !units || units->bytes <= 0) return;
     uint32_t n = (uint32_t)units->bytes / 0x50u;
-    if (!n) return;
+    if (!n || n > 0x100000u) return;
     const UnitOut *src = GP(const UnitOut, units->units);
-    Blob *blobs = vc_malloc(n * (uint32_t)sizeof(Blob));
+    if (!src) return;
+    Blob *blobs = vc_malloc((size_t)n * sizeof(Blob));
     if (!blobs) return;
-    memset(blobs, 0, n * (uint32_t)sizeof(Blob));
+    memset(blobs, 0, (size_t)n * sizeof(Blob));
     for (int32_t i = 0; i < (int32_t)n; i++) blob_copy80(src + i, blobs + i);
     int drop = locked_get_2cc(u) != 0;
     if (!drop) {
@@ -557,9 +601,11 @@ void unit_send(UnitStage *u, UnitOutBuf *units) {
 #ifdef DECOMP_HOOK
             queue_push_n(GP(Queue, u->out), blob_items(blobs, n, NULL), n);
 #else
-            QItem *tmp = malloc(n * sizeof(QItem));
-            queue_push_n(GP(Queue, u->out), blob_items(blobs, n, tmp), n);
-            free(tmp);
+            QItem *tmp = malloc((size_t)n * sizeof(QItem));
+            if (tmp) {
+                queue_push_n(GP(Queue, u->out), blob_items(blobs, n, tmp), n);
+                free(tmp);
+            } else drop = 1;
 #endif
         }
     }
@@ -569,14 +615,22 @@ void unit_send(UnitStage *u, UnitOutBuf *units) {
 }
 
 int32_t unit_phrase(UnitStage *u, PhoneIn *ph, int32_t n) {
+    if (!u || !ph || n < 0) return -1;
+    if (n == 0) return 0;
     UnitOutBuf st = { 0, 0 };
     int32_t prev = u->sil_phone, i = 0;
     phone_fixups((char *)ph, n);
+    int32_t count = 0;
+    for (int32_t q = 0; q < n; q++)
+        if (!is_mark(ph[q].name[0])) count++;
     unit_select(u, (const char *)ph, n);
+    if (count <= 0 || u->cap < count || !GP(UnitRec, u->recs) || !GP(int16_t, u->ids) || !GP(int16_t, u->senones))
+        return -1;
     GPTR(PhoneIn) pph;
     GPSET(pph, ph);
     int32_t m = unit_lattice(u, &pph, &n);
     ph = GP(PhoneIn, pph);
+    if (!ph || m < 0 || m > u->cap) return -1;
     u->last_b = -1;
     u->last_c = -1.0f;
     u->rate_flags = 0;
@@ -614,8 +668,12 @@ int32_t unit_phrase(UnitStage *u, PhoneIn *ph, int32_t n) {
         int32_t j = i + 1, cnt = 1;
         while (j < n && !is_mark(base[j].name[0])) { j++; cnt++; }
         while (j < n && is_mark(base[j].name[0])) j++;
-        int next = j < n ? GP(int16_t, u->ids)[cnt] : u->sil_phone;
-        unit_prosody(u, p, cnt, &prev, next, &st);
+        if (cnt <= 0 || cnt > count || cnt > m) return -1;
+        int next = (j < n && cnt < count) ? GP(int16_t, u->ids)[cnt] : u->sil_phone;
+        if (unit_prosody(u, p, cnt, &prev, next, &st) < 0) {
+            vc_free(GP(void, st.units));
+            return -1;
+        }
         unit_send(u, &st);
         vc_free(GP(void, st.units));
         UnitRec *recs = GP(UnitRec, u->recs);
@@ -674,22 +732,32 @@ LAYOUT(AltBucket, right, 0x1c);
 
 int lattice_match(const char *key, const int16_t *sen, int32_t n_rest, int32_t *pos, int32_t i,
                   const AltRules *rules, VecArray *va) {
-    (void)n_rest;
+    if (!key || !sen || !pos || !rules || !va || n_rest <= 0 || i < 0) return 0;
     const AltBucket *b = GP(const AltBucket, rules->bucket[(signed char)key[0]]);   // (a signed index, as the original)
+    if (!b || b->count <= 0 || !b->keys || !b->flags) return 0;
     for (int32_t r = *pos; r < b->count; r++) {
-        int32_t len;
-        if (prefix_cmp(key, GP(const char, GP(GPTR(const char), b->keys)[r]), &len) != 0) continue;
+        if (r < 0) continue;
+        const char *rk = GP(const char, GP(GPTR(const char), b->keys)[r]);
+        if (!rk) continue;
+        int32_t len = 0;
+        if (prefix_cmp(key, rk, &len) != 0) continue;
+        if (len < 0 || len > n_rest) continue;
         uint8_t fl = GP(const uint8_t, b->flags)[r];
         if (fl & 0xc) {
-            if (array_lacks(sen[i], GP(const uint8_t, b->nleft)[r], GP(const int16_t, GP(GPTR(const int16_t), b->left)[r])))
-                continue;
-            if (array_lacks(sen[len + i], GP(const uint8_t, b->nright)[r], GP(const int16_t, GP(GPTR(const int16_t), b->right)[r])))
-                continue;
+            int32_t nl = GP(const uint8_t, b->nleft)[r];
+            int32_t nr = GP(const uint8_t, b->nright)[r];
+            const int16_t *la = GP(const int16_t, GP(GPTR(const int16_t), b->left)[r]);
+            const int16_t *ra = GP(const int16_t, GP(GPTR(const int16_t), b->right)[r]);
+            if (nl > 0 && (!la || array_lacks(sen[i], nl, la))) continue;
+            if (nr > 0 && (!ra || len >= n_rest || array_lacks(sen[len + i], nr, ra))) continue;
         }
         int32_t k = (fl & 1) ? 0 : 1;
-        int32_t l2 = (int32_t)strlen(GP(const char, GP(GPTR(const char), b->keys)[r]));
+        int32_t l2 = (int32_t)strlen(rk);
         if (!(fl & 2)) l2--;
-        for (; k < l2; k++) vecarray_append(va, i + k, b->first_id + r + 1);
+        for (; k < l2; k++) {
+            if (k < 0 || k >= n_rest) break;
+            vecarray_append(va, i + k, b->first_id + r + 1);
+        }
         *pos = r + 1;
         return 1;
     }
@@ -698,25 +766,39 @@ int lattice_match(const char *key, const int16_t *sen, int32_t n_rest, int32_t *
 
 const int16_t *unit_span_lookup(int32_t x, int32_t n, GPTR(const AltBucket) const *table, GPTR(const char) *tail,
                                int32_t *nunits) {
+    if (tail) GPSET(*tail, (const char *)(const void *)0);
+    if (nunits) *nunits = 0;
+    if (!table || !tail || !nunits || n <= 0 || x < 0) return NULL;
     int32_t i = 0;
-    while (i < n && x >= GP(const AltBucket, table[i + 1])->first_id) i++;
+    while (i + 1 < n) {
+        const AltBucket *nb = GP(const AltBucket, table[i + 1]);
+        if (!nb) break;
+        if (x < nb->first_id) break;
+        i++;
+    }
     const AltBucket *b = GP(const AltBucket, table[i]);
+    if (!b) return NULL;
     int32_t k = x - b->first_id;
+    if (k < 0 || k >= b->count || !b->tails || !b->nunits || !b->units) return NULL;
     *tail = GP(GPTR(const char), b->tails)[k];
     *nunits = GP(const int16_t, b->nunits)[k];
-    return GP(const int16_t, GP(GPTR(const int16_t), b->units)[k]);
+    if (*nunits < 0) { *nunits = 0; return NULL; }
+    const int16_t *u = GP(const int16_t, GP(GPTR(const int16_t), b->units)[k]);
+    if (!u) { *nunits = 0; return NULL; }
+    return u;
 }
 
 static int is_mark_ph(const PhoneIn *p) { return p->name[0] == '#' || p->name[0] == '\\'; }
 
 // remove phone pi of the phrase and unit k of the stage's arrays
 static void drop_phone(UnitStage *u, PhoneIn *ph, int32_t *n, int32_t pi, int32_t k) {
-    memmove(ph + pi, ph + pi + 1, (size_t)(uint32_t)(*n * 100 - (pi + 1) * 100));
+    if (!u || !ph || !n || *n <= 0 || pi < 0 || pi >= *n || k < 0 || k >= u->cap) return;
+    memmove(ph + pi, ph + pi + 1, (size_t)(uint32_t)(*n - (pi + 1)) * 100u);
     UnitRec *r = GP(UnitRec, u->recs);
-    memmove(r + k, r + k + 1, (size_t)(uint32_t)(u->cap * 0x4c - (k + 1) * 0x4c));
+    if (r) memmove(r + k, r + k + 1, (size_t)(uint32_t)(u->cap - (k + 1)) * 0x4cu);
     int16_t *ids = GP(int16_t, u->ids), *sen = GP(int16_t, u->senones);
-    memmove(ids + k, ids + k + 1, (size_t)(uint32_t)((u->cap - (k + 1)) * 2));
-    memmove(sen + k, sen + k + 1, (size_t)(uint32_t)((u->cap - (k + 1)) * 2));
+    if (ids) memmove(ids + k, ids + k + 1, (size_t)(uint32_t)(u->cap - (k + 1)) * 2u);
+    if (sen) memmove(sen + k, sen + k + 1, (size_t)(uint32_t)(u->cap - (k + 1)) * 2u);
     (*n)--;
 }
 
@@ -746,101 +828,143 @@ static int32_t senone_of(const UnitStage *u, int32_t cur, int32_t left, int32_t 
 int32_t unit_lattice_apply(UnitStage *u, GPTR(PhoneIn) *php, int32_t *n, int32_t m, VecArray *va,
                            uint8_t *bounds) {
     int32_t j = 0, k = 0, pi = 0, delta = 0, changed = 0, prev_changed = 0;
-    if (m <= 0) return m;
-#define PH GP(PhoneIn, *php)
-#define SKIP_MARKS() while (is_mark_ph(PH + pi)) pi++
+    if (!u || !php || !n || *n < 0 || !va || !bounds || m <= 0 || !u->lattice) return m;
     const int32_t *res = GP(const int32_t, va->result);
+    if (!res) return m;
+    if (!GP(const AltRules, u->lattice)) return m;
+#define PH GP(PhoneIn, *php)
+#define SKIP_MARKS() while (pi < *n && PH && is_mark_ph(PH + pi)) pi++
+    const NamedTable *pet = GP(const NamedTable, u->phone_names);
     do {
         SKIP_MARKS();
+        if (j < 0 || j >= m) break;
         int32_t j0 = j;
         if (res[j] == 0) {
             j++, k++, pi++;
             continue;
         }
+        if (pi < 0 || pi >= *n || k < 0 || k >= u->cap || !PH) break;
         GPTR(const char) tailp;
-        int32_t nrule;
-        const int16_t *units = unit_span_lookup(res[j] - 1, u->senone_base, GP(GPTR(const AltBucket), u->lattice),
-                                                &tailp, &nrule);
+        int32_t nrule = 0;
+        const int16_t *rule_units = unit_span_lookup(res[j] - 1, u->senone_base, GP(GPTR(const AltBucket), u->lattice),
+                                                     &tailp, &nrule);
         const char *tail = GP(const char, tailp);
+        if (!rule_units || !tail) {
+            j++, k++, pi++;
+            SKIP_MARKS();
+            continue;
+        }
         int32_t t = 0, k0 = k;
         int32_t tlen = (int32_t)strlen(tail);
         int32_t limit = delta + m;
         for (;;) {
-            if (res[j] != res[j0] && t == tlen) break;
+            if (j < 0 || j >= m) break;
+            if (res[j] != res[j0] && t >= tlen) break;
             int32_t idx = k - k0;
-            const int16_t *up = units + idx;
-            if (*up & 0x2000) {             // two phones merge into this one
-                drop_phone(u, PH, n, pi, k);
-                SKIP_MARKS();
-                drop_phone(u, PH, n, pi, k);
-                SKIP_MARKS();
+            const int16_t *up = (idx >= 0 && idx < nrule) ? rule_units + idx : NULL;
+            if (up && (*up & 0x2000)) {             // two phones merge into this one
+                if (pi >= 0 && pi < *n && k >= 0 && k < u->cap) {
+                    drop_phone(u, PH, n, pi, k);
+                    SKIP_MARKS();
+                    drop_phone(u, PH, n, pi, k);
+                    SKIP_MARKS();
+                }
                 delta -= 2;
                 limit -= 2;
                 j += 2;
-                GP(int16_t, u->senones)[k] = (int16_t)(*up & 0x1fff);
+                if (k >= 0 && k < u->cap) GP(int16_t, u->senones)[k] = (int16_t)(*up & 0x1fff);
                 changed = 1;
             }
             int drop = 0;
-            if (idx >= nrule) {
+            if (!up) {
                 drop = 1;
             } else if ((*up & 0x8000) && (*up & 0x4000)) {      // the phone is replaced
-                GP(int16_t, u->ids)[k] = (int16_t)(int8_t)tail[t];
-                GP(UnitRec, u->recs)[k].phone = GP(int16_t, u->ids)[k];
-                strcpy(PH[pi].name, GP(const char, named_item(GP(const NamedTable, u->phone_names), (int8_t)tail[t])));
-                changed = 1;
-                GP(int16_t, u->senones)[k] = (int16_t)(*up & 0x1fff);
-                t++;
-            } else if (*up & 0x8000) {      // a phone is inserted
-                (*n)++;
-                delta++;
-                limit++;
-                GPSET(*php, (PhoneIn *)vc_realloc(GP(void, *php), (size_t)(uint32_t)(*n * 100)));
-                memmove(PH + pi + 1, PH + pi, (size_t)(uint32_t)(*n * 100 - (pi + 1) * 100));
-                PH[pi].nstates = 0;
-                PH[pi].dur = u->sil_phone == (int8_t)tail[t] ? *DLLVAR(const float, 0x636a02bc) : 1.0f;
-                strcpy(PH[pi].name, GP(const char, named_item(GP(const NamedTable, u->phone_names), (int8_t)tail[t])));
-                if (u->cap < limit) {
-                    u->cap = delta + m + 3;
-                    GPSET(u->recs, (UnitRec *)vc_realloc(GP(void, u->recs), (size_t)(uint32_t)(u->cap * 0x4c)));
-                    GPSET(u->ids, (int16_t *)vc_realloc(GP(void, u->ids), (size_t)(uint32_t)(u->cap * 2)));
-                    GPSET(u->senones, (int16_t *)vc_realloc(GP(void, u->senones), (size_t)(uint32_t)(u->cap * 2)));
+                if (t < 0 || t >= tlen || k < 0 || k >= u->cap || pi < 0 || pi >= *n) {
+                    drop = 1;
+                } else {
+                    int id = (int8_t)tail[t];
+                    GP(int16_t, u->ids)[k] = (int16_t)id;
+                    GP(UnitRec, u->recs)[k].phone = GP(int16_t, u->ids)[k];
+                    const char *nm = (pet && id >= 0 && id < pet->count)
+                                         ? GP(const char, named_item(pet, id)) : NULL;
+                    copy_name16(PH[pi].name, nm);
+                    changed = 1;
+                    GP(int16_t, u->senones)[k] = (int16_t)(*up & 0x1fff);
+                    t++;
                 }
-                UnitRec *r = GP(UnitRec, u->recs);
-                memmove(r + k + 1, r + k, (size_t)(uint32_t)(u->cap * 0x4c - (k + 1) * 0x4c));
-                int16_t *ids = GP(int16_t, u->ids), *sen = GP(int16_t, u->senones);
-                memmove(ids + k + 1, ids + k, (size_t)(uint32_t)((u->cap - (k + 1)) * 2));
-                memmove(sen + k + 1, sen + k, (size_t)(uint32_t)((u->cap - (k + 1)) * 2));
-                ids[k] = (int16_t)(int8_t)tail[t];
-                changed = 1;
-                r[k].phone = ids[k];
-                t++;
-                j--;
-                sen[k] = (int16_t)(*up & 0x1fff);
+            } else if (*up & 0x8000) {      // a phone is inserted
+                if (t < 0 || t >= tlen || pi < 0 || pi >= *n || delta >= 0xffff) {
+                    drop = 1;
+                } else {
+                    int32_t oldn = *n;
+                    if (oldn <= 0 || oldn > (INT32_MAX / 100) - 1) break;
+                    PhoneIn *nph = (PhoneIn *)vc_realloc(GP(void, *php), (size_t)(uint32_t)(oldn + 1) * 100u);
+                    if (!nph) break;
+                    GPSET(*php, nph);
+                    *n = oldn + 1;
+                    memmove(PH + pi + 1, PH + pi, (size_t)(uint32_t)(oldn - pi) * 100u);
+                    PH[pi].nstates = 0;
+                    int id = (int8_t)tail[t];
+                    PH[pi].dur = u->sil_phone == id ? *DLLVAR(const float, 0x636a02bc) : 1.0f;
+                    const char *nm = (pet && id >= 0 && id < pet->count)
+                                         ? GP(const char, named_item(pet, id)) : NULL;
+                    copy_name16(PH[pi].name, nm);
+                    delta++;
+                    limit++;
+                    if (u->cap < limit) {
+                        int32_t newcap = delta + m + 3;
+                        if (newcap <= u->cap || newcap > 0x100000) break;
+                        UnitRec *nr = (UnitRec *)vc_realloc(GP(void, u->recs), (size_t)(uint32_t)newcap * 0x4cu);
+                        if (!nr) break;
+                        GPSET(u->recs, nr);
+                        int16_t *ni = (int16_t *)vc_realloc(GP(void, u->ids), (size_t)(uint32_t)newcap * 2u);
+                        if (!ni) break;
+                        GPSET(u->ids, ni);
+                        int16_t *ns = (int16_t *)vc_realloc(GP(void, u->senones), (size_t)(uint32_t)newcap * 2u);
+                        if (!ns) break;
+                        GPSET(u->senones, ns);
+                        u->cap = newcap;
+                    }
+                    UnitRec *r = GP(UnitRec, u->recs);
+                    int16_t *ids = GP(int16_t, u->ids), *sen = GP(int16_t, u->senones);
+                    if (!r || !ids || !sen || k < 0 || k + 1 >= u->cap) break;
+                    memmove(r + k + 1, r + k, (size_t)(uint32_t)(u->cap - (k + 1)) * 0x4cu);
+                    memmove(ids + k + 1, ids + k, (size_t)(uint32_t)(u->cap - (k + 1)) * 2u);
+                    memmove(sen + k + 1, sen + k, (size_t)(uint32_t)(u->cap - (k + 1)) * 2u);
+                    ids[k] = (int16_t)id;
+                    changed = 1;
+                    r[k].phone = ids[k];
+                    t++;
+                    j--;
+                    sen[k] = (int16_t)(*up & 0x1fff);
+                }
             } else if (!(*up & 0x4000)) {  // the unit is swapped
-                GP(int16_t, u->senones)[k] = (int16_t)(*up & 0x1fff);
+                if (k >= 0 && k < u->cap) GP(int16_t, u->senones)[k] = (int16_t)(*up & 0x1fff);
             } else {
                 drop = 1;
             }
             if (drop) {                     // the phone is deleted
-                drop_phone(u, PH, n, pi, k);
+                if (pi >= 0 && pi < *n && k >= 0 && k < u->cap) drop_phone(u, PH, n, pi, k);
                 SKIP_MARKS();
                 delta--;
                 limit--;
-                GP(int16_t, u->senones)[k] = (int16_t)(*up & 0x1fff);   // (read even past the rule's units)
+                if (k >= 0 && k < u->cap) GP(int16_t, u->senones)[k] = (int16_t)(up ? (*up & 0x1fff) : 0);
                 changed = 1;
                 j++;
             }
             if (prev_changed || changed) {  // the senones around an edit follow the new context
                 UnitRec *r = GP(UnitRec, u->recs);
-                int32_t left = k == 0 ? u->sil_phone : r[k - 1].phone;
-                int32_t right = (limit == k && t == tlen) ? u->sil_phone : r[k + 1].phone;
+                if (!r || k < 0 || k >= u->cap) break;
+                int32_t left = k == 0 ? u->sil_phone : (k - 1 < u->cap ? r[k - 1].phone : u->sil_phone);
+                int32_t right = (limit == k && t >= tlen) ? u->sil_phone
+                                                           : (k + 1 < u->cap ? r[k + 1].phone : u->sil_phone);
                 r[k].senone = senone_of(u, r[k].phone, left, right, word_pos(bounds, k, limit));
                 if (changed && k != 0) {
                     int8_t pos = 0;
                     if (bounds[k - 1]) pos = bounds[k] ? 's' : 'b';
                     else if (bounds[k]) pos = 'e';
-                    left = k - 1 == 0 ? u->sil_phone : r[k - 2].phone;
-                    right = (limit == k - 1 && t == tlen) ? u->sil_phone : r[k].phone;
+                    left = k - 1 == 0 ? u->sil_phone : (k >= 2 ? r[k - 2].phone : u->sil_phone);
+                    right = (limit == k - 1 && t >= tlen) ? u->sil_phone : r[k].phone;
                     r[k - 1].senone = senone_of(u, r[k - 1].phone, left, right, pos);
                 }
             }
@@ -856,27 +980,35 @@ int32_t unit_lattice_apply(UnitStage *u, GPTR(PhoneIn) *php, int32_t *n, int32_t
 }
 
 int32_t unit_lattice(UnitStage *u, GPTR(PhoneIn) *ph, int32_t *n) {
+    if (!u || !ph || !n || *n < 0 || *n > 0x100000) return 0;
+    if (*n == 0) return 0;
     int32_t result;
     VecArray *va = NULL;
-    uint8_t *ids8 = vc_calloc(1, (size_t)(uint32_t)*n);
-    uint8_t *bounds = vc_calloc((size_t)(uint32_t)*n, 1);
+    size_t nsz = (size_t)(uint32_t)*n;
+    uint8_t *ids8 = vc_calloc(nsz + 1u, 1);
+    uint8_t *bounds = vc_calloc(nsz + 0x10000u + 1u, 1);
     if (!ids8 || !bounds) {
-        // (the original returns an uninitialised local here)
         result = 0;
         goto done;
     }
     int32_t m = 0;
     uint8_t *bp = bounds;
     const PhoneIn *p = GP(const PhoneIn, *ph);
+    if (!p || !GP(int16_t, u->ids) || !GP(int16_t, u->senones)) {
+        result = 0;
+        goto done;
+    }
     for (int32_t i = 0; i < *n; i++) {
         char c = p[i].name[0];
         if (c == '#' || c == '\\') *bp = 1;
         else {
+            if (m >= u->cap) { result = m; goto done; }
             ids8[bp - bounds] = (uint8_t)GP(int16_t, u->ids)[m];
             m++;
             bp++;
         }
     }
+    ids8[bp - bounds] = 0;
     if (!u->lattice || !m) {
         vc_free(ids8);
         vc_free(bounds);
@@ -885,7 +1017,8 @@ int32_t unit_lattice(UnitStage *u, GPTR(PhoneIn) *ph, int32_t *n) {
     result = m;
     VecArray *v = vc_malloc(sizeof(VecArray));
     va = v ? vecarray_ctor(v) : NULL;
-    vecarray_init(va, m, 10, -1);
+    if (!va) goto done;
+    if (vecarray_init(va, m, 10, -1) < 0) goto done;
     for (int32_t i = 0; i < m; i++) {
         int32_t pos = 0;
         while (lattice_match((const char *)ids8 + i, GP(int16_t, u->senones) + i, m - i, &pos, i,

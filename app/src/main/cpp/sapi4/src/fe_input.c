@@ -33,8 +33,11 @@ void fe_entries_clear(FrontEnd *fe) {
 static FeEntry *fe_entry_new(FrontEnd *fe) {
     fe->last++;
     if (fe->last == fe->cap - 1) {
-        FeEntry *n = vc_malloc((size_t)(uint32_t)fe->cap * 2 * sizeof(FeEntry));
-        memcpy(n, GP(FeEntry, fe->entries), (size_t)(uint32_t)fe->cap * sizeof(FeEntry));
+        FeEntry *n;
+        size_t oldbytes = (size_t)(uint32_t)fe->cap * sizeof(FeEntry);
+        n = vc_malloc((size_t)(uint32_t)fe->cap * 2 * sizeof(FeEntry));
+        if (!n) { fe->last--; return NULL; }
+        memcpy(n, GP(FeEntry, fe->entries), oldbytes);
         vc_free(GP(FeEntry, fe->entries));
         GPSET(fe->entries, n);
         fe->cap *= 2;
@@ -43,23 +46,29 @@ static FeEntry *fe_entry_new(FrontEnd *fe) {
     return &GP(FeEntry, fe->entries)[fe->last];
 }
 
-static void fe_entry_text(FrontEnd *fe, const char *s) {
+static int fe_entry_text(FrontEnd *fe, const char *s) {
     char *t = vc_malloc(strlen(s) + 1);
+    if (!t) return -1;
     GPSET(GP(FeEntry, fe->entries)[fe->last].text, t);
     strcpy(t, s);
+    return 0;
 }
 
 int32_t fe_entry_add_num(FrontEnd *fe, int32_t type, uint32_t value) {
     char buf[0x50];
-    fe_entry_new(fe)->type = type;
+    FeEntry *e = fe_entry_new(fe);
+    if (!e) return -1;
+    e->type = type;
     sprintf(buf, DLLVAR(const char, 0x6371f120), value);     // "%u"
-    fe_entry_text(fe, buf);
+    if (fe_entry_text(fe, buf) < 0) return -1;
     return fe->last;
 }
 
 int32_t fe_entry_add_str(FrontEnd *fe, int32_t type, const char *s) {
-    fe_entry_new(fe)->type = type;
-    fe_entry_text(fe, s);
+    FeEntry *e = fe_entry_new(fe);
+    if (!e) return -1;
+    e->type = type;
+    if (fe_entry_text(fe, s) < 0) return -1;
     return fe->last;
 }
 
@@ -91,6 +100,45 @@ void str_append(char **cur, const char *s) {
     *cur = d + i - 1;
 }
 
+typedef struct { char *s; size_t len, cap; int ok; } EscapeBuf;
+static int eb_reserve(EscapeBuf *b, size_t extra) {
+    size_t need, nc;
+    char *n;
+    if (!b->ok) return 0;
+    if (extra > SIZE_MAX - b->len - 1) { b->ok = 0; return 0; }
+    need = b->len + extra + 1;
+    if (need <= b->cap) return 1;
+    nc = b->cap ? b->cap : 64;
+    while (nc < need) {
+        if (nc > SIZE_MAX / 2) { nc = need; break; }
+        nc *= 2;
+    }
+    n = vc_realloc(b->s, nc);
+    if (!n) { b->ok = 0; return 0; }
+    b->s = n; b->cap = nc;
+    return 1;
+}
+static void eb_put(EscapeBuf *b, const char *s) {
+    size_t n = strlen(s);
+    if (!eb_reserve(b, n)) return;
+    memcpy(b->s + b->len, s, n);
+    b->len += n;
+    b->s[b->len] = 0;
+}
+static void eb_putc(EscapeBuf *b, char c) {
+    if (!eb_reserve(b, 1)) return;
+    b->s[b->len++] = c;
+    b->s[b->len] = 0;
+}
+static int eb_init(EscapeBuf *b, size_t cap) {
+    if (cap < 1) cap = 1;
+    b->s = vc_malloc(cap);
+    b->len = 0; b->cap = cap; b->ok = b->s != NULL;
+    if (!b->s) return 0;
+    b->s[0] = 0;
+    return 1;
+}
+
 static int lex(char **p, char *buf, int n) {
     GPTR(const char) g;
     GPSET(g, *p);
@@ -108,6 +156,8 @@ int32_t fe_tags_to_escapes(FrontEnd *fe, int32_t tags, int32_t mode, char *text,
     int32_t tagsize = 0x50, pending = 0, toggle = 0, nbs = 0, nwords = 0, num = 0, mark = 0;
     char *tagbuf = vc_malloc(0x50);
     char lexbuf[0x50];
+    EscapeBuf eb;
+    if (!tagbuf) return 0;
     char buf[0x50] = "";    // (the original's is uninitialised until the first escape is formatted)
     char *bm_end = NULL;
     char *p;
@@ -133,28 +183,22 @@ int32_t fe_tags_to_escapes(FrontEnd *fe, int32_t tags, int32_t mode, char *text,
             nwords++;
         }
     }
-    int32_t size = (int32_t)(len + (uint32_t)(nbs + nwords) * 8u + 0x1a);
-    char *o = vc_malloc((size_t)(uint32_t)size);
-    GPSET(*out, o);
-    strcpy(o, DLLVAR(const char, 0x6371f1a8));             // "\x1bAP "
-    char *cur = o + 4;
+    if (!eb_init(&eb, len + (size_t)(nbs + nwords) * 8u + 0x1a)) {
+        vc_free(tagbuf);
+        return 0;
+    }
+    eb_put(&eb, DLLVAR(const char, 0x6371f1a8));             // "\x1bAP "
     toggle = 0;
     if (fe->addr_mode == 2) {
         sprintf(buf, "%s", ADDR_ON);
-        str_append(&cur, buf);
+        eb_put(&eb, buf);
     }
     p = text;
     while (p < end) {
-        if (size - (int32_t)(cur - GP(char, *out)) < 0x14) {
-            size = size * 2 + 0x14;
-            char *n = vc_realloc(GP(char, *out), (size_t)(uint32_t)size);
-            cur += n - GP(char, *out);
-            GPSET(*out, n);
-        }
-        if (*p == 0) *p = p[-1] == '\r' ? '\n' : ' ';
+        if (*p == 0) *p = (p > text && p[-1] == '\r') ? '\n' : ' ';
         if (pending && p >= bm_end) {
             sprintf(buf, ESC_N, fe_entry_add_num(fe, 0x14, 0));
-            str_append(&cur, buf);
+            eb_put(&eb, buf);
             pending = 0;
         }
         if (!(tags && *p == '\\')) {
@@ -163,10 +207,9 @@ int32_t fe_tags_to_escapes(FrontEnd *fe, int32_t tags, int32_t mode, char *text,
             else if (c != '\t' && c != '\r' && toggle == 0) {
                 toggle = 1;
                 sprintf(buf, ESC_N, fe_entry_add_num(fe, 1, POS(p)));
-                str_append(&cur, buf);
+                eb_put(&eb, buf);
             }
-            *cur++ = *p++;
-            *cur = 0;
+            eb_putc(&eb, *p++);
             continue;
         }
         // a tag
@@ -176,18 +219,18 @@ int32_t fe_tags_to_escapes(FrontEnd *fe, int32_t tags, int32_t mode, char *text,
         switch (tok) {
         case 0:
             sprintf(buf, ESC_N, fe_entry_add_str(fe, 0, GP(const char, tag_mode_name(0))));
-            str_append(&cur, buf);
+            eb_put(&eb, buf);
             if (lex(&p, lexbuf, 0x50) != TOK_EQ) goto skip;
             for (;;) {
                 if (lex(&p, tagbuf, tagsize) != TOK_STRING) goto skip;
                 sprintf(buf, ESC_N, fe_entry_add_str(fe, 0, tagbuf));
-                str_append(&cur, buf);
+                eb_put(&eb, buf);
                 int32_t t = lex(&p, lexbuf, 0x50);
                 if (t == TOK_BACKSLASH) goto next;
                 if (t != TOK_COMMA) goto skip;
             }
         case 4:
-            str_append(&cur, DLLVAR(const char, 0x6371f190));  // "\x1b\" "
+            eb_put(&eb, DLLVAR(const char, 0x6371f190));  // "\x1b\" "
             goto skip;
         case 9:
         case 0xa:
@@ -199,21 +242,21 @@ int32_t fe_tags_to_escapes(FrontEnd *fe, int32_t tags, int32_t mode, char *text,
             if (lex(&p, lexbuf, 0x50) != TOK_BACKSLASH) goto skip;
             if (tok == 0xa || tok == 0xb) {
                 sprintf(buf, DLLVAR(const char, tok == 0xa ? 0x6371f178 : 0x6371f180), (uint32_t)num);  // H / I
-                str_append(&cur, buf);
+                eb_put(&eb, buf);
             }
             sprintf(buf, ESC_N, fe_entry_add_num(fe, tok, (uint32_t)num));
-            str_append(&cur, buf);
+            eb_put(&eb, buf);
             goto next;
         case 0xf: {
             int32_t old = fe->addr_mode;
             fe->addr_mode = 0;
             if (old == 2) {
                 sprintf(buf, "%s", ADDR_OFF);
-                str_append(&cur, buf);
+                eb_put(&eb, buf);
             }
-            str_append(&cur, DLLVAR(const char, 0x6371f164));     // "\x1bI0 "
+            eb_put(&eb, DLLVAR(const char, 0x6371f164));     // "\x1bI0 "
             sprintf(buf, ESC_N, fe_entry_add_num(fe, 0xf, 0));
-            str_append(&cur, buf);
+            eb_put(&eb, buf);
             goto skip;
         }
         case 3:
@@ -245,12 +288,12 @@ int32_t fe_tags_to_escapes(FrontEnd *fe, int32_t tags, int32_t mode, char *text,
                     }
                 // (none: the escape formatted last is appended again)
             }
-            str_append(&cur, buf);
+            eb_put(&eb, buf);
             goto next;
         case 0x13: {
             if (pending) {
                 sprintf(buf, ESC_N, fe_entry_add_num(fe, 0x14, 0));
-                str_append(&cur, buf);
+                eb_put(&eb, buf);
                 pending = 0;
             }
             if (vc_scan_eq_int(p, &mark) != 1) {
@@ -266,17 +309,19 @@ int32_t fe_tags_to_escapes(FrontEnd *fe, int32_t tags, int32_t mode, char *text,
             uint32_t v = (uint32_t)(p - text);
             if (mode == 0 || mode == 1) v = (uint32_t)-v << 1;
             sprintf(buf, ESC_N, fe_entry_add_num(fe, 0x13, v));
-            str_append(&cur, buf);
+            eb_put(&eb, buf);
             pending = 1;
             int32_t n = (int32_t)(b - p) + 1;
             if (n > tagsize) {
+                char *nb = vc_realloc(tagbuf, (size_t)(uint32_t)n);
+                if (!nb) goto skip;
+                tagbuf = nb;
                 tagsize = n;
-                tagbuf = vc_realloc(tagbuf, (size_t)(uint32_t)n);
             }
             strncpy(tagbuf, p, (size_t)(b - p));
             tagbuf[b - p] = 0;
             sprintf(buf, ESC_N, fe_entry_add_str(fe, 0x15, tagbuf));
-            str_append(&cur, buf);
+            eb_put(&eb, buf);
             p = b + 1;
             bm_end = p + mark;
             goto next;
@@ -285,8 +330,8 @@ int32_t fe_tags_to_escapes(FrontEnd *fe, int32_t tags, int32_t mode, char *text,
             // an empty tag: a backslash to speak
             toggle = 1;
             sprintf(buf, ESC_N, fe_entry_add_num(fe, 1, POS(p)));
-            str_append(&cur, buf);
-            str_append(&cur, DLLVAR(const char, 0x6371f18c));     // "\\"
+            eb_put(&eb, buf);
+            eb_put(&eb, DLLVAR(const char, 0x6371f18c));     // "\\"
             goto next;
         default:
             goto skip;
@@ -299,28 +344,46 @@ int32_t fe_tags_to_escapes(FrontEnd *fe, int32_t tags, int32_t mode, char *text,
         }
     next:;
     }
+    if (!eb.ok) {
+        vc_free(eb.s);
+        GPSET(*out, 0);
+        vc_free(tagbuf);
+        return 0;
+    }
     if (fe->addr_mode == 2) {
         sprintf(buf, "%s", ADDR_OFF);
-        str_append(&cur, buf);
+        eb_put(&eb, buf);
     }
+    if (!eb.ok) {
+        vc_free(eb.s);
+        GPSET(*out, 0);
+        vc_free(tagbuf);
+        return 0;
+    }
+    GPSET(*out, eb.s);
     vc_free(tagbuf);
-    return (int32_t)strlen(GP(char, *out));
+    return (int32_t)eb.len;
 }
 
 int32_t fe_set_text(FrontEnd *fe, char *text) {
-    char *t = vc_malloc(strlen(text) + 3);
+    size_t len = strlen(text);
+    char *t = vc_malloc(len + 3);
+    if (!t) return 0x6f;
     GPSET(fe->text, t);
-    strcpy(t, text);
+    memcpy(t, text, len + 1);
     fe->cur = fe->text;
-    char *last = t + strlen(t) - 1;
+    char *last = t + (len ? len - 1 : 0);
     GPSET(fe->text_last, last);
+    last[1] = 0;
     last[2] = 0;
     char *n = t;
     GPSET(fe->next, n);
-    while (n <= last) {
-        if (*n == 0x1b && n[1] == 'I') break;
-        n++;
-        GPSET(fe->next, n);
+    if (len) {
+        while (n <= last) {
+            if (*n == 0x1b && n[1] == 'I') break;
+            n++;
+            GPSET(fe->next, n);
+        }
     }
     *GP(char, fe->next) = 0;
     int32_t r = words_feed(fe->words, GP(char, fe->text), &fe->f28, &fe->f2c);

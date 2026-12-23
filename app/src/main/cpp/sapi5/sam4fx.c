@@ -99,7 +99,7 @@ sam4fx *sam4fx_new(int preset_id, int rate)
 
 int sam4fx_set_fir(sam4fx *fx, const float *taps, int n)
 {
-    if (n < 0 || n > 16) return -1;
+    if (!fx || n < 0 || n > 16 || (n > 0 && !taps)) return -1;
     memcpy(fx->fir, taps, sizeof(float) * (size_t)n);
     memset(fx->hist, 0, sizeof fx->hist);
     fx->nfir = n;
@@ -137,7 +137,7 @@ static void allpass(line *l, float m, float *x, int n)
     }
 }
 
-void sam4fx_set_input_gain(sam4fx *fx, float g) { fx->in_gain = g; }
+void sam4fx_set_input_gain(sam4fx *fx, float g) { if (fx) fx->in_gain = g; }
 
 /* not in the engine: its SAPI 4 voices were quieter than the SAPI 5 ones this is used with */
 float sam4fx_default_trim_db(int preset)

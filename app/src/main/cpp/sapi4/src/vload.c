@@ -6,7 +6,9 @@
 #include "crt_vc.h"
 #include "vcrt.h"
 #include "x87.h"
+#include <limits.h>
 #include <math.h>
+#include <stdint.h>
 #include <string.h>
 
 void alt_arg(int32_t flag, const char **pp, uint8_t *count, GPTR(const int16_t) *ptr) {
@@ -21,78 +23,145 @@ void alt_arg(int32_t flag, const char **pp, uint8_t *count, GPTR(const int16_t) 
     *pp += *count * 2;
 }
 
-int32_t alt_parse(const char *buf, int32_t n, GPTR(AltBucket) *out) {
+static void alt_clear_bucket(GPTR(AltBucket) *slot) {
+    AltBucket *b = GP(AltBucket, *slot);
+    if (!b) return;
+    if (b->keys) vc_free(GP(void, b->keys));
+    if (b->units) vc_free(GP(void, b->units));
+    if (b->tails) vc_free(GP(void, b->tails));
+    if (b->flags) vc_free(GP(void, b->flags));
+    if (b->nleft) vc_free(GP(void, b->nleft));
+    if (b->nright) vc_free(GP(void, b->nright));
+    if (b->left) vc_free(GP(void, b->left));
+    if (b->right) vc_free(GP(void, b->right));
+    if (b->nunits) vc_free(GP(void, b->nunits));
+    vc_free(b);
+    GPSET(*slot, (AltBucket *)(void *)0);
+}
+
+/* Bounded form of alt_arg: consumes one optional count-prefixed int16 array. */
+static int alt_arg_bounded(int32_t flag, const uint8_t **pp, const uint8_t *end, uint8_t *count,
+                           GPTR(const int16_t) *ptr) {
+    GPSET(*ptr, (const int16_t *)(const void *)0);
+    *count = 0;
+    if (!flag) return 0;
+    if (*pp >= end) return -1;
+    uint8_t k = **pp;
+    (*pp)++;
+    if ((size_t)(end - *pp) < (size_t)k * 2u) return -1;
+    *count = k;
+    GPSET(*ptr, (const int16_t *)(const void *)*pp);
+    *pp += (size_t)k * 2u;
+    return 0;
+}
+
+int32_t alt_parse(const char *buf, size_t size, int32_t n, GPTR(AltBucket) *out) {
+    if (!out || n < 0) return -1;
+    for (int32_t i = 0; i < n; i++) GPSET(out[i], (AltBucket *)(void *)0);
+    if (size > (size_t)INT32_MAX) return -1;
+    if (n == 0) return 0;
+    if (!buf) return -1;
+    const uint8_t *p = (const uint8_t *)buf;
+    const uint8_t *end = p + size;
     int32_t off = 0;
     for (int32_t i = 0; i < n; i++) {
         AltBucket *b = vc_calloc(1, sizeof(AltBucket));
         GPSET(out[i], b);
         if (!b) goto fail;
+        if ((size_t)(end - p) < 4u) goto fail;
+        int32_t cnt;
+        memcpy(&cnt, p, sizeof cnt);
+        p += 4;
+        if (cnt < 0) goto fail;
+        /* Every rule needs at least a key NUL, a flag byte, a unit count and a tail NUL. */
+        if ((uint64_t)(uint32_t)cnt > (uint64_t)(size_t)(end - p)) goto fail;
+        if (off > INT32_MAX - cnt) goto fail;
         b->first_id = off;
-        b->count = *(const int32_t *)(const void *)buf;
-        off += b->count;
-        buf += 4;
-        uint32_t c = (uint32_t)b->count;
+        off += cnt;
+        b->count = cnt;
+        uint32_t c = (uint32_t)cnt;
         if (!c) continue;
-        GPSET(b->keys, (GPTR(const char) *)vc_malloc(c * sizeof(GPTR(char))));
-        GPSET(b->units, (GPTR(const int16_t) *)vc_malloc(c * sizeof(GPTR(int16_t))));
-        GPSET(b->tails, (GPTR(const char) *)vc_malloc(c * sizeof(GPTR(char))));
+        if (sizeof(size_t) < 8 && c > 0x1fffffffu) goto fail;
+        GPSET(b->keys, (GPTR(const char) *)vc_malloc((size_t)c * sizeof(GPTR(char))));
+        GPSET(b->units, (GPTR(const int16_t) *)vc_malloc((size_t)c * sizeof(GPTR(int16_t))));
+        GPSET(b->tails, (GPTR(const char) *)vc_malloc((size_t)c * sizeof(GPTR(char))));
         GPSET(b->flags, (uint8_t *)vc_malloc(c));
         GPSET(b->nleft, (uint8_t *)vc_malloc(c));
         GPSET(b->nright, (uint8_t *)vc_malloc(c));
-        GPSET(b->left, (GPTR(const int16_t) *)vc_malloc(c * sizeof(GPTR(int16_t))));
-        GPSET(b->right, (GPTR(const int16_t) *)vc_malloc(c * sizeof(GPTR(int16_t))));
-        GPSET(b->nunits, (int16_t *)vc_malloc(c * 2));
-        if (!b->keys || !b->units || !b->flags || !b->nleft || !b->nright || !b->left || !b->right || !b->nunits)
+        GPSET(b->left, (GPTR(const int16_t) *)vc_malloc((size_t)c * sizeof(GPTR(int16_t))));
+        GPSET(b->right, (GPTR(const int16_t) *)vc_malloc((size_t)c * sizeof(GPTR(int16_t))));
+        GPSET(b->nunits, (int16_t *)vc_malloc((size_t)c * 2u));
+        if (!b->keys || !b->units || !b->tails || !b->flags || !b->nleft || !b->nright || !b->left ||
+            !b->right || !b->nunits)
             goto fail;
         for (uint32_t j = 0; j < c; j++) {
-            GPSET(GP(GPTR(const char), b->keys)[j], buf);
-            buf = strchr(buf, 0) + 1;
-            uint8_t f = (uint8_t)*buf;
+            const uint8_t *z = memchr(p, 0, (size_t)(end - p));
+            if (!z) goto fail;
+            GPSET(GP(GPTR(const char), b->keys)[j], (const char *)(const void *)p);
+            p = z + 1;
+            if (p >= end) goto fail;
+            uint8_t f = *p++;
             ((uint8_t *)GP(const uint8_t, b->flags))[j] = f;
-            buf++;
-            alt_arg(f & 4, &buf, (uint8_t *)GP(const uint8_t, b->nleft) + j, GP(GPTR(const int16_t), b->left) + j);
-            alt_arg(f & 8, &buf, (uint8_t *)GP(const uint8_t, b->nright) + j, GP(GPTR(const int16_t), b->right) + j);
-            ((int16_t *)GP(const int16_t, b->nunits))[j] = *(const int16_t *)(const void *)buf;
-            buf += 2;
-            GPSET(GP(GPTR(const int16_t), b->units)[j], (const int16_t *)(const void *)buf);
-            buf += GP(const int16_t, b->nunits)[j] * 2;
-            GPSET(GP(GPTR(const char), b->tails)[j], buf);
-            buf = strchr(buf, 0) + 1;
+            if (alt_arg_bounded(f & 4, &p, end, (uint8_t *)GP(const uint8_t, b->nleft) + j,
+                                GP(GPTR(const int16_t), b->left) + j) != 0)
+                goto fail;
+            if (alt_arg_bounded(f & 8, &p, end, (uint8_t *)GP(const uint8_t, b->nright) + j,
+                                GP(GPTR(const int16_t), b->right) + j) != 0)
+                goto fail;
+            if ((size_t)(end - p) < 2u) goto fail;
+            int16_t nu;
+            memcpy(&nu, p, sizeof nu);
+            p += 2;
+            if (nu < 0 || (size_t)nu > (size_t)(end - p) / 2u) goto fail;
+            ((int16_t *)GP(const int16_t, b->nunits))[j] = nu;
+            GPSET(GP(GPTR(const int16_t), b->units)[j], (const int16_t *)(const void *)p);
+            p += (size_t)nu * 2u;
+            z = memchr(p, 0, (size_t)(end - p));
+            if (!z) goto fail;
+            GPSET(GP(GPTR(const char), b->tails)[j], (const char *)(const void *)p);
+            p = z + 1;
         }
     }
     return 0;
 fail:
-    // (the original frees the rule arrays and, once per bucket, the bucket array it was given)
-    for (int32_t i = 0; i < n && out; i++) {
-        AltBucket *b = GP(AltBucket, out[i]);
-        if (b) {
-            if (b->keys) vc_free(GP(void, b->keys));
-            if (b->units) vc_free(GP(void, b->units));
-            if (b->flags) vc_free((void *)GP(const uint8_t, b->flags));
-            if (b->nleft) vc_free((void *)GP(const uint8_t, b->nleft));
-            if (b->nright) vc_free((void *)GP(const uint8_t, b->nright));
-            if (b->left) vc_free(GP(void, b->left));
-            if (b->right) vc_free(GP(void, b->right));
-            if (b->nunits) vc_free((void *)GP(const int16_t, b->nunits));
-        }
-    }
+    for (int32_t i = 0; i < n; i++) alt_clear_bucket(&out[i]);
     return -1;
 }
 
 void alt_units_load(void *stg, const uint16_t *name, int32_t n, GPTR(AltRules) *out) {
-    *out = 0;
+    if (out) GPSET(*out, (AltRules *)(void *)0);
+    if (!out || !stg || !name || n <= 0) return;
     void *stm = NULL;
-    vc_stg_open_stream(stg, name, &stm);
-    if (!stm) return;
+    if (vc_stg_open_stream(stg, name, &stm) < 0 || !stm) return;
     uint32_t size = 0;
-    vc_stm_read(stm, &size, 4, NULL);
-    char *buf = vc_malloc(size);
-    if (!buf) return;
-    vc_stm_read(stm, buf, size, NULL);
+    if (vc_stm_size(stm, &size) < 0) {
+        vc_com_release(stm);
+        return;
+    }
+    char *buf = size ? vc_malloc(size) : NULL;
+    if (size && !buf) {
+        vc_com_release(stm);
+        return;
+    }
+    uint32_t got = 0;
+    if (vc_stm_read(stm, buf, size, &got) < 0 || got != size) {
+        vc_free(buf);
+        vc_com_release(stm);
+        return;
+    }
     AltRules *r = vc_calloc((size_t)(uint32_t)n, sizeof(GPTR(AltBucket)));
-    GPSET(*out, r);
-    if (alt_parse(buf, n, (GPTR(AltBucket) *)(void *)r)) *out = 0;    // (the original also frees out itself)
+    if (!r) {
+        vc_free(buf);
+        vc_com_release(stm);
+        return;
+    }
+    if (alt_parse(buf, size, n, (GPTR(AltBucket) *)(void *)r) != 0) {
+        vc_free(r);
+        r = NULL;
+    }
+    vc_free(buf);
     vc_com_release(stm);
+    GPSET(*out, r);
 }
 
 void unit_voice_scan(UnitStage *u, int32_t voice, int32_t variant) {
@@ -108,6 +177,7 @@ void unit_voice_scan(UnitStage *u, int32_t voice, int32_t variant) {
 
 int32_t unit_init(UnitStage *u, uint8_t *qin, uint8_t *qout, void *stg, const uint8_t *voice, int32_t voice_idx,
                   int32_t variant, uint32_t hwnd, uint32_t msg) {
+    if (!u || !stg || !voice) return -1;
     GPSET(u->in, (struct Queue *)(void *)qin);
     GPSET(u->out, (struct Queue *)(void *)qout);
     uint32_t rate = *(const uint16_t *)(const void *)(voice + 0x8d6);
@@ -118,37 +188,77 @@ int32_t unit_init(UnitStage *u, uint8_t *qin, uint8_t *qout, void *stg, const ui
     u->notify_hwnd = hwnd;
     u->notify_msg = msg;
     void *stm = NULL;
-    vc_stg_open_stream(stg, DLLVAR(const uint16_t, 0x6371ef30), &stm);      // L"VcHeader"
+    int32_t hr = vc_stg_open_stream(stg, DLLVAR(const uint16_t, 0x6371ef30), &stm);      // L"VcHeader"
+    if (hr < 0 || !stm) return -1;
     u->amp = 0xffff;
     uint8_t *hdr = vc_malloc(0x8f8);
-    uint32_t got;
-    vc_stm_read(stm, hdr, 0x8f8, &got);
+    if (!hdr) {
+        vc_com_release(stm);
+        return -1;
+    }
+    uint32_t got = 0;
+    hr = vc_stm_read(stm, hdr, 0x8f8, &got);
     u->tree_mode = 1;
+    if (hr < 0 || got != 0x8f8) {
+        vc_free(hdr);
+        vc_com_release(stm);
+        return -1;
+    }
     if (memcmp(hdr, DLLVAR(const uint8_t, 0x6369f168), 16) == 0) u->tree_mode = 2;
     vc_free(hdr);
     vc_com_release(stm);
+    stm = NULL;
     GPTR(const NamedTable) *pn = &u->phone_names;
-    phoneset_load(stg, DLLVAR(const char, 0x63721b9c), (GPTR(NamedTable) *)pn);     // "PhoneFile"
+    hr = phoneset_load(stg, DLLVAR(const char, 0x63721b9c), (GPTR(NamedTable) *)pn);     // "PhoneFile"
     const NamedTable *ps = GP(const NamedTable, u->phone_names);
+    if (hr < 0 || !ps || ps->nzero <= 0 || ps->nzero > 150) return -1;
     u->senone_base = ps->nzero;
     u->sil_phone = named_index(ps, DLLVAR(const char, 0x6371c010));      // "SIL"
+    if (u->sil_phone < 0 || u->sil_phone >= ps->count) return -1;
     GPTR(SenoneTree) *pt = (GPTR(SenoneTree) *)&u->tree;
-    if (u->tree_mode == 1) senone_tree_load(stg, DLLVAR(const char, 0x63721b90), ps, pt);    // "TreeImage"
-    else senone_tree_load_old(stg, DLLVAR(const char, 0x63721b90), ps, pt);
+    if (u->tree_mode == 1) hr = senone_tree_load(stg, DLLVAR(const char, 0x63721b90), ps, pt);    // "TreeImage"
+    else hr = senone_tree_load_old(stg, DLLVAR(const char, 0x63721b90), ps, pt);
+    const SenoneTree *tree = GP(const SenoneTree, u->tree);
+    if (hr < 0 || !tree || !tree->phone_units || tree->nmodels < u->senone_base) return -1;
+    const uint32_t *units = (const uint32_t *)(const void *)GP(const uint16_t, tree->phone_units);
     for (int32_t i = 0; i < u->senone_base; i++) {
-        const int32_t *units = (const int32_t *)(const void *)GP(const uint16_t, GP(const SenoneTree, u->tree)->phone_units);
-        int32_t c = units[i + 1] - units[i];
-        if (c > 0) GPSET(u->stats[i], (SenStat *)vc_malloc((size_t)(uint32_t)c << 4));
-        else u->stats[i] = 0;
+        if (units[i + 1] < units[i] || units[i + 1] - units[i] > 0xffffu) return -1;
+        int32_t c = (int32_t)(units[i + 1] - units[i]);
+        if (c > 0) {
+            u->stats[i] = (SenStat *)vc_malloc((size_t)(uint32_t)c << 4);
+            if (!u->stats[i]) return -1;
+        } else u->stats[i] = 0;
     }
-    vc_stg_open_stream(stg, DLLVAR(const uint16_t, 0x63721b80), &stm);     // L"Senone"
+    hr = vc_stg_open_stream(stg, DLLVAR(const uint16_t, 0x63721b80), &stm);     // L"Senone"
+    if (hr < 0 || !stm) return -1;
     int32_t nrec = 0;
-    vc_stm_read(stm, &nrec, 4, &got);
+    hr = vc_stm_read(stm, &nrec, 4, &got);
+    if (hr < 0 || got != 4 || nrec < 0 || nrec > 0x100000) {
+        vc_com_release(stm);
+        return -1;
+    }
     for (int32_t k = 0; k < nrec; k++) {
         SenoneRec r;
-        vc_stm_read(stm, &r, 0x1c, &got);
-        int32_t p = named_index(GP(const NamedTable, u->phone_names), r.name);
-        SenStat *st = (SenStat *)GP(const SenStat, u->stats[p]) + (r.idx - 1);
+        hr = vc_stm_read(stm, &r, 0x1c, &got);
+        if (hr < 0 || got != 0x1c) {
+            vc_com_release(stm);
+            return -1;
+        }
+        char nm[9];
+        memcpy(nm, r.name, 8);
+        nm[8] = 0;
+        int32_t p = named_index(ps, nm);
+        if (p < 0 || p >= u->senone_base || p >= 150) {
+            vc_com_release(stm);
+            return -1;
+        }
+        SenStat *base = (SenStat *)(uintptr_t)GP(const SenStat, u->stats[p]);
+        int32_t c = (int32_t)(units[p + 1] - units[p]);
+        if (!base || c < 0 || r.idx < 1 || r.idx > c) {
+            vc_com_release(stm);
+            return -1;
+        }
+        SenStat *st = base + (r.idx - 1);
         st->_8 = r.c;
         memcpy(&st->scale, &r.a, 4);
         memcpy(&st->_4, &r.b, 4);

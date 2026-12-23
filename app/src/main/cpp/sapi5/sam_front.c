@@ -626,81 +626,160 @@ static float rf32(const uint8_t *p)
     return f;
 }
 
+/* Bounds-checked reads for the voice sections; malformed voice data must not read outside them. */
+static int se_range(size_t off, size_t len, size_t size) { return off <= size && len <= size - off; }
+static int32_t vr32(const uint8_t *s, size_t size, size_t off, int *ok)
+{
+    if (!s || !se_range(off, 4, size)) { *ok = 0; return 0; }
+    return r32(s + off);
+}
+static const char *vstr(const uint8_t *s, size_t size, size_t off)
+{
+    if (!s || off >= size || !memchr(s + off, 0, size - off)) return NULL;
+    return (const char *)(s + off);
+}
+
 static int voice_phone(const sam_tts *t, int type, int stressed)
 {
-    uint32_t size;
+    uint32_t size = 0;
     const uint8_t *s4 = sam_voice_section(t->voice, 4, &size);
-    int cnt = (int)(size / 8);
-    if (type < 0 || type >= cnt) return -1;
-    return r16(s4 + 2 * (type * 2 + (stressed ? cnt * 2 : 0)));
+    size_t cnt, at;
+    if (!s4 || type < 0) return -1;
+    cnt = size / 8;
+    if ((size_t)type >= cnt) return -1;
+    if (stressed) {
+        at = 2u * ((size_t)type * 2u + cnt * 2u);
+        if (!se_range(at, 2, size)) return -1;
+        return r16(s4 + at);
+    }
+    at = 2u * (size_t)type * 2u;
+    if (!se_range(at, 2, size)) return -1;
+    return r16(s4 + at);
 }
 
 static int phone_is_sil(const sam_tts *t, int ph)
 {
-    uint32_t size;
+    uint32_t size = 0;
     const uint8_t *s0 = sam_voice_section(t->voice, 0, &size);
-    const uint8_t *name = s0 + r32(s0 + r32(s0 + 0x1C) + 4 * ph);
-    return name[0] == '+' || ((name[0] == 'S' || name[0] == 's') && (name[1] == 'I' || name[1] == 'i') && (name[2] == 'L' || name[2] == 'l'));
+    int ok = 1;
+    const char *name;
+    int32_t tbl, off;
+    if (!s0 || ph < 0) return 0;
+    tbl = vr32(s0, size, 0x1C, &ok);
+    if (!ok || tbl < 0 || !se_range((size_t)tbl + (size_t)ph * 4u, 4, size)) return 0;
+    off = vr32(s0, size, (size_t)tbl + (size_t)ph * 4u, &ok);
+    if (!ok || off < 0) return 0;
+    name = vstr(s0, size, (size_t)off);
+    if (!name) return 0;
+    return name[0] == '+' || ((name[0] == 'S' || name[0] == 's') && (name[1] == 'I' || name[1] == 'i') &&
+                              (name[2] == 'L' || name[2] == 'l'));
 }
 
 static int tree_leaf(const sam_tts *t, int phone, int left, int right, int posbits)
 {
-    uint32_t size;
+    uint32_t size = 0;
     const uint8_t *s2 = sam_voice_section(t->voice, 2, &size);
-    const uint8_t *root = s2 + 0x134 + phone * 8, *nodes, *node, *qbase;
-    int lb, rb, half, qwords, guard = 0;
+    int ok = 1;
+    int32_t nodes_off, qbase_off, qwords, lb, rb, half, silph, rightfix;
+    const uint8_t *root, *nodes, *node, *ql;
+    int guard = 0;
+    if (!s2 || phone < 0 || !se_range(0x134u + (size_t)phone * 8u, 8, size)) return -1;
+    root = s2 + 0x134u + (size_t)phone * 8u;
     if (r16(root) == 0) return -1;
-    if (phone_is_sil(t, left)) left = r32(s2 + 0x28);
-    if (phone_is_sil(t, right)) right = r32(s2 + 0x28);
-    else if (r32(s2 + 0x2C) >= 0 && (posbits == 2 || posbits == 4)) right = r32(s2 + 0x2C);
-    lb = r32(s2 + 0x1C) + 4 + left;
-    rb = r32(s2 + 0x1C) + 4 + right;
-    half = r32(s2 + 4);
-    qbase = s2 + r32(s2 + 0x338);
-    qwords = r32(s2 + 0x33C);
-    nodes = s2 + r32(root + 4);
+    silph = vr32(s2, size, 0x28, &ok);
+    if (!ok) return -1;
+    if (phone_is_sil(t, left)) left = silph;
+    if (phone_is_sil(t, right)) right = silph;
+    else {
+        rightfix = vr32(s2, size, 0x2C, &ok);
+        if (!ok) return -1;
+        if (rightfix >= 0 && (posbits == 2 || posbits == 4)) right = rightfix;
+    }
+    lb = vr32(s2, size, 0x1C, &ok);
+    if (!ok || lb < 0 || lb > 100000000) return -1;
+    lb += 4 + left;
+    rb = lb - left + right; /* same as base + 4 + right */
+    half = vr32(s2, size, 4, &ok);
+    if (!ok || half <= 0) return -1;
+    qbase_off = vr32(s2, size, 0x338, &ok);
+    qwords = vr32(s2, size, 0x33C, &ok);
+    if (!ok || qbase_off < 0 || qwords <= 0 || (size_t)qwords > size / 4) return -1;
+    if (!se_range((size_t)qbase_off, (size_t)qwords * 4u, size)) return -1;
+    nodes_off = vr32(root, 8, 4, &ok);
+    if (!ok || nodes_off < 0 || (size_t)nodes_off >= size) return -1;
+    nodes = s2 + (size_t)nodes_off;
     node = nodes;
     while (guard++ < 10000) {
-        int yes = r16(node + 4), nxt = r16(node + 6);
-        const uint8_t *ql;
+        int yes, nxt;
+        size_t node_off;
+        int32_t ql_off;
+        if (node < nodes || !se_range((size_t)(node - s2), 10, size)) return -1;
+        yes = r16(node + 4); nxt = r16(node + 6);
         if (yes < 0) return nxt;
-        ql = s2 + r32(node);
+        ql_off = r32(node);
+        if (ql_off < 0 || !se_range((size_t)ql_off, 2, size)) return -1;
+        ql = s2 + (size_t)ql_off;
         for (;;) {
-            int q = (uint16_t)r16(ql);
-            const uint8_t *qb;
+            int q;
+            if (!se_range((size_t)(ql - s2), 2, size)) return -1;
+            q = (uint16_t)r16(ql);
             if (q == 0xFFFF) break;
-            qb = qbase + (size_t)q * qwords * 4;
-            if (((uint32_t)r32(qb) & (uint32_t)posbits) == (uint32_t)posbits &&
-                (((uint32_t)r32(qb + 4 * (lb / 32)) >> (lb % 32)) & 1) &&
-                (((uint32_t)r32(qb + 4 * (half + rb / 32)) >> (rb % 32)) & 1)) {
-                nxt = yes;
-                break;
+            {
+                size_t row_size = (size_t)qwords * 4u;
+                size_t row_off;
+                const uint8_t *qb;
+                if ((size_t)q > (SIZE_MAX - (size_t)qbase_off) / row_size) return -1;
+                row_off = (size_t)qbase_off + (size_t)q * row_size;
+                if (!se_range(row_off, row_size, size)) return -1;
+                qb = s2 + row_off;
+                if (((uint32_t)r32(qb) & (uint32_t)posbits) == (uint32_t)posbits &&
+                    lb / 32 < qwords && half + rb / 32 < qwords &&
+                    (((uint32_t)r32(qb + 4 * (lb / 32)) >> (lb % 32)) & 1) &&
+                    (((uint32_t)r32(qb + 4 * (half + rb / 32)) >> (rb % 32)) & 1)) {
+                    nxt = yes;
+                    break;
+                }
             }
             ql += 2;
         }
-        node = nodes + nxt * 10;
+        if (nxt < 0 || nxt > 1000000) return -1;
+        node_off = (size_t)nxt * 10u;
+        if (!se_range((size_t)(nodes - s2) + node_off, 10, size)) return -1;
+        node = nodes + node_off;
     }
     return -1;
 }
 
-static void select_units(const sam_tts *t, itemlist *l)
+static int select_units(const sam_tts *t, itemlist *l)
 {
-    uint32_t s0size, s1size, s2size;
+    uint32_t s0size = 0, s1size = 0, s2size = 0;
     const uint8_t *s0 = sam_voice_section(t->voice, 0, &s0size);
     const uint8_t *s1 = sam_voice_section(t->voice, 1, &s1size);
     const uint8_t *s2 = sam_voice_section(t->voice, 2, &s2size);
-    int sil = -1, i, n = l->n, base_sub = r32(s0 + 9 * 4), nph = r32(s0 + 0x24);
+    int sil = -1, i, n = l->n, ok = 1;
+    int32_t base_sub, nph, tab_off;
+    if (!s0 || !s1 || !s2) return -1;
+    base_sub = vr32(s0, s0size, 9 * 4, &ok);
+    nph = vr32(s0, s0size, 0x24, &ok);
+    if (!ok || nph < 0 || nph > 100000) return -1;
+    tab_off = vr32(s0, s0size, 0x1C, &ok);
+    if (!ok || tab_off < 0) return -1;
     for (i = 0; i < nph && sil < 0; i++) {
-        const uint8_t *name = s0 + r32(s0 + r32(s0 + 0x1C) + 4 * i);
-        if (!strcmp((const char *)name, "SIL")) sil = i;
+        int32_t off;
+        const char *name;
+        if (!se_range((size_t)tab_off + (size_t)i * 4u, 4, s0size)) return -1;
+        off = vr32(s0, s0size, (size_t)tab_off + (size_t)i * 4u, &ok);
+        if (!ok || off < 0) return -1;
+        name = vstr(s0, s0size, (size_t)off);
+        if (!name) return -1;
+        if (!strcmp(name, "SIL")) sil = i;
     }
-    (void)s0size;
-    (void)s1size;
-    (void)s2size;
     for (i = 0; i < n; i++) l->it[i].vphone = voice_phone(t, l->it[i].type, (l->it[i].flags & 0x40) != 0);
+
     for (i = 0; i < n; i++) {
         item *it = &l->it[i];
         int ph = it->vphone, left, right, nflags, posbits, leaf;
+        int32_t taboff, foff, units_off;
         const uint8_t *tab, *f;
         if (ph == sil || ph < 0) {
             it->unit = 0;
@@ -725,12 +804,31 @@ static void select_units(const sam_tts *t, itemlist *l)
             it->amp = 1.0f;
             continue;
         }
-        it->unit = r32(s2 + 0x34 + ph * 4) - base_sub + 1 + leaf;
-        tab = s1 + r32(s1 + ph * 4);
-        f = tab + leaf * 16;
+        if (!se_range(0x34u + (size_t)ph * 4u, 4, s2size)) return -1;
+        units_off = vr32(s2, s2size, 0x34u + (size_t)ph * 4u, &ok);
+        if (!ok) return -1;
+        {
+            int64_t unit = (int64_t)units_off - (int64_t)base_sub + 1 + (int64_t)leaf;
+            if (unit < 0 || unit >= sam_voice_units(t->voice)) {
+                it->unit = 0;
+                it->base = 0.01f;
+                it->amp = 1.0f;
+                continue;
+            }
+            it->unit = (int)unit;
+        }
+        if (!se_range((size_t)ph * 4u, 4, s1size)) return -1;
+        taboff = vr32(s1, s1size, (size_t)ph * 4u, &ok);
+        if (!ok || taboff < 0 || !se_range((size_t)taboff, 16, s1size)) return -1;
+        tab = s1 + (size_t)taboff;
+        foff = (int32_t)((size_t)taboff + (size_t)leaf * 16u);
+        if (leaf < 0 || (size_t)foff < (size_t)taboff || !se_range((size_t)foff, 16, s1size)) return -1;
+        f = s1 + (size_t)foff;
+        (void)tab;
         it->base = (float)((double)rf32(f) * (double)0.001f);
         it->amp = (float)sqrt((double)rf32(f + 12));
     }
+    return 0;
 }
 
 /* ============================================================================================ */
@@ -1587,9 +1685,17 @@ static void hold(const int16_t *pcm, size_t n, void *user)
 {
     sam_tts *t = user;
     if (t->output_error) return;
+    if (n > SIZE_MAX - t->npend) {
+        t->output_error = 1;
+        return;
+    }
     if (t->npend + n > t->pcap) {
-        size_t cap = (t->npend + n) * 2 + 1024;
-        int16_t *p = realloc(t->pend, sizeof(int16_t) * cap);
+        size_t need = t->npend + n, cap;
+        int16_t *p;
+        if (need > (SIZE_MAX - 1024u) / 2u) { t->output_error = 1; return; }
+        cap = need * 2u + 1024u;
+        if (cap > SIZE_MAX / sizeof(int16_t)) { t->output_error = 1; return; }
+        p = realloc(t->pend, sizeof(int16_t) * cap);
         if (!p) {
             t->output_error = 1;
             return;
@@ -1664,9 +1770,9 @@ static int speak_sentence(sam_tts *t, wordlist *l, sam_pcm_cb cb, void *user)
     pass0(l);
     pass1(l);
     pass2(t, l);
-    if (build_items(l, &il) != 0) return -1;
+    if (build_items(l, &il) != 0) { free(il.it); return -1; }
     position_flags(&il);
-    select_units(t, &il);
+    if (select_units(t, &il) != 0) { free(il.it); return -1; }
     if (o && o->pitch_offset != 0.0f)
         for (k = 0; k < il.n; k++) il.it[k].off += o->pitch_offset;
     durations(&il, o && o->sapi_rate > 0.0 ? o->sapi_rate : 1.0);
@@ -1763,12 +1869,14 @@ static int is_sonorant(int ph)
 
 int sam_tts_sing(sam_tts *t, const char *score, sam_pcm_cb cb, void *user)
 {
-    sing_note *notes = calloc(SING_MAX_NOTES, sizeof *notes);
+    sing_note *notes;
     wordlist l = {0};
     itemlist il = {0};
     double tempo = 100.0;
     const char *p = score;
     int nnotes = 0, rc = 0, k;
+    if (!t || !score || !cb) return -1;
+    notes = calloc(SING_MAX_NOTES, sizeof *notes);
     if (!notes) return -1;
     t->out_cb = cb;
     t->out_user = user;
@@ -1777,7 +1885,7 @@ int sam_tts_sing(sam_tts *t, const char *score, sam_pcm_cb cb, void *user)
     sam_synth_chunk_reset(t->synth);
     /* one line per word: "twin-kle C4 1 C4 1", "- 1" (rest), "tempo 120" */
     while (*p && rc == 0) {
-        char line[512], *tok[64];
+        char line[512], *tok[64] = {0};
         int nt = 0, i;
         size_t n = strcspn(p, "\r\n");
         if (n >= sizeof line) n = sizeof line - 1;
@@ -1797,6 +1905,7 @@ int sam_tts_sing(sam_tts *t, const char *score, sam_pcm_cb cb, void *user)
                 while (*s == ' ' || *s == '\t') s++;
             }
         }
+        if (nt == 0) continue;
         if (!strcmp(tok[0], "tempo") && nt > 1) {
             tempo = atof(tok[1]);
             if (tempo <= 0.0) tempo = 100.0;
@@ -1870,7 +1979,9 @@ int sam_tts_sing(sam_tts *t, const char *score, sam_pcm_cb cb, void *user)
     }
     if (rc == 0 && il.n > 0) {
         position_flags(&il);
-        select_units(t, &il);
+        if (select_units(t, &il) != 0) rc = -1;
+    }
+    if (rc == 0 && il.n > 0) {
         durations(&il, 1.0);
         /* fit each note: consonants keep their natural length; the vowel takes the rest, shared
          * with sustainable consonants after it (the r of "are", the l of "all", the n of "on") */

@@ -26,8 +26,8 @@ int hash_lookup(HashTable *t, const char *key, int32_t *out) {
         ch = (signed char)*++p;
     } while (ch);
     t->lookups++;
-    for (;;) {
-        if (!t->size) break;
+    for (uint32_t probes = 0;; probes++) {
+        if (!t->size || probes >= t->size) break;
         h %= t->size;
         const HashEntry *e = GP(const HashEntry, t->entries) + h;
         if (!e->key) break;
@@ -48,7 +48,10 @@ int named_index(const NamedTable *t, const char *key) {
     return v;
 }
 
-GPTR(void) named_item(const NamedTable *t, int i) { return GP(GPTR(void), t->items)[i]; }
+GPTR(void) named_item(const NamedTable *t, int i) {
+    if (!t || i < 0 || i >= t->count) return 0;
+    return GP(GPTR(void), t->items)[i];
+}
 
 int prefix_cmp(const char *a, const char *b, int32_t *n) {
     int la = (int)strlen(a), lb = (int)strlen(b);
@@ -237,8 +240,14 @@ done:
 void *calloc_n(uint32_t n, uint32_t size) { return n ? vc_calloc(n, size) : NULL; }
 
 char *str_dup0(const char *s) {
-    char *p = calloc_n(1, (uint32_t)strlen(s) + 1);
-    strcpy(p, s);
+    size_t n;
+    char *p;
+    if (!s) return NULL;
+    n = strlen(s) + 1u;
+    if (n > UINT32_MAX) return NULL;
+    p = calloc_n(1, (uint32_t)n);
+    if (!p) return NULL;
+    memcpy(p, s, n);
     return p;
 }
 
@@ -305,7 +314,10 @@ NamedTable *phoneset_new(int32_t n) {
 }
 
 void phoneset_set(NamedTable *ps, const char *name, int32_t idx, int32_t base, int32_t kind, int32_t nparts) {
-    char *dup = str_dup0(name);
+    char *dup;
+    if (!ps || !name || idx < 0 || idx >= ps->count) return;
+    dup = str_dup0(name);
+    if (!dup) return;
     hash_add_grow(GP(HashTable, ps->names), dup, idx);
     GPSET(GP(GPTR(void), ps->items)[idx], (void *)dup);
     GP(uint8_t, ps->base)[idx] = (uint8_t)base;
@@ -313,8 +325,12 @@ void phoneset_set(NamedTable *ps, const char *name, int32_t idx, int32_t base, i
     GP(int32_t, ps->kind)[idx] = kind;
 }
 
-int32_t phoneset_kind(const NamedTable *ps, int32_t i) { return GP(int32_t, ps->kind)[i]; }
-int32_t phoneset_nparts(const NamedTable *ps, int32_t i) { return GP(uint8_t, ps->nparts)[i]; }
+int32_t phoneset_kind(const NamedTable *ps, int32_t i) {
+    return ps && i >= 0 && i < ps->count ? GP(int32_t, ps->kind)[i] : 0;
+}
+int32_t phoneset_nparts(const NamedTable *ps, int32_t i) {
+    return ps && i >= 0 && i < ps->count ? GP(uint8_t, ps->nparts)[i] : 0;
+}
 
 int32_t phone_spec_split(const char *s, char *a, char *b, char *c, char *d) {
     *a = *b = *c = *d = 0;
@@ -380,21 +396,23 @@ int32_t phoneset_load(void *stg, const char *name, GPTR(NamedTable) *out) {
         vc_com_release(stm);
         return (int32_t)0x8007000eu;
     }
-    vc_stm_read(stm, buf, size + 1, NULL);
+    vc_stm_read(stm, buf, size, NULL);
     buf[size] = 0;
     vc_com_release(stm);
     int32_t idx = 0, base = 0, kind = 0, parts = 0, lines = 0;
     for (const char *q = buf; *q; q++)
         if (*q == '\r') lines++;
     NamedTable *ps = phoneset_new(lines);
+    if (!ps) { vc_free(buf); return (int32_t)0x8007000eu; }
+    ps->count = lines;
     GPSET(*out, ps);
     GPSET(ps->name, name);
     char tok[0xa0];
     for (char *q = buf; *q;) {
         int32_t *v[4] = { &kind, &parts, &base, &idx };
+        char *cr = strchr(q, '\r');
+        if (!cr) break;
         scan_phone_line(q, tok, v);
-        while (*q != '\r') q++;
-        q += 2;
         if (kind == 0) ps->nzero++;
         int32_t np = 1;
         if (kind == -2) {
@@ -402,6 +420,8 @@ int32_t phoneset_load(void *stg, const char *name, GPTR(NamedTable) *out) {
             np = parts;
         }
         phoneset_set(ps, tok, idx, base, kind, np);
+        q = cr + 1;
+        if (*q == '\n') q++;
     }
     vc_free(buf);
     int32_t n2 = idx++;
@@ -415,6 +435,7 @@ int32_t phoneset_load(void *stg, const char *name, GPTR(NamedTable) *out) {
             idx++;
         }
     }
+    if (idx > ps->count) idx = ps->count;
     ps->count = idx;
     for (int32_t i = 0; i < ps->count; i++) {
         if (i == GP(uint8_t, ps->base)[i]) {

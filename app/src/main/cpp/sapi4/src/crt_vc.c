@@ -1,3 +1,6 @@
+#ifndef _DEFAULT_SOURCE
+#define _DEFAULT_SOURCE
+#endif
 #include "crt_vc.h"
 #include <stdio.h>
 #include <string.h>
@@ -150,7 +153,8 @@ uint32_t vc_GetFileSize(uint32_t h) {
 }
 int32_t vc_ReadFile(uint32_t h, void *buf, uint32_t n, uint32_t *got) {
     FILE *f = vc_file(h);
-    if (!f) { vc_last_error = 6; return 0; }
+    if (got) *got = 0;
+    if (!f || !got || (!buf && n)) { vc_last_error = 6; return 0; }
     *got = (uint32_t)fread(buf, 1, n, f);
     return 1;
 }
@@ -189,36 +193,50 @@ void *vc_stg_open_mem(const void *data, size_t len) {
 int32_t vc_stg_open_stream(void *stg, const uint16_t *name, void **stm) {
     VcObj *s = stg;
     char n[64];
-    int k = 0;
+    int k = 0, i;
+    if (stm) *stm = NULL;
+    if (!s || !s->f || !s->f->ents || !name || !stm || s->dir >= s->f->nents) return (int32_t)0x80030002u;
     for (; name[k] && k < 63; k++) n[k] = (char)name[k];
     n[k] = 0;
-    *stm = NULL;
-    int i = cfb_find(s->f, s->f->ents[s->dir].child, n);
-    if (i < 0 || s->f->ents[i].type != 2) return (int32_t)0x80030002u;     // STG_E_FILENOTFOUND
-    VcObj *o = vc_obj(2, s->f, (uint32_t)i);
-    s->f->refs++;
-    o->data = cfb_stream(s->f, &s->f->ents[i], &o->len);
-    *stm = o;
+    i = cfb_find(s->f, s->f->ents[s->dir].child, n);
+    if (i < 0 || (uint32_t)i >= s->f->nents || s->f->ents[i].type != 2) return (int32_t)0x80030002u;     // STG_E_FILENOTFOUND
+    {
+        VcObj *o = vc_obj(2, s->f, (uint32_t)i);
+        if (!o) return (int32_t)0x8007000eu;
+        o->data = cfb_stream(s->f, &s->f->ents[i], &o->len);
+        if (!o->data) { free(o); return (int32_t)0x80030002u; }
+        s->f->refs++;
+        *stm = o;
+    }
     return 0;
 }
 int32_t vc_stm_read(void *stm, void *buf, uint32_t n, uint32_t *got) {
     VcObj *o = stm;
-    size_t k = o->pos < o->len ? o->len - o->pos : 0;
+    size_t k;
+    if (got) *got = 0;
+    if (!o || !o->data) return (int32_t)0x80030002u;
+    k = o->pos < o->len ? o->len - o->pos : 0;
     if (k > n) k = n;
-    memcpy(buf, o->data + o->pos, k);
-    o->pos += k;
+    if (k) {
+        if (!buf) return (int32_t)0x8007000eu;
+        memcpy(buf, o->data + o->pos, k);
+        o->pos += k;
+    }
     if (got) *got = (uint32_t)k;
     return 0;       // (S_OK even on a short read, as OLE's)
 }
 int32_t vc_stm_size(void *stm, uint32_t *size) {
+    if (!stm || !size) return (int32_t)0x80030002u;
     *size = (uint32_t)((VcObj *)stm)->len;
     return 0;
 }
 int32_t vc_stm_seek(void *stm, int32_t move, uint32_t origin, uint32_t *pos) {
     VcObj *o = stm;
-    int64_t base = origin == 0 ? 0 : origin == 1 ? (int64_t)o->pos : (int64_t)o->len;
-    int64_t np = base + move;
-    if (np < 0) return (int32_t)0x80030019u;       // STG_E_INVALIDFUNCTION
+    int64_t base, np;
+    if (!o) return (int32_t)0x80030002u;
+    base = origin == 0 ? 0 : origin == 1 ? (int64_t)o->pos : (int64_t)o->len;
+    np = base + move;
+    if (np < 0 || np > UINT32_MAX) return (int32_t)0x80030019u;       // STG_E_INVALIDFUNCTION
     o->pos = (size_t)np;
     if (pos) *pos = (uint32_t)np;
     return 0;
@@ -230,6 +248,9 @@ int32_t vc_StgOpenStorage(const uint16_t *path, uint32_t mode, void **stg) {
     (void)mode;
     char p[1024];
     size_t k = 0;
+    if (!stg) return (int32_t)0x80030002u;
+    *stg = NULL;
+    if (!path) return (int32_t)0x80030002u;
     for (; path[k] && k < sizeof p - 1; k++) p[k] = path[k] == '\\' ? '/' : (char)path[k];
     p[k] = 0;
     if (vc_files) {

@@ -2,6 +2,7 @@
 // durations and pitch. The stage object is large; only the fields decompiled code touches are named.
 #pragma once
 #include "gptr.h"
+#include <stddef.h>
 #include "containers.h"
 #include "senone.h"
 #include "queue.h"
@@ -101,8 +102,8 @@ typedef struct AltRules { GPTR(const AltBucket) bucket[256]; } AltRules;
 typedef struct SenoneRec { char name[8]; int32_t idx; int32_t a, b; float c, d; } SenoneRec;
 // @0x63685847 stdcall: if flag, a count byte then that many int16 at *pp (skipped); else none
 void alt_arg(int32_t flag, const char **pp, uint8_t *count, GPTR(const int16_t) *ptr);
-// @0x6368587f stdcall: n buckets of rules from the AltUnits stream's bytes; 0, or -1 out of memory
-int32_t alt_parse(const char *buf, int32_t n, GPTR(AltBucket) *out);
+// n buckets of rules from the AltUnits stream's bytes (size bytes long); 0, or -1 on a bad stream/OOM
+int32_t alt_parse(const char *buf, size_t size, int32_t n, GPTR(AltBucket) *out);
 // @0x63685b25 stdcall: the AltUnits stream into *out (n buckets), or 0 if the voice has none
 void alt_units_load(void *stg, const uint16_t *name, int32_t n, GPTR(AltRules) *out);
 // @0x636856db thiscall: the voice variant's records looked through (nothing is kept)

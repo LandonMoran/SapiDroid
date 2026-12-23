@@ -996,7 +996,7 @@ uint32_t vm_main(int inst, int32_t mode, int32_t s, int16_t *pend) {
                     if (!counts[ca[r->kind]]) continue;
                     SUBPC(r->kind);
                     *A = 0;
-                    TRY(r->kind, r->left);
+                    (void)TRY(r->kind, r->left);
                 }
                 r->left = (int16_t)(r->left + (r->max == -2 ? 1 : r->max + 1));
             }
@@ -1011,7 +1011,7 @@ uint32_t vm_main(int inst, int32_t mode, int32_t s, int16_t *pend) {
                     if (!counts[ca[r->kind]]) continue;
                     SUBPC(r->kind);
                     *A = 0;
-                    TRY(r->kind, r->left);
+                    (void)TRY(r->kind, r->left);
                     p = r->left;
                 }
                 r->left = --p;

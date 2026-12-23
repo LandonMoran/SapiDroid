@@ -20,6 +20,7 @@
 
 typedef struct {
     int dim;
+    int count;           /* entries that fit in the synth section */
     const uint8_t *data; /* dim floats per entry */
 } codebook;
 
@@ -73,11 +74,26 @@ static float rd_f32(const uint8_t *p)
 
 static float *copy_floats(const uint8_t *p, int n)
 {
-    float *out = malloc(sizeof(float) * (size_t)n);
+    float *out;
     int i;
+    if (n < 0 || (size_t)n > SIZE_MAX / sizeof(float)) return NULL;
+    out = malloc(sizeof(float) * (size_t)n);
     if (!out) return NULL;
     for (i = 0; i < n; i++) out[i] = rd_f32(p + 4 * i);
     return out;
+}
+
+/* Copy n little-endian floats at byte offset off of the synth section, rejecting bad ranges. */
+static float *copy_synth_floats(const uint8_t *synth, size_t synth_size, int32_t off, int n)
+{
+    if (off < 0 || n < 0) return NULL;
+    if ((size_t)off > synth_size || (size_t)n > (synth_size - (size_t)off) / 4) return NULL;
+    return copy_floats(synth + off, n);
+}
+
+static int range_ok(size_t off, size_t len, size_t size)
+{
+    return off <= size && len <= size - off;
 }
 
 static float cb_get(const codebook *cb, int idx, int k)
@@ -99,11 +115,20 @@ static int load_codebooks(sam_voice *v, int count_off, int table_off, codebook *
 {
     int i, count = rd_i32(v->synth + count_off);
     if (count < 0 || count > MAX_CB) return fail(err, errlen, "bad codebook count");
+    if (!range_ok((size_t)table_off, (size_t)count * 12, v->synth_size))
+        return fail(err, errlen, "bad codebook table");
     for (i = 0; i < count; i++) {
         const uint8_t *e = v->synth + table_off + i * 12;
         int dim = rd_i32(e), off = rd_i32(e + 4);
-        if (dim <= 0 || off < 0 || (size_t)off >= v->synth_size) return fail(err, errlen, "bad codebook");
+        size_t entry_bytes, entries;
+        if (dim <= 0 || dim > 4096 || off < 0 || (size_t)off >= v->synth_size)
+            return fail(err, errlen, "bad codebook");
+        entry_bytes = (size_t)dim * 4;
+        entries = (v->synth_size - (size_t)off) / entry_bytes;
+        if (!entries) return fail(err, errlen, "bad codebook");
+        if (entries > 256) entries = 256;   /* an index is one byte */
         out[i].dim = dim;
+        out[i].count = (int)entries;
         out[i].data = v->synth + off;
     }
     *n = count;
@@ -153,9 +178,18 @@ static sam_voice *voice_from(uint8_t *file, size_t size, char *err, size_t errle
         sam_voice_free(v);
         return NULL;
     }
+    for (int i = 0; i < 5; i++) {
+        uint32_t o = rd_u32(v->file + 0x18 + (size_t)i * 8);
+        uint32_t z = rd_u32(v->file + 0x1C + (size_t)i * 8);
+        if (!range_ok(o, z, v->size)) {
+            fail(err, errlen, "bad section table");
+            sam_voice_free(v);
+            return NULL;
+        }
+    }
     off3 = rd_u32(v->file + 0x18 + 3 * 8);
     size3 = rd_u32(v->file + 0x1C + 3 * 8);
-    if ((size_t)off3 + size3 > v->size || size3 < 0x4B0) {
+    if (!range_ok(off3, size3, v->size) || size3 < 0x4B0) {
         fail(err, errlen, "bad synth section");
         sam_voice_free(v);
         return NULL;
@@ -167,7 +201,9 @@ static sam_voice *voice_from(uint8_t *file, size_t size, char *err, size_t errle
     v->fft_n = rd_i32(v->synth + 0x49C);
     v->fft_log2 = rd_i32(v->synth + 0x4A0);
     v->n_units = rd_i32(v->synth + 0x490);
-    if (v->order <= 0 || v->order > 30 || v->fft_n <= 0 || v->fft_n > 512 || (1 << v->fft_log2) != v->fft_n) {
+    if (v->rate <= 0 || v->rate > 192000 || v->order <= 0 || v->order > 30 || v->fft_n <= 0 ||
+        v->fft_n > 512 || v->fft_log2 < 0 || v->fft_log2 > 9 || (1 << v->fft_log2) != v->fft_n ||
+        v->n_units < 0 || v->n_units > 1000000) {
         fail(err, errlen, "unsupported voice parameters");
         sam_voice_free(v);
         return NULL;
@@ -178,12 +214,36 @@ static sam_voice *voice_from(uint8_t *file, size_t size, char *err, size_t errle
         sam_voice_free(v);
         return NULL;
     }
-    v->unit_tab = v->synth + rd_i32(v->synth + 0x494);
-    v->sine = copy_floats(v->synth + rd_i32(v->synth + 0x4A4), 2 * v->fft_n);
-    v->window = copy_floats(v->synth + rd_i32(v->synth + 0x4A8), v->fft_n);
-    v->noise = copy_floats(v->synth + rd_i32(v->synth + 0x4AC), v->rate);
+    {
+        int lsf_total = 0;
+        for (int i = 0; i < v->n_lsf; i++) {
+            if (v->lsf[i].dim > 32 - lsf_total) {
+                fail(err, errlen, "bad LSF codebook dimensions");
+                sam_voice_free(v);
+                return NULL;
+            }
+            lsf_total += v->lsf[i].dim;
+        }
+        if (lsf_total != v->order) {
+            fail(err, errlen, "bad LSF codebook dimensions");
+            sam_voice_free(v);
+            return NULL;
+        }
+    }
+    {
+        int32_t ut = rd_i32(v->synth + 0x494);
+        if (ut < 0 || !range_ok((size_t)ut, (size_t)v->n_units * 4, v->synth_size)) {
+            fail(err, errlen, "bad unit table");
+            sam_voice_free(v);
+            return NULL;
+        }
+        v->unit_tab = v->synth + ut;
+    }
+    v->sine = copy_synth_floats(v->synth, v->synth_size, rd_i32(v->synth + 0x4A4), 2 * v->fft_n);
+    v->window = copy_synth_floats(v->synth, v->synth_size, rd_i32(v->synth + 0x4A8), v->fft_n);
+    v->noise = copy_synth_floats(v->synth, v->synth_size, rd_i32(v->synth + 0x4AC), v->rate);
     if (!v->sine || !v->window || !v->noise) {
-        fail(err, errlen, "out of memory");
+        fail(err, errlen, "bad voice table or out of memory");
         sam_voice_free(v);
         return NULL;
     }
@@ -208,10 +268,11 @@ int sam_voice_rate(const sam_voice *v) { return v->rate; }
 const uint8_t *sam_voice_section(const sam_voice *v, int index, uint32_t *size)
 {
     uint32_t off, sz;
-    if (index < 0 || index > 4) return NULL;
-    off = rd_u32(v->file + 0x18 + index * 8);
-    sz = rd_u32(v->file + 0x1C + index * 8);
-    if ((size_t)off + sz > v->size) return NULL;
+    if (size) *size = 0;
+    if (!v || !v->file || index < 0 || index > 4) return NULL;
+    off = rd_u32(v->file + 0x18 + (size_t)index * 8);
+    sz = rd_u32(v->file + 0x1C + (size_t)index * 8);
+    if (!range_ok(off, sz, v->size)) return NULL;
     if (size) *size = sz;
     return v->file + off;
 }
@@ -221,15 +282,18 @@ int sam_voice_units(const sam_voice *v) { return v->n_units; }
 /* unit decoding                                                                                */
 
 /* FUN_5ed57ea2: signed bytes; 0x7F / 0x80 continue into the following byte. */
-static const uint8_t *read_escaped(const uint8_t *p, int n, float *out)
+static const uint8_t *read_escaped(const uint8_t *p, const uint8_t *end, int n, float *out)
 {
     int k;
     for (k = 0; k < n; k++) {
-        int8_t c = (int8_t)*p;
+        int8_t c;
+        if (p >= end) return NULL;
+        c = (int8_t)*p;
         if (c == 127 || c == -128) {
             float acc = (float)c;
-            while ((int8_t)*p == c) {
+            while (p < end && (int8_t)*p == c) {
                 p++;
+                if (p >= end) return NULL;
                 acc = (float)((double)(int8_t)*p + acc);
             }
             out[k] = acc;
@@ -415,69 +479,96 @@ int sam_unit_decode(const sam_voice *v, int index, int *noise_pos, sam_unit *u)
 /* whisper (SAPI 4 msttssyn): every frame takes the unvoiced (noise) path and is marked unvoiced */
 static int unit_decode_uncached(const sam_voice *v, int index, int *noise_pos, sam_unit *u, int whisper)
 {
-    const int N = v->fft_n, order = v->order;
-    const uint8_t *p;
+    int N, order;
+    const uint8_t *p, *end;
     float spec[512], buf[512], lsf[32];
-    int f, total = 0, pos = 0;
+    int f, pos = 0, total = 0;
+    if (!v || !noise_pos || !u) return -1;
     memset(u, 0, sizeof *u);
-    if (index < 0 || index >= v->n_units) return -1;
-    p = v->synth + rd_i32(v->unit_tab + 4 * index);
+    N = v->fft_n; order = v->order;
+    if (index < 0 || index >= v->n_units || !v->unit_tab) return -1;
+    if (v->fft_n <= 0 || v->fft_n > 512 || v->order <= 0 || v->order > 30 || !v->sine) return -1;
+    int32_t uoff = rd_i32(v->unit_tab + (size_t)4 * (size_t)index);
+    if (uoff < 0 || !range_ok((size_t)uoff, 4, v->synth_size)) goto fail;
+    p = v->synth + (size_t)uoff;
+    end = v->synth + v->synth_size;
     u->nframes = rd_i32(p);
     u->order = order;
     p += 4;
-    if (u->nframes <= 0 || u->nframes > 4096) return -1;
-    u->periods = malloc(sizeof(float) * u->nframes);
-    u->lpc = malloc(sizeof(float) * u->nframes * (order + 1));
-    u->gains = malloc(sizeof(float) * u->nframes);
-    u->lsf = malloc(sizeof(float) * u->nframes * order);
-    if (!u->periods || !u->lpc || !u->gains || !u->lsf) {
-        sam_unit_free(u);
-        return -1;
+    if (u->nframes <= 0 || u->nframes > 4096) goto fail;
+    u->periods = malloc(sizeof(float) * (size_t)u->nframes);
+    u->lpc = malloc(sizeof(float) * (size_t)u->nframes * (size_t)(order + 1));
+    u->gains = malloc(sizeof(float) * (size_t)u->nframes);
+    u->lsf = malloc(sizeof(float) * (size_t)u->nframes * (size_t)order);
+    if (!u->periods || !u->lpc || !u->gains || !u->lsf) goto fail;
+    p = read_escaped(p, end, u->nframes, u->periods);
+    if (!p) goto fail;
+    {
+        int64_t sum = 0;
+        for (f = 0; f < u->nframes; f++) {
+            float per = u->periods[f];
+            int n;
+            if (!isfinite(per) || fabsf(per) > 100000.0f) goto fail;
+            n = (int)fabsf(per);
+            if (n < 0 || n > v->rate) goto fail;
+            sum += n;
+            if (sum > 10000000) goto fail;
+        }
+        total = (int)sum;
     }
-    p = read_escaped(p, u->nframes, u->periods);
     for (f = 0; f < u->nframes; f++) {
         int i, k, n = 0;
         for (i = 0; i < v->n_lsf; i++) {
-            int idx = *p++;
-            for (k = 0; k < v->lsf[i].dim; k++) lsf[n++] = cb_get(&v->lsf[i], idx, k);
+            int idx;
+            const codebook *cb = &v->lsf[i];
+            if (p >= end) goto fail;
+            idx = *p++;
+            if (idx < 0 || idx >= cb->count || cb->dim <= 0 || n + cb->dim > order) goto fail;
+            for (k = 0; k < cb->dim; k++) lsf[n++] = cb_get(cb, idx, k);
         }
-        memcpy(u->lsf + f * order, lsf, sizeof(float) * order);
-        lsf_to_lpc(lsf, order, u->lpc + f * (order + 1));
+        if (n != order) goto fail;
+        memcpy(u->lsf + (size_t)f * (size_t)order, lsf, sizeof(float) * (size_t)order);
+        lsf_to_lpc(lsf, order, u->lpc + (size_t)f * (size_t)(order + 1));
     }
-    for (f = 0; f < u->nframes; f++) {
-        u->gains[f] = rd_f32(p + 4 * f);
-        total += (int)fabsf(u->periods[f]);
-    }
-    p += 4 * u->nframes;
+    if ((size_t)(end - p) < (size_t)u->nframes * 4 || (size_t)u->nframes > SIZE_MAX / 4) goto fail;
+    for (f = 0; f < u->nframes; f++) u->gains[f] = rd_f32(p + 4 * (size_t)f);
+    p += 4 * (size_t)u->nframes;
     u->total = total;
     u->exc = calloc((size_t)total + 1, sizeof(float));
-    if (!u->exc) {
-        sam_unit_free(u);
-        return -1;
-    }
+    if (!u->exc) goto fail;
     memset(spec, 0, sizeof spec);
     if (whisper)
         for (f = 0; f < u->nframes; f++) u->periods[f] = -fabsf(u->periods[f]);
     for (f = 0; f < u->nframes; f++) {
         int n = (int)fabsf(u->periods[f]);
         float *out = u->exc + pos;
+        if (n < 0 || n > v->rate || pos > total - n) goto fail;
         if (u->periods[f] <= 0.0f) {
             /* unvoiced: running noise buffer scaled by gain * 0.02 */
             double g = (double)u->gains[f] * (double)0.02f;
             int i;
-            if (*noise_pos + n >= v->rate) *noise_pos = 0;
+            if (!v->noise || v->rate <= 0) goto fail;
+            if (*noise_pos < 0 || *noise_pos + n >= v->rate) *noise_pos = 0;
+            if ((long long)*noise_pos + n > v->rate) goto fail;
             for (i = 0; i < n; i++) out[i] = (float)(g * v->noise[*noise_pos + i]);
             *noise_pos += n;
         } else {
             int delta = v->n_dexc && f > 0 && u->periods[f - 1] >= 0.0f;
             const codebook *books = delta ? v->dexc : v->exc;
             int nb = delta ? v->n_dexc : v->n_exc, b, bin = 1, m, i;
-            if (!delta) memset(spec, 0, sizeof(float) * N);
+            if (!delta) memset(spec, 0, sizeof(float) * (size_t)N);
             for (b = 0; b < nb; b++) {
-                int idx = *p++, half = books[b].dim / 2;
+                int idx, half;
+                if (p >= end) goto fail;
+                idx = *p++;
+                half = books[b].dim / 2;
+                if (idx < 0 || idx >= books[b].count || books[b].dim < 2 || half <= 0 || bin < 0 || bin > N) goto fail;
                 for (i = 0; i < half; i++) {
-                    float re = cb_get(&books[b], idx, i), im = cb_get(&books[b], idx, half + i);
                     int lo = bin + i, hi = N - bin - half + 1 + i;
+                    float re, im;
+                    if ((unsigned)lo >= (unsigned)N || (unsigned)hi >= (unsigned)N) goto fail;
+                    re = cb_get(&books[b], idx, i);
+                    im = cb_get(&books[b], idx, half + i);
                     if (delta) {
                         spec[lo] = (float)((double)re + spec[lo]);
                         spec[hi] = (float)((double)im + spec[hi]);
@@ -488,7 +579,7 @@ static int unit_decode_uncached(const sam_voice *v, int index, int *noise_pos, s
                 }
                 bin += half;
             }
-            memcpy(buf, spec, sizeof(float) * N);
+            memcpy(buf, spec, sizeof(float) * (size_t)N);
             ifft_split_radix(buf, N, v->fft_log2, v->sine);
             for (i = 0; i < N; i++) buf[i] = (float)((double)u->gains[f] * buf[i]); /* FUN_5ed586f2 */
             /* FUN_5ed5867c: wrap the centred pulse into one period */
@@ -499,7 +590,11 @@ static int unit_decode_uncached(const sam_voice *v, int index, int *noise_pos, s
         }
         pos += n;
     }
+    if (pos != total) goto fail;
     return 0;
+fail:
+    sam_unit_free(u);
+    return -1;
 }
 
 /* Decoded units repeat across segments and utterances.  Everything except the unvoiced noise
@@ -525,6 +620,7 @@ static int unit_decode(const sam_voice *v, int index, int *noise_pos, sam_unit *
     unsigned slot = ((unsigned)index * 2654435761u >> 24) ^ (whisper ? 0x5Au : 0u);
     sam_unit_cache *c = (const sam_voice *)v ? (sam_unit_cache *)v->ucache[slot & 255u] : NULL;
     int f, pos;
+    if (!v || !u || !noise_pos) return -1;
     if (!c || c->index != index || c->whisper != whisper) {
         int rc = unit_decode_uncached(v, index, noise_pos, u, whisper);
         if (rc == 0) {
@@ -534,6 +630,7 @@ static int unit_decode(const sam_voice *v, int index, int *noise_pos, sam_unit *
         }
         return rc;
     }
+    if (c->nframes <= 0 || c->total < 0) return -1;
     memset(u, 0, sizeof *u);
     u->nframes = c->nframes; u->order = c->order; u->total = c->total;
     u->periods = malloc(sizeof(float) * (size_t)c->nframes);
@@ -552,10 +649,13 @@ static int unit_decode(const sam_voice *v, int index, int *noise_pos, sam_unit *
     memcpy(u->exc, c->exc, sizeof(float) * ((size_t)c->total + 1));
     for (f = 0, pos = 0; f < u->nframes; f++) {
         int n = (int)fabsf(u->periods[f]);
+        if (n < 0 || n > v->rate || pos > u->total - n) { sam_unit_free(u); return -1; }
         if (u->periods[f] <= 0.0f) {
             double g = (double)u->gains[f] * (double)0.02f;
             int i;
-            if (*noise_pos + n >= v->rate) *noise_pos = 0;
+            if (!v->noise || v->rate <= 0) { sam_unit_free(u); return -1; }
+            if (*noise_pos < 0 || *noise_pos + n >= v->rate) *noise_pos = 0;
+            if ((long long)*noise_pos + n > v->rate) { sam_unit_free(u); return -1; }
             for (i = 0; i < n; i++) u->exc[pos + i] = (float)(g * v->noise[*noise_pos + i]);
             *noise_pos += n;
         }
@@ -609,7 +709,9 @@ void sam_params_default(sam_params *p)
 
 sam_synth *sam_synth_new(const sam_voice *v, const sam_params *p)
 {
-    sam_synth *s = calloc(1, sizeof *s);
+    sam_synth *s;
+    if (!v) return NULL;
+    s = calloc(1, sizeof *s);
     if (!s) return NULL;
     s->v = v;
     if (p) s->p = *p;
@@ -653,9 +755,13 @@ static double knot_interp(const sam_segment *g, const float *vals, double x)
 /* FUN_5ed42afd: fit a pulse of src_n samples into dst_n samples, tapering with the window */
 static void fit_period(const float *src, int src_n, float *dst, int dst_n, const float *win, int win_n)
 {
-    int m = src_n < dst_n ? src_n : dst_n, i;
-    double step = (double)win_n / m, acc = 0.5;
-    memset(dst, 0, sizeof(float) * dst_n);
+    int m, i;
+    double step, acc = 0.5;
+    if (dst_n <= 0) return;
+    if (src_n <= 0) { memset(dst, 0, sizeof(float) * (size_t)dst_n); return; }
+    m = src_n < dst_n ? src_n : dst_n;
+    step = (double)win_n / m;
+    memset(dst, 0, sizeof(float) * (size_t)dst_n);
     dst[0] = src[0];
     for (i = 1; i < m; i++) {
         double w;
@@ -787,14 +893,22 @@ void sam_synth_chunk_reset(sam_synth *s) { s->chunk_pos = 0; }
 /* Speak_NextSentence + Synth_RenderChunk (FUN_5ed42f7f / FUN_5ed43499). */
 int sam_synth_segment(sam_synth *s, const sam_segment *g_in, sam_pcm_cb cb, void *user)
 {
-    const sam_voice *v = s->v;
-    const double sr = (double)(float)(s->p.out_rate > 0 ? s->p.out_rate : v->rate);
-    sam_segment g = *g_in;
+    const sam_voice *v;
+    double sr;
+    sam_segment g;
     sam_unit u;
-    int *offs, *frame, *len, max_e, n_e, e, tsamp = 0, i;
-    unsigned char *rev;
+    int *offs = NULL, *frame = NULL, *len = NULL, max_e = 0, n_e, e, tsamp = 0, i;
+    unsigned char *rev = NULL;
     float rate, *out;
-    size_t n_out = 0, cap;
+    size_t n_out = 0, cap = 0;
+    if (!s || !g_in || !cb || !s->v) return -1;
+    v = s->v;
+    if (s->p.out_rate < 0 || s->p.out_rate > 192000) return -1;
+    sr = (double)(float)(s->p.out_rate > 0 ? s->p.out_rate : v->rate);
+    if (!(sr > 0.0) || !isfinite(sr)) return -1;
+    g = *g_in;
+    if (!isfinite(g.dur) || g.dur < 0.0f || g.dur > 3600.0f) return -1;
+    memset(&u, 0, sizeof u);
 
     if (s->p.speed > 0.0f && s->p.speed != 1.0f) {
         g.dur = (float)((double)g.dur / s->p.speed);
@@ -806,7 +920,10 @@ int sam_synth_segment(sam_synth *s, const sam_segment *g_in, sam_pcm_cb cb, void
         for (i = 0; i < g.n_knots; i++) g.f0[i] = (float)((double)g.f0[i] * s->p.pitch_scale);
 
     if (g.unit == 0) { /* silence: zero samples, reset the filter */
-        int n = (int)(sr * (double)g.dur);
+        double dn = sr * (double)g.dur;
+        int n;
+        if (!isfinite(dn) || dn < 0.0 || dn > 100000000.0) return -1;
+        n = (int)dn;
         memset(s->mem, 0, sizeof(float) * (v->order + 1));
         out = scratch(s, (size_t)n + 1);
         if (!out) return -1;
@@ -817,14 +934,20 @@ int sam_synth_segment(sam_synth *s, const sam_segment *g_in, sam_pcm_cb cb, void
     }
     if (g.n_knots < 2 || g.n_knots > SAM_MAX_KNOTS) return -1;
     if (unit_decode(v, g.unit, &s->noise_pos, &u, s->p.whisper) != 0) return -1;
+    if (u.total <= 0 || u.nframes <= 0) { sam_unit_free(&u); return -1; }
 
     rate = (float)((double)g.dur * sr / (double)u.total);
+    if (!(rate > 0.0f) || !isfinite(rate)) { sam_unit_free(&u); return -1; }
     /* the original sizes its epoch arrays from duration and peak pitch; a frame can repeat at most
      * about (period / shortest output period) times, so this bound is generous */
-    max_e = (int)((double)g.dur * 2205.0) + 2 * u.nframes + 16;
-    offs = malloc(sizeof(int) * (u.nframes + 1));
-    frame = malloc(sizeof(int) * max_e);
-    len = malloc(sizeof(int) * max_e);
+    {
+        double me = (double)g.dur * 2205.0 + 2.0 * (double)u.nframes + 16.0;
+        if (!isfinite(me) || me < 1.0 || me > 4000000.0) { sam_unit_free(&u); return -1; }
+        max_e = (int)me;
+    }
+    offs = malloc(sizeof(int) * ((size_t)u.nframes + 1));
+    frame = malloc(sizeof(int) * (size_t)max_e);
+    len = malloc(sizeof(int) * (size_t)max_e);
     rev = malloc((size_t)max_e);
     if (!offs || !frame || !len || !rev) goto oom;
     offs[0] = 0;
@@ -869,7 +992,11 @@ int sam_synth_segment(sam_synth *s, const sam_segment *g_in, sam_pcm_cb cb, void
     }
     n_e = place_marks(s, &g, &u, rate, frame, len, rev, max_e);
     cap = 0;
-    for (e = 0; e < n_e; e++) cap += (size_t)(len[e] > GUARD_PERIOD ? len[e] : GUARD_PERIOD);
+    for (e = 0; e < n_e; e++) {
+        size_t add = (size_t)(len[e] > GUARD_PERIOD ? len[e] : GUARD_PERIOD);
+        if (add > SIZE_MAX - cap - 1) goto oom;
+        cap += add;
+    }
     out = scratch(s, cap + 1);
     if (!out) goto oom;
 
@@ -878,10 +1005,14 @@ int sam_synth_segment(sam_synth *s, const sam_segment *g_in, sam_pcm_cb cb, void
         const float *src = u.exc + offs[f];
         float *dst = out + n_out, amp, *a;
         if (s->chunk_pos + n > CHUNK_GUARD) n = GUARD_PERIOD;
+        if (n < 0) n = 0;
         amp = (float)knot_interp(&g, g.amp, (double)tsamp);
         /* Excitation_FetchPeriod (FUN_5ed42e40) */
-        if (rev[e]) {
+        if (rev[e] && src_n <= 0) {
+            memset(dst, 0, sizeof(float) * (size_t)n);
+        } else if (rev[e]) {
             for (i = 0; i < n; i++) dst[i] = src[n - 1 - i < src_n ? n - 1 - i : src_n - 1];
+        } else if (n == 0) {
         } else if (src_n == n) {
             memcpy(dst, src, sizeof(float) * n);
         } else {
@@ -909,9 +1040,9 @@ int sam_synth_segment(sam_synth *s, const sam_segment *g_in, sam_pcm_cb cb, void
                 ai[0] = 1.0f;
                 a = ai;
                 /* crossfade the pulse shapes when both frames are voiced */
-                if (u.periods[f0] > 0 && u.periods[f0 + 1] > 0 && !rev[e]) {
+                if (n > 0 && u.periods[f0] > 0 && u.periods[f0 + 1] > 0 && !rev[e]) {
                     int na = offs[f0 + 1] - offs[f0], nb = offs[f0 + 2] - offs[f0 + 1];
-                    tmp = malloc(sizeof(float) * 2 * (size_t)(n > 0 ? n : 1));
+                    tmp = malloc(sizeof(float) * 2 * (size_t)n);
                     if (tmp) {
                         float *pa = tmp, *pb = tmp + n;
                         if (na == n) memcpy(pa, u.exc + offs[f0], sizeof(float) * n);

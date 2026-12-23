@@ -35,11 +35,12 @@ int tag_keyword(const char *word) {
 
 int tag_lex_word(GPTR(const char) *pp, char *buf, int n) {
     char *o = buf;
-    int last = n - 1;
-    if (last < 0) { *o = 0; return TOK_END; }
-    for (int i = 0; i <= last; i++) {
+    int last;
+    if (!buf || n <= 0) return TOK_END;
+    last = n - 1;
+    for (int i = 0; i < last; i++) {
         signed char ch = (signed char)*CUR(pp);
-        if (!ch) return TOK_END;
+        if (!ch) { *o = 0; return TOK_END; }
         if (ch == ',' || (ch > '9' && (ch <= ';' || ch == '=' || ch == '\\'))) {
             *o = 0;
             return tag_keyword(buf);
@@ -52,15 +53,20 @@ int tag_lex_word(GPTR(const char) *pp, char *buf, int n) {
 }
 
 int tag_lex_string(GPTR(const char) *pp, char *buf, int n) {
+    char *o;
+    if (!buf) return TOK_END;
+    if (n < 2) { if (n > 0) buf[0] = 0; return TOK_END; }
     buf[0] = *CUR(pp);
     ADV(pp);
-    char *o = buf + 1;
-    int last = n - 1;
-    for (int count = 0; count < last; count++) {
+    o = buf + 1;
+    for (;;) {
         const char *c = CUR(pp);
-        char ch = *c;
-        if (!ch) return TOK_END;
+        char ch;
+        if (o >= buf + n - 1) { *o = 0; return TOK_END; }
+        ch = *c;
+        if (!ch) { *o = 0; return TOK_END; }
         if (ch == '"') {
+            if (o + 1 >= buf + n) { *o = 0; return TOK_END; }
             *o++ = *CUR(pp);
             ADV(pp);
             *o = 0;
@@ -74,29 +80,33 @@ int tag_lex_string(GPTR(const char) *pp, char *buf, int n) {
         *o++ = *c;
         ADV(pp);
     }
-    *o = 0;
-    return TOK_END;
 }
 
 int tag_lex_brace(GPTR(const char) *pp, char *buf, int n) {
-    char *o = buf;
-    int left = n - 1;
-    if (left <= 0) { *o = 0; return TOK_END; }
+    char *o;
+    if (!buf) return TOK_END;
+    if (n < 2) { if (n > 0) buf[0] = 0; return TOK_END; }
+    o = buf;
     for (;;) {
         char ch = *CUR(pp);
-        if (!ch || ch == '\\') return TOK_END;
-        if (ch == '}') { o[0] = '}'; o[1] = 0; return TOK_BRACE; }
+        if (!ch || ch == '\\' || o >= buf + n - 1) { *o = 0; return TOK_END; }
+        if (ch == '}') {
+            if (o + 1 >= buf + n) { *o = 0; return TOK_END; }
+            o[0] = '}'; o[1] = 0; return TOK_BRACE;
+        }
         *o++ = ch;
         ADV(pp);
-        if (--left <= 0) break;
     }
-    *o = 0;
-    return TOK_END;
 }
 
 int tag_lex(GPTR(const char) *pp, char *buf, int n) {
-    signed char ch = (signed char)*CUR(pp);
-    if (ch >= '0' && ch <= '9') return tag_lex_number(pp, (int32_t *)(void *)buf);
+    signed char ch;
+    if (!pp || !buf || n <= 0) return TOK_END;
+    ch = (signed char)*CUR(pp);
+    if (ch >= '0' && ch <= '9') {
+        if (n < 4) return TOK_END;
+        return tag_lex_number(pp, (int32_t *)(void *)buf);
+    }
     int tok;
     switch (ch) {
     case ',': tok = TOK_COMMA; break;
