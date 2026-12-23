@@ -319,7 +319,10 @@ static void test_act(void) {
         sigm_fwd(dst, 8);
         for (int i = 0; i < 8; i++) assert(bits(dst[i]) == fixed[groups[g][i]].sg);
     }
-    /* Zero, tiny and huge values take the scalar libm fallback; compare with the platform libm. */
+    /* Every activation edge value, including tiny/huge, must match the scalar glibc tanhf path. */
+    for (unsigned i = 0; i < sizeof fixed / sizeof fixed[0]; i++)
+        assert(bits(eva_tanhf_scalar(fbits(fixed[i].in))) == fixed[i].th);
+    /* Zero, tiny and huge values use the scalar fallback; compare with the platform libm. */
     static const int fallback[] = { 0, 1, 24, 25, 26, 27, 30, 31 };
     for (int i = 0; i < 8; i++) src[i] = fbits(fixed[fallback[i]].in);
     tanh_fwd_to(dst, src, 8);
@@ -339,6 +342,7 @@ static void test_act(void) {
         }
         tanh_fwd_to(dst, src, n);
         for (int i = 0; i < n; i++) assert(feq(dst[i], tanhf(src[i])));
+        for (int i = 0; i < n; i++) assert(bits(eva_tanhf_scalar(src[i])) == bits(tanhf(src[i])));
         memcpy(dst, src, sizeof(float) * (size_t)n);
         sigm_fwd(dst, n);
         for (int i = 0; i < n; i++) assert(feq(dst[i], sigm(src[i])));

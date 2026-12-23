@@ -855,6 +855,86 @@ static void lin_scale_batch_fwd(const EvaLin *L, const float *x, int xstride, in
 
 /* ---- MLPNonLinearTransform: CSigmoidImpl FUN_18006fcc0 / FUN_180135d70, CHyperbolicTangentImpl FUN_180135bd0 /
  * FUN_180135b54.  Both call the CRT (expf, tanhf): 1/(expf(-x)+1).  [bit-exact caveat: UCRT expf/tanhf] ---- */
+/* Scalar version of the glibc 2.39 tanhf fast path (the same arithmetic as the AVX2/NEON
+ * kernels below).  musl's tanhf differs from glibc by one ULP on ~0.8% of inputs; using the
+ * glibc path on ARMv7 keeps Eva PCM identical to x86/AArch64.  Outside the fast-path range,
+ * tanhf(x) rounds to x for tiny values and +/-1 for large finite values. */
+static float eva_u2f(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
+static uint32_t eva_f2u(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static float eva_tanhf_scalar(float x) {
+    uint32_t xb = eva_f2u(x), axb = xb & 0x7fffffffu;
+    int32_t ix = (int32_t)axb;
+    if (ix < 0x33000000) return x;
+    if (ix > 0x41afffff) {
+        if (ix > 0x7f800000) return x;
+        return eva_u2f((xb & 0x80000000u) | 0x3f800000u);
+    }
+    int ge1 = ix > 0x3f7fffff;
+    float ax = eva_u2f(axb);
+    float arg = 2.0f * ax;
+    if (!ge1) arg = eva_u2f(eva_f2u(arg) ^ 0x80000000u);
+    uint32_t argb = eva_f2u(arg);
+    int32_t hx = (int32_t)(argb & 0x7fffffffu);
+    if (hx < 0x33000000) return x;
+    int neg = (argb & 0x80000000u) != 0;
+    int gt = hx > 0x3eb17218;
+    int isA = gt && hx < 0x3f851592;
+    const float ln2hi = eva_u2f(0x3f317180u), ln2lo = eva_u2f(0x3717f7d1u), invln2 = eva_u2f(0x3fb8aa3bu);
+    float a_hi = neg ? arg + ln2hi : arg - ln2hi;
+    float a_lo = neg ? eva_u2f(eva_f2u(ln2lo) ^ 0x80000000u) : ln2lo;
+    int a_k = neg ? -1 : 1;
+    float kf = invln2 * arg + (neg ? -0.5f : 0.5f);
+    int b_k = (int)kf;
+    float b_t = (float)b_k;
+    float b_hi = arg - b_t * ln2hi;
+    float b_lo = b_t * ln2lo;
+    float hi = arg, lo = 0.0f;
+    int k = 0;
+    if (gt) {
+        if (isA) { hi = a_hi; lo = a_lo; k = a_k; }
+        else { hi = b_hi; lo = b_lo; k = b_k; }
+    }
+    float xred = gt ? hi - lo : arg;
+    float c = gt ? (hi - xred) - lo : 0.0f;
+    float hfx = 0.5f * xred;
+    float hxs = xred * hfx;
+    const float q1 = eva_u2f(0xbd088889u), q2 = eva_u2f(0x3ad00d01u), q3 = eva_u2f(0xb8a670cdu);
+    const float q4 = eva_u2f(0x36867e54u), q5 = eva_u2f(0xb457edbbu);
+    float p = q4 + hxs * q5;
+    p = q3 + hxs * p;
+    p = q2 + hxs * p;
+    p = q1 + hxs * p;
+    float r1 = 1.0f + hxs * p;
+    float t2 = 3.0f - r1 * hfx;
+    float e = hxs * ((r1 - t2) / (6.0f - xred * t2));
+    float res = xred - (xred * e - hxs);
+    float e2 = (xred * (e - c)) - c;
+    e2 = e2 - hxs;
+    float res_m1 = 0.5f * (xred - e2) - 0.5f;
+    float p1_a = 0.0f - 2.0f * (e2 - (xred + 0.5f));
+    float p1_b = 1.0f + 2.0f * (xred - e2);
+    float res_p1 = xred < -0.25f ? p1_a : p1_b;
+    uint32_t k_top = (uint32_t)k << 23;
+    float ybig = 1.0f - (e2 - xred);
+    float res_big = eva_u2f(eva_f2u(ybig) + k_top) - 1.0f;
+    if (k == -1) res = res_m1;
+    if (k == 1) res = res_p1;
+    if (k < -1 || k > 56) res = res_big;
+    if (k > 1 && k < 57) {
+        uint32_t shr = k >= 32 ? 0u : (0x1000000u >> k);
+        float ylt = eva_u2f(0x3f800000u - shr) - (e2 - xred);
+        float res_lt = eva_u2f(eva_f2u(ylt) + k_top);
+        float yge = (xred - (e2 + eva_u2f((uint32_t)(0x7f - k) << 23))) + 1.0f;
+        float res_ge = eva_u2f(eva_f2u(yge) + k_top);
+        res = k < 23 ? res_lt : res_ge;
+    }
+    float denom = res + 2.0f;
+    float z_ge = 1.0f - 2.0f / denom;
+    float z_lt = eva_u2f(eva_f2u(res) ^ 0x80000000u) / denom;
+    float z = ge1 ? z_ge : z_lt;
+    return eva_u2f(eva_f2u(z) ^ (xb & 0x80000000u));
+}
+
 #if defined(EVA_HAVE_AVX2)
 __attribute__((target("avx2")))
 static int eva_tanh8_avx2(__m256 x, __m256 *out)
@@ -975,9 +1055,9 @@ static void eva_tanhf_avx2_to(float *dst, const float *src, int n) {
     for (; i + 7 < n; i += 8) {
         __m256 xv = _mm256_loadu_ps(src + i), r;
         if (eva_tanh8_avx2(xv, &r)) _mm256_storeu_ps(dst + i, r);
-        else { for (int k = 0; k < 8; k++) dst[i + k] = tanhf(src[i + k]); }
+        else { for (int k = 0; k < 8; k++) dst[i + k] = eva_tanhf_scalar(src[i + k]); }
     }
-    for (; i < n; i++) dst[i] = tanhf(src[i]);
+    for (; i < n; i++) dst[i] = eva_tanhf_scalar(src[i]);
 }
 #endif
 static float sigm(float x) { float e = expf(-x); return 1.0f / (e + 1.0f); }
@@ -1164,9 +1244,9 @@ static void eva_tanhf_neon_to(float *dst, const float *src, int n)
     for (; i + 3 < n; i += 4) {
         float32x4_t xv = vld1q_f32(src + i), r;
         if (eva_tanh4_neon(xv, &r)) vst1q_f32(dst + i, r);
-        else { for (int k = 0; k < 4; k++) dst[i + k] = tanhf(src[i + k]); }
+        else { for (int k = 0; k < 4; k++) dst[i + k] = eva_tanhf_scalar(src[i + k]); }
     }
-    for (; i < n; i++) dst[i] = tanhf(src[i]);
+    for (; i < n; i++) dst[i] = eva_tanhf_scalar(src[i]);
 }
 #endif
 
@@ -1230,7 +1310,7 @@ static void tanh_fwd_to(float *dst, const float *src, int n) {
 #elif defined(EVA_HAVE_NEON_A64)
     eva_tanhf_neon_to(dst, src, n); return;
 #endif
-    for (int i = 0; i < n; i++) dst[i] = tanhf(src[i]);
+    for (int i = 0; i < n; i++) dst[i] = eva_tanhf_scalar(src[i]);
 }
 
 static void tanh_fwd(float *y, int n) {
