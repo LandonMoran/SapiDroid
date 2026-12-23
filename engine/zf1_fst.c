@@ -169,6 +169,31 @@ static inline const uint8_t *ARC(const zf1_net *n, uint32_t i) { return n->C + 1
 /* D list: offset into b3: {u16 count, u16, u32 items[count]} */
 static inline const uint8_t *DLIST(const zf1_net *n, uint32_t di) { return n->b3 + zf_rd32(n->D + 4 * (size_t)di); }
 static inline const uint8_t *LABEL(const zf1_net *n, uint32_t ei) { return n->E + 28 * (size_t)ei; }
+/* Bounds-checked D list and arc lookup for parser input from the voice file. */
+static int dlist_at(const zf1_net *n, uint32_t di, const uint8_t **out)
+{
+    uint32_t off, cnt;
+    if (!out || di >= n->nD) return 0;
+    off = zf_rd32(n->D + 4 * (size_t)di);
+    if (!zf_range(off, 4, n->n3)) return 0;
+    cnt = zf_rd16(n->b3 + off);
+    if (!zf_range(off, 4 + 4 * (size_t)cnt, n->n3)) return 0;
+    *out = n->b3 + off;
+    return 1;
+}
+static const uint8_t *label_at(const zf1_net *n, uint32_t ei)
+{
+    return ei < n->nE ? n->E + 28 * (size_t)ei : NULL;
+}
+static const uint8_t *arc_at(const zf1_net *n, uint64_t ai)
+{
+    return ai < n->nC ? n->C + 16 * (size_t)ai : NULL;
+}
+static const zf_char *s1_at(const zf1_net *n, uint32_t off, uint32_t len)
+{
+    if (!off || off >= n->n1 || len > n->n1 - off) return NULL;
+    return n->s1 + off;
+}
 
 /* ------------------------------------------------------------------ lattice (mode 0) */
 /* tokenizer predicates (lattice tokenizer object, FUN_1801393d0): mode 0/1 = PTR_FUN_180178870
@@ -275,6 +300,7 @@ typedef struct zparse {
     /* scratch */
     struct { uint16_t sym, next, cost; } *nt;
     int ntcap;
+    int oom;                            /* allocation failure: abort this parse */
 } zparse;
 
 #define E_OF(P, id) (&(P)->e[(uint16_t)((id) - (P)->base)])
@@ -299,7 +325,9 @@ static int key_eq(const zedge *a, const zedge *b)
 
 static uint32_t ht_slot(zparse *P, const zedge *k)   /* slot index of key k (occupied or first empty) */
 {
-    uint32_t h = key_hash(k) & (P->htcap - 1);
+    uint32_t h;
+    if (P->oom || !P->ht || P->htcap == 0) return 0;
+    h = key_hash(k) & (P->htcap - 1);
     while (P->ht[h]) {
         uint32_t v = P->ht[h];
         const zedge *x = (v & AGF) ? E_OF(P, P->ag[v & ~AGF].id) : E_OF(P, v);
@@ -311,20 +339,33 @@ static uint32_t ht_slot(zparse *P, const zedge *k)   /* slot index of key k (occ
 
 static void ht_grow(zparse *P)
 {
-    uint32_t *old = P->ht, oc = P->htcap, i;
-    P->htcap = oc * 2;
-    P->ht = (uint32_t *)calloc(P->htcap, sizeof(uint32_t));
+    uint32_t *old = P->ht, *nht, *nu;
+    uint32_t oc = P->htcap, i;
+    uint32_t nc = oc ? oc * 2 : 1024, nuc = P->htusedcap;
+    if (P->oom) return;
+    if (nc <= oc) { P->oom = 1; return; }
+    while (nuc == 0 || nuc < P->htn) {
+        uint32_t x = nuc ? nuc * 2 : 1024;
+        if (x <= nuc) { P->oom = 1; return; }
+        nuc = x;
+    }
+    nht = (uint32_t *)calloc(nc, sizeof *nht);
+    if (!nht) { P->oom = 1; return; }
+    if (nuc != P->htusedcap) {
+        nu = (uint32_t *)realloc(P->htused, sizeof *nu * (size_t)nuc);
+        if (!nu) { free(nht); P->oom = 1; return; }
+        P->htused = nu;
+        P->htusedcap = nuc;
+    }
+    P->ht = nht;
+    P->htcap = nc;
     P->htn = 0;
     for (i = 0; i < oc; i++) {
         if (old[i]) {
-            uint32_t v = old[i];
+            uint32_t v = old[i], h;
             const zedge *x = (v & AGF) ? E_OF(P, P->ag[v & ~AGF].id) : E_OF(P, v);
-            uint32_t h = ht_slot(P, x);
+            h = ht_slot(P, x);
             P->ht[h] = v;
-            if (P->htn >= P->htusedcap) {
-                P->htusedcap = P->htusedcap ? P->htusedcap * 2 : 1024;
-                P->htused = (uint32_t *)realloc(P->htused, sizeof(uint32_t) * P->htusedcap);
-            }
             P->htused[P->htn++] = h;
         }
     }
@@ -335,12 +376,23 @@ static void ht_grow(zparse *P)
 static void ht_set(zparse *P, const zedge *x, uint32_t v)
 {
     uint32_t h;
-    if ((P->htn + 1) * 2 > P->htcap) ht_grow(P);
+    if (P->oom) return;
+    if (!P->ht || P->htcap == 0) {
+        P->htcap = 0;
+        ht_grow(P);
+        if (P->oom) return;
+    } else if ((P->htn + 1) * 2 > P->htcap) ht_grow(P);
+    if (P->oom) return;
     h = ht_slot(P, x);
     if (!P->ht[h]) {
         if (P->htn >= P->htusedcap) {
-            P->htusedcap = P->htusedcap ? P->htusedcap * 2 : 1024;
-            P->htused = (uint32_t *)realloc(P->htused, sizeof(uint32_t) * P->htusedcap);
+            uint32_t nc = P->htusedcap ? P->htusedcap * 2 : 1024;
+            uint32_t *nu;
+            if (nc <= P->htusedcap) { P->oom = 1; return; }
+            nu = (uint32_t *)realloc(P->htused, sizeof *nu * (size_t)nc);
+            if (!nu) { P->oom = 1; return; }
+            P->htused = nu;
+            P->htusedcap = nc;
         }
         P->htused[P->htn++] = h;
     }
@@ -350,22 +402,35 @@ static void ht_set(zparse *P, const zedge *x, uint32_t v)
 /* processed edge (FUN_180011690 insert, replaces the agenda entry of the same key) */
 static void ht_insert(zparse *P, uint16_t id) { ht_set(P, E_OF(P, id), id); }
 
-static void list_add(zlist *l, uint16_t v)
+static int list_add(zparse *P, zlist *l, uint16_t v)
 {
+    if (!l || P->oom) { P->oom = 1; return -1; }
     if (l->n == l->cap) {
-        l->cap = l->cap ? l->cap * 2 : 8;
-        l->v = (uint16_t *)realloc(l->v, sizeof(uint16_t) * (size_t)l->cap);
+        int nc = l->cap ? l->cap * 2 : 8;
+        uint16_t *nv;
+        if (nc <= l->cap) { P->oom = 1; return -1; }
+        nv = (uint16_t *)realloc(l->v, sizeof(uint16_t) * (size_t)nc);
+        if (!nv) { P->oom = 1; return -1; }
+        l->v = nv;
+        l->cap = nc;
     }
     l->v[l->n++] = v;
+    return 0;
 }
 
-static int new_edge(zparse *P, const zedge *src)   /* returns id or ERR_FULL */
+static int new_edge(zparse *P, const zedge *src)   /* returns id or ERR_FULL/ERR_FATAL */
 {
+    if (P->oom) return ERR_FATAL;
     if (P->ne >= P->maxn) return ERR_FULL;
     if (P->ne >= P->ecap) {
-        P->ecap = P->ecap ? P->ecap * 2 : 1024;
-        if (P->ecap > P->maxn) P->ecap = P->maxn;
-        P->e = (zedge *)realloc(P->e, sizeof(zedge) * (size_t)P->ecap);
+        int nc = P->ecap ? P->ecap * 2 : 1024;
+        zedge *ne;
+        if (nc > P->maxn) nc = P->maxn;
+        if (nc <= P->ecap) { P->oom = 1; return ERR_FATAL; }
+        ne = (zedge *)realloc(P->e, sizeof(zedge) * (size_t)nc);
+        if (!ne) { P->oom = 1; return ERR_FATAL; }
+        P->e = ne;
+        P->ecap = nc;
     }
     P->e[P->ne] = *src;
     return P->base + P->ne++;
@@ -378,13 +443,19 @@ static int new_edge(zparse *P, const zedge *src)   /* returns id or ERR_FULL */
 static int ag_alloc(zparse *P, uint16_t id)
 {
     int k;
+    if (P->oom) return -1;
     if (P->agfree >= 0) {
         k = P->agfree;
         P->agfree = P->ag[k].next;
     } else {
         if (P->agn == P->agcap) {
-            P->agcap = P->agcap ? P->agcap * 2 : 256;
-            P->ag = (zagnode *)realloc(P->ag, sizeof(zagnode) * (size_t)P->agcap);
+            int nc = P->agcap ? P->agcap * 2 : 256;
+            zagnode *na;
+            if (nc <= P->agcap) { P->oom = 1; return -1; }
+            na = (zagnode *)realloc(P->ag, sizeof(zagnode) * (size_t)nc);
+            if (!na) { P->oom = 1; return -1; }
+            P->ag = na;
+            P->agcap = nc;
         }
         k = P->agn++;
     }
@@ -443,22 +514,26 @@ static int ag_pop(zparse *P)   /* node index or -1 */
 }
 
 /* FUN_180011ad0: add a derived edge */
-static struct zwlist *map_list(struct zmap *M, uint32_t key, int create)
+static struct zwlist *map_list(struct zmap *M, uint32_t key, int create, int *oom)
 {
     uint32_t h;
+    if (*oom) return NULL;
     if (create && (M->n + 1) * 2 > M->cap) {
-        uint32_t *ok = M->key, oc = M->cap, i;
-        int *ov = M->val;
-        M->cap = oc ? oc * 2 : 1024;
-        M->key = (uint32_t *)calloc(M->cap, sizeof(uint32_t));
-        M->val = (int *)calloc(M->cap, sizeof(int));
+        uint32_t *ok = M->key, *nk;
+        int *ov = M->val, *nv;
+        uint32_t oc = M->cap, nc = oc ? oc * 2 : 1024, i;
+        if (nc <= oc) { *oom = 1; return NULL; }
+        nk = (uint32_t *)calloc(nc, sizeof *nk);
+        nv = (int *)calloc(nc, sizeof *nv);
+        if (!nk || !nv) { free(nk); free(nv); *oom = 1; return NULL; }
         for (i = 0; i < oc; i++)
             if (ok[i]) {
-                h = (ok[i] * 2654435761u) & (M->cap - 1);
-                while (M->key[h]) h = (h + 1) & (M->cap - 1);
-                M->key[h] = ok[i]; M->val[h] = ov[i];
+                h = (ok[i] * 2654435761u) & (nc - 1);
+                while (nk[h]) h = (h + 1) & (nc - 1);
+                nk[h] = ok[i]; nv[h] = ov[i];
             }
         free(ok); free(ov);
+        M->key = nk; M->val = nv; M->cap = nc;
     }
     if (!M->cap) return NULL;
     key++;   /* 0 = empty */
@@ -469,22 +544,32 @@ static struct zwlist *map_list(struct zmap *M, uint32_t key, int create)
     }
     if (!create) return NULL;
     if (M->nl == M->capl) {
-        int o = M->capl;
-        M->capl = o ? o * 2 : 256;
-        M->l = realloc(M->l, sizeof(struct zwlist) * (size_t)M->capl);
-        memset(M->l + o, 0, sizeof(struct zwlist) * (size_t)(M->capl - o));
+        int o = M->capl, nc = o ? o * 2 : 256;
+        struct zwlist *nl;
+        if (nc <= o) { *oom = 1; return NULL; }
+        nl = (struct zwlist *)realloc(M->l, sizeof(struct zwlist) * (size_t)nc);
+        if (!nl) { *oom = 1; return NULL; }
+        M->l = nl;
+        memset(M->l + o, 0, sizeof(struct zwlist) * (size_t)(nc - o));
+        M->capl = nc;
     }
     M->l[M->nl].n = 0;
     M->key[h] = key; M->val[h] = M->nl; M->n++;
     return &M->l[M->nl++];
 }
 
-static void map_add(struct zmap *M, uint32_t key, uint16_t a, uint16_t b, uint16_t c)
+static void map_add(struct zmap *M, uint32_t key, uint16_t a, uint16_t b, uint16_t c, int *oom)
 {
-    struct zwlist *w = map_list(M, key, 1);
+    struct zwlist *w = map_list(M, key, 1, oom);
+    if (!w) return;
     if (w->n == w->cap) {
-        w->cap = w->cap ? w->cap * 2 : 8;
-        w->v = realloc(w->v, sizeof(struct zwent) * (size_t)w->cap);
+        int nc = w->cap ? w->cap * 2 : 8;
+        struct zwent *nv;
+        if (nc <= w->cap) { *oom = 1; return; }
+        nv = (struct zwent *)realloc(w->v, sizeof(struct zwent) * (size_t)nc);
+        if (!nv) { *oom = 1; return; }
+        w->v = nv;
+        w->cap = nc;
     }
     w->v[w->n].aid = a; w->v[w->n].next = b; w->v[w->n].cost = c;
     w->n++;
@@ -561,10 +646,17 @@ static int add_edge(zparse *P, const zedge *ne)
 
 static zlist *poslist(zparse *P, zlist **arr, int pos)
 {
+    if (P->oom || pos < 0) return NULL;
     if (pos >= P->npos) {
         int nn = pos + 21, i;
-        P->comp_by_start = (zlist *)realloc(P->comp_by_start, sizeof(zlist) * (size_t)nn);
-        P->act_by_end = (zlist *)realloc(P->act_by_end, sizeof(zlist) * (size_t)nn);
+        zlist *nc, *na;
+        if (nn <= pos) { P->oom = 1; return NULL; }
+        nc = (zlist *)realloc(P->comp_by_start, sizeof(zlist) * (size_t)nn);
+        if (!nc) { P->oom = 1; return NULL; }
+        P->comp_by_start = nc;
+        na = (zlist *)realloc(P->act_by_end, sizeof(zlist) * (size_t)nn);
+        if (!na) { P->oom = 1; return NULL; }
+        P->act_by_end = na;
         for (i = P->npos; i < nn; i++) {
             memset(&P->comp_by_start[i], 0, sizeof(zlist));
             memset(&P->act_by_end[i], 0, sizeof(zlist));
@@ -618,13 +710,14 @@ static int gather_nt(zparse *P, const zrule *R, uint16_t state)
     int k = 0;
     if (P->ntcap < cnt) {
         void *ntp = realloc(P->nt, sizeof(*P->nt) * (size_t)(cnt + 16));
-        if (!ntp) return 0;
+        if (!ntp) { P->oom = 1; return 0; }
         P->nt = ntp; P->ntcap = cnt + 16;
     }
     for (i = 0; i < cnt; i++) {
-        uint32_t ao = R->cbase + zf_rd16(lst + 4 * i);
-        if (!zf_range(ao, 14, n->n3)) continue;
-        const uint8_t *a = ARC(n, ao);
+        uint64_t ao = (uint64_t)R->cbase + zf_rd16(lst + 4 * i);
+        const uint8_t *a;
+        if (ao >= n->nC) continue;
+        a = ARC(n, (uint32_t)ao);
         if (zf_rd16(a + 12) != 0xFFFF) {
             P->nt[k].sym = zf_rd16(a + (P->mode == 1 && 0 ? 10 : 8));   /* lattice mode 0: +8 */
             P->nt[k].next = zf_rd16(a + 2);
@@ -663,13 +756,21 @@ static int attr_ok(const zf1_net *n, uint32_t g, const uint32_t *pairs, int np)
 {
     const uint8_t *gl;
     int gc, gi = 0, pi = 0;
+    uint32_t go;
     if (g == 0xFFFFFFFFu || g >= n->nG) return 1;
-    gl = n->b3 + zf_rd32(n->G + 4 * (size_t)g);
+    go = zf_rd32(n->G + 4 * (size_t)g);
+    if (!zf_range(go, 2, n->n3)) return 0;
+    gl = n->b3 + go;
     gc = zf_rd16(gl);
     if (gc == 0 || np == 0) return 1;
+    if (!zf_range(go, 4 + 4 * (size_t)gc, n->n3)) return 0;
     while (gi < gc && pi < np) {
-        const uint8_t *hr = n->H + 12 * (size_t)zf_rd32(gl + 4 + 4 * gi);
-        uint16_t hid = zf_rd16(hr), hval = zf_rd16(hr + 2), pol = zf_rd16(hr + 8);
+        uint32_t hi = zf_rd32(gl + 4 + 4 * (size_t)gi);
+        const uint8_t *hr;
+        uint16_t hid, hval, pol;
+        if (hi >= n->nH) return 0;
+        hr = n->H + 12 * (size_t)hi;
+        hid = zf_rd16(hr); hval = zf_rd16(hr + 2); pol = zf_rd16(hr + 8);
         uint16_t pid = (uint16_t)(pairs[pi] & 0xFFFF), pval = (uint16_t)(pairs[pi] >> 16);
         if (hid == pid) {
             if (hval != 0 && (uint16_t)(hval == pval) != (uint16_t)(pol & 0xFF)) return 0;
@@ -729,7 +830,9 @@ static int lex_match(zparse *P, int pos, const uint8_t *label, int *mlen)
 static int process(zparse *P, uint16_t id)
 {
     const zf1_net *n = P->net;
-    zedge e = *E_OF(P, id);
+    zedge e;
+    if (P->oom) return ERR_FATAL;
+    e = *E_OF(P, id);
     if (zf1_net_trace & 1)
         fprintf(stderr, "EDGE %u fl=%u rule=%u st=%u %u-%u cost=%u c=%u,%u\n", id, e.flags, e.rule, e.state, e.start,
                 e.end, e.cost, e.c1, e.c2);
@@ -737,10 +840,13 @@ static int process(zparse *P, uint16_t id)
         /* complete edge */
         const zrule *R = e.rule < n->nsym ? &n->rules[e.rule] : NULL;
         int ok1 = 1, ok2 = 1, j, slow;
-        zlist *al;
-        list_add(poslist(P, &P->comp_by_start, e.start), id);
-        map_add(&P->cm, ((uint32_t)e.start << 16) | e.rule, id, 0, 0);
+        zlist *al, *pl;
+        pl = poslist(P, &P->comp_by_start, e.start);
+        if (!pl || list_add(P, pl, id) < 0) return ERR_FATAL;
+        map_add(&P->cm, ((uint32_t)e.start << 16) | e.rule, id, 0, 0, &P->oom);
+        if (P->oom) return ERR_FATAL;
         ht_insert(P, id);
+        if (P->oom) return ERR_FATAL;
         if (e.rule == 0 && e.start == P->start && !(e.flags & 3)) {
             const zedge *B = P->best != 0xFFFF ? E_OF(P, P->best) : NULL;
             if ((!B || B->end < e.end || (B->end == e.end && e.cost < B->cost)) && zf1_lat_end_ok(P->tokmode, P->text, P->len, e.end))
@@ -764,8 +870,9 @@ static int process(zparse *P, uint16_t id)
             }
             if (ok2 && ok1 && !slow) {
                 /* fast path: only the active edges waiting for this rule (same order as the full scan) */
-                struct zwlist *w = map_list(&P->wm, ((uint32_t)e.start << 16) | e.rule, 0);
+                struct zwlist *w = map_list(&P->wm, ((uint32_t)e.start << 16) | e.rule, 0, &P->oom);
                 int q;
+                if (P->oom) return ERR_FATAL;
                 for (q = 0; w && q < w->n; q++) {
                     uint16_t aid2 = w->v[q].aid;
                     zedge A2 = *E_OF(P, aid2);
@@ -807,20 +914,28 @@ static int process(zparse *P, uint16_t id)
         return 0;
     } else {
         /* active edge */
-        const zrule *R = &n->rules[e.rule];
+        const zrule *R;
         int cnt, k, topflag;
-        list_add(poslist(P, &P->act_by_end, e.end), id);
+        zlist *pl;
+        if (e.rule >= n->nsym) return 0;   /* invalid rule: ignore this edge */
+        R = &n->rules[e.rule];
+        pl = poslist(P, &P->act_by_end, e.end);
+        if (!pl || list_add(P, pl, id) < 0) return ERR_FATAL;
         ht_insert(P, id);
+        if (P->oom) return ERR_FATAL;
         cnt = gather_nt(P, R, e.state);
-        for (k = 0; k < cnt; k++) map_add(&P->wm, ((uint32_t)e.end << 16) | P->nt[k].sym, id, P->nt[k].next, P->nt[k].cost);
+        if (P->oom) return ERR_FATAL;
+        for (k = 0; k < cnt; k++) map_add(&P->wm, ((uint32_t)e.end << 16) | P->nt[k].sym, id, P->nt[k].next, P->nt[k].cost, &P->oom);
+        if (P->oom) return ERR_FATAL;
         if (cnt) {
             zlist *cl = e.end < P->npos ? &P->comp_by_start[e.end] : NULL;
             topflag = (R->catflag && R->name == 1);
             for (k = 0; k < cnt; k++) {
                 int matched = 0, j;
                 uint16_t sym = P->nt[k].sym;
-                struct zwlist *cw = map_list(&P->cm, ((uint32_t)e.end << 16) | sym, 0);
+                struct zwlist *cw = map_list(&P->cm, ((uint32_t)e.end << 16) | sym, 0, &P->oom);
                 int ncl = cw ? cw->n : 0;
+                if (P->oom) return ERR_FATAL;
                 (void)cl;
                 for (j = 0; j < ncl; j++) {
                     uint16_t cid = cw->v[j].aid;
@@ -860,40 +975,51 @@ static int process(zparse *P, uint16_t id)
             }
         }
         /* terminal arcs */
-        {
+        if (R->bstate < n->nB && (uint32_t)e.state < n->nB - R->bstate) {
             const uint8_t *st = n->B + 12 * (size_t)(R->bstate + e.state);
             uint32_t off = zf_rd32(st + 4);
-            int nnt = zf_rd16(st + 8), total = zf_rd16(n->b3 + off), a;
-            const uint8_t *lst = n->b3 + off + 4;
+            int nnt = zf_rd16(st + 8), total, a;
+            const uint8_t *lst;
             struct { uint16_t arcid, next, len, cost; } m[64];
             int nm = 0, i;
+            if (!zf_range(off, 2, n->n3)) goto terminal_done;
+            total = zf_rd16(n->b3 + off);
+            if (!zf_range(off, 4 + 4 * (size_t)total, n->n3)) goto terminal_done;
+            lst = n->b3 + off + 4;
             for (a = nnt; a < total; a++) {
-                const uint8_t *arc = ARC(n, R->cbase + zf_rd16(lst + 4 * a));
-                uint32_t kind = zf_rd32(arc + 4);
-                const uint8_t *inL = DLIST(n, zf_rd32(arc + 8)), *outL = DLIST(n, zf_rd32(arc + 12));
-                int nout = zf_rd16(outL), nin = zf_rd16(inL), o;
+                const uint8_t *arc = arc_at(n, (uint64_t)R->cbase + zf_rd16(lst + 4 * a));
+                const uint8_t *inL, *outL;
+                int nout, nin, o;
                 uint16_t mc = 0xFFFF;
                 int anyout = 0;
-                (void)kind;
+                if (!arc) continue;
+                if (!dlist_at(n, zf_rd32(arc + 8), &inL) || !dlist_at(n, zf_rd32(arc + 12), &outL)) continue;
+                nout = zf_rd16(outL); nin = zf_rd16(inL);
                 for (o = 0; o < nout; o++) {
-                    uint16_t c = zf_rd16(LABEL(n, zf_rd32(outL + 4 + 4 * o)) + 20);
+                    const uint8_t *L = label_at(n, zf_rd32(outL + 4 + 4 * (size_t)o));
+                    uint16_t c;
+                    if (!L) continue;
+                    c = zf_rd16(L + 20);
                     if (c != 0xFFFF) { anyout = 1; if (mc == 0xFFFF || c < mc) mc = c; }
                 }
                 if (!anyout) continue;
                 for (i = 0; i < nin; i++) {
-                    const uint8_t *L = LABEL(n, zf_rd32(inL + 4 + 4 * i));
+                    const uint8_t *L = label_at(n, zf_rd32(inL + 4 + 4 * (size_t)i));
                     zf1_st_term++;
-                    uint32_t lk = zf_rd32(L + 4);
+                    uint32_t lk;
                     int mlen = 0, ok = 0;
+                    if (!L) continue;
+                    lk = zf_rd32(L + 4);
                     if (lk == 1) {
-                        const zf_char *s = s1str(n, zf_rd32(L + 8));
-                        int ll = zf_rd16(L + 12);
-                        if (e.end + ll <= P->len) {
+                        uint32_t ll32 = zf_rd16(L + 12);
+                        const zf_char *s = s1_at(n, zf_rd32(L + 8), ll32);
+                        if (ll32 <= 0x7fff && (uint64_t)e.end + ll32 <= (uint64_t)P->len) {
+                            int ll = (int)ll32;
                             if (ll == 0) ok = 1;
                             else if (s && (!wcsncmp16(P->text + e.end, s, ll) ||
                                            (zf_rd32(L + 16) && !wcsnicmp_ascii(P->text + e.end, s, ll)))) ok = 1;
                         }
-                        mlen = ll;
+                        mlen = ll32 <= 0x7fff ? (int)ll32 : 0;
                     } else if (lk == 2) {
                         ok = lex_match(P, e.end, L, &mlen);
                     } else {
@@ -908,6 +1034,7 @@ static int process(zparse *P, uint16_t id)
                     }
                 }
             }
+terminal_done:;
             for (i = 0; i < nm; i++) {
                 uint16_t c = (uint16_t)(e.cost + m[i].cost);
                 zedge ne;
@@ -925,20 +1052,25 @@ static int process(zparse *P, uint16_t id)
 }
 
 /* ------------------------------------------------------------------ result extraction */
-static int is_empty(zparse *P, uint16_t id)   /* FUN_18000ecb4 */
+static int edge_in_range(const zparse *P, uint16_t x);
+static int is_empty_d(zparse *P, uint16_t id, int depth)   /* FUN_18000ecb4 */
 {
     const zedge *e;
+    int guard = 0;
     if (id < P->base) return 0;
     if (id == 0xFFFF) return 1;
+    if (depth > 0x400 || (uint32_t)(id - P->base) >= (uint32_t)P->ne) return 1;
     e = E_OF(P, id);
     for (;;) {
         if (!e || e->c1 == 0) return 1;
-        if (!is_empty(P, e->c1)) return 0;
-        if (!is_empty(P, e->c2)) return 0;
+        if (!is_empty_d(P, e->c1, depth + 1)) return 0;
+        if (!is_empty_d(P, e->c2, depth + 1)) return 0;
         if (e->next == 0xFFFF) return 1;
+        if (!edge_in_range(P, e->next) || guard++ > 0x10000) return 1;
         e = E_OF(P, e->next);
     }
 }
+static int is_empty(zparse *P, uint16_t id) { return is_empty_d(P, id, 0); }
 
 /* result tree.  FUN_18000e440 / FUN_18000e708 build a binary tree per rule chain (ambiguous edges -> ALT nodes
  * whose children are the alternatives in chain order, children[1..] sorted by cost with the MS CRT qsort,
@@ -970,20 +1102,30 @@ typedef struct zwalk {
     int *choice;                        /* per ALT node: chosen child index */
 } zwalk;
 
-static tnode *tn_new(uint16_t rule)
+static void tn_free(tnode *t);
+static tnode *tn_new(zparse *P, uint16_t rule)
 {
-    tnode *t = (tnode *)calloc(1, sizeof(tnode));
+    tnode *t;
+    if (P->oom) return NULL;
+    t = (tnode *)calloc(1, sizeof(tnode));
+    if (!t) { P->oom = 1; return NULL; }
     t->rule = rule;
     t->g = 0xFFFFFFFFu;
     return t;
 }
 
-static void tn_add(tnode *p, tnode *c)
+static void tn_add(zparse *P, tnode *p, tnode *c)
 {
     if (!c) return;
+    if (P->oom) { tn_free(c); return; }
     if (p->nch == p->cap) {
-        p->cap = p->cap ? p->cap * 2 : 4;
-        p->ch = (tnode **)realloc(p->ch, sizeof(tnode *) * (size_t)p->cap);
+        int nc = p->cap ? p->cap * 2 : 4;
+        tnode **nv;
+        if (nc <= p->cap) { P->oom = 1; tn_free(c); return; }
+        nv = (tnode **)realloc(p->ch, sizeof(tnode *) * (size_t)nc);
+        if (!nv) { P->oom = 1; tn_free(c); return; }
+        p->ch = nv;
+        p->cap = nc;
     }
     p->ch[p->nch++] = c;
 }
@@ -1001,18 +1143,25 @@ static tnode *make_leaf(zwalk *W, uint16_t rule, uint16_t arcid, int start, int 
 {
     zparse *P = W->P;
     const zf1_net *n = P->net;
-    const zrule *R = &n->rules[rule];
-    const uint8_t *arc = ARC(n, R->cbase + arcid);
-    const uint8_t *outL = DLIST(n, zf_rd32(arc + 12));
-    int nout = zf_rd16(outL), o, k = 0;
+    const zrule *R;
+    const uint8_t *arc, *outL;
+    int nout, o, k = 0;
     const uint8_t *lab = NULL;
-    tnode *t = tn_new(rule);
-    zf1_leaf *lf = &t->lf;
+    tnode *t;
+    zf1_leaf *lf;
+    if (P->oom || rule >= n->nsym) return NULL;
+    R = &n->rules[rule];
+    arc = arc_at(n, (uint64_t)R->cbase + arcid);
+    if (!arc || !dlist_at(n, zf_rd32(arc + 12), &outL)) return NULL;
+    nout = zf_rd16(outL);
+    t = tn_new(P, rule);
+    if (!t) return NULL;
+    lf = &t->lf;
     t->leaf = 1;
     lf->rule = rule; lf->arc = arcid; lf->start = start; lf->end = end;
     for (o = 0; o < nout; o++) {
-        const uint8_t *L = LABEL(n, zf_rd32(outL + 4 + 4 * o));
-        if (zf_rd16(L + 20) != 0xFFFF) { if (!lab) lab = L; k++; }
+        const uint8_t *L = label_at(n, zf_rd32(outL + 4 + 4 * (size_t)o));
+        if (L && zf_rd16(L + 20) != 0xFFFF) { if (!lab) lab = L; k++; }
     }
     if (k >= 1 && lab) {
         uint32_t type = zf_rd32(lab), kind = zf_rd32(lab + 4);
@@ -1021,13 +1170,16 @@ static tnode *make_leaf(zwalk *W, uint16_t rule, uint16_t arcid, int start, int 
         t->g = zf_rd32(lab + 24);
         if (type == 1) {
             int s = start, e = end;
+            if (s < 0) s = 0;
+            if (e > P->len) e = P->len;
             while (e > s && zf1_iswspace(P->text[e - 1])) e--;
             while (s < e && zf1_iswspace(P->text[s])) s++;
-            lf->text = P->text + s;
-            lf->len = e - s;   /* engine upper-cases a leading a-z here (type 1 labels are not used by en-US) */
+            lf->text = e > s ? P->text + s : NULL;
+            lf->len = e > s ? e - s : 0;   /* engine upper-cases a leading a-z here (type 1 labels are not used by en-US) */
         } else if (kind == 1) {
-            lf->text = s1str(n, zf_rd32(lab + 8));
-            lf->len = lf->text ? zf_rd16(lab + 12) : 0;
+            uint32_t off = zf_rd32(lab + 8), ll = zf_rd16(lab + 12);
+            lf->text = s1_at(n, off, ll);
+            lf->len = lf->text ? (int)ll : 0;
         } else if (kind == 2) {
             int ws = 0;
             while (start + ws < P->len && zf1_iswspace(P->text[start + ws])) ws++;
@@ -1039,10 +1191,15 @@ static tnode *make_leaf(zwalk *W, uint16_t rule, uint16_t arcid, int start, int 
     if (zf_rd32(arc + 4) == 2 && n->lexfn && lf->len > 0) {
         /* FUN_18013f510: the leaf carries the attributes of the lexicon item (observed: the first item that
            satisfies the input label's constraint) */
-        const uint8_t *inL = DLIST(n, zf_rd32(arc + 8));
-        uint32_t gin = zf_rd16(inL) ? zf_rd32(LABEL(n, zf_rd32(inL + 4)) + 24) : 0xFFFFFFFFu;
+        const uint8_t *inL;
+        uint32_t gin = 0xFFFFFFFFu;
         uint32_t pairs[LEX_MAXIT * LEX_MAXP];
         int counts[LEX_MAXIT], ni, i;
+        if (!dlist_at(n, zf_rd32(arc + 8), &inL)) return t;
+        if (zf_rd16(inL)) {
+            const uint8_t *L = label_at(n, zf_rd32(inL + 4));
+            if (L) gin = zf_rd32(L + 24);
+        }
         ni = n->lexfn(n->lexctx, lf->text, lf->len, pairs, counts, LEX_MAXIT, LEX_MAXP);
         for (i = 0; i < ni; i++) {
             if (attr_ok(n, gin, pairs + i * LEX_MAXP, counts[i])) {
@@ -1056,6 +1213,7 @@ static tnode *make_leaf(zwalk *W, uint16_t rule, uint16_t arcid, int start, int 
 }
 
 static tnode *build440(zwalk *W, uint16_t id, uint16_t parent_rule);
+static int edge_in_range(const zparse *P, uint16_t x);
 
 static void rule_node(zwalk *W, tnode *t, uint16_t rule, uint16_t parent_rule)
 {
@@ -1068,24 +1226,30 @@ static void rule_node(zwalk *W, tnode *t, uint16_t rule, uint16_t parent_rule)
 static tnode *build708(zwalk *W, uint16_t id, uint16_t parent_rule)
 {
     zparse *P = W->P;
-    zedge e = *E_OF(P, id);
-    int ne1 = (e.c1 != 0) && !is_empty(P, e.c1);
-    int ne2 = !is_empty(P, e.c2);
-    tnode *t = tn_new(e.rule);
+    zedge e;
+    int ne1, ne2;
+    tnode *t;
+    if (P->oom || id < P->base || (uint32_t)(id - P->base) >= (uint32_t)P->ne) return NULL;
+    e = *E_OF(P, id);
+    ne1 = (e.c1 != 0) && !is_empty(P, e.c1);
+    ne2 = !is_empty(P, e.c2);
+    t = tn_new(P, e.rule);
+    if (!t) return NULL;
     t->cost = e.cost;
     rule_node(W, t, e.rule, parent_rule);
     if (ne1 + ne2 == 1) {
         uint16_t ch = ne2 ? e.c2 : e.c1;
-        if (ch >= P->base) tn_add(t, build440(W, ch, e.rule));
-        else tn_add(t, make_leaf(W, e.rule, ch, e.start, e.end));
+        if (ch >= P->base) tn_add(P, t, build440(W, ch, e.rule));
+        else tn_add(P, t, make_leaf(W, e.rule, ch, e.start, e.end));
     } else {
         int mid = e.start;
         if (e.c1 >= P->base) {
-            tn_add(t, build440(W, e.c1, e.rule));
-            mid = E_OF(P, e.c1)->end;
+            tnode *c = build440(W, e.c1, e.rule);
+            tn_add(P, t, c);
+            if (c) mid = E_OF(P, e.c1)->end;
         }
-        if (e.c2 >= P->base) tn_add(t, build440(W, e.c2, e.rule));
-        else tn_add(t, make_leaf(W, e.rule, e.c2, mid, e.end));
+        if (e.c2 >= P->base) tn_add(P, t, build440(W, e.c2, e.rule));
+        else tn_add(P, t, make_leaf(W, e.rule, e.c2, mid, e.end));
     }
     return t;
 }
@@ -1103,24 +1267,32 @@ static void ms_shortsort(tnode **a, int n)
     }
 }
 
+static int edge_in_range(const zparse *P, uint16_t x)
+{
+    return x != 0xFFFF && x >= P->base && (uint32_t)(x - P->base) < (uint32_t)P->ne;
+}
+
 static tnode *build440(zwalk *W, uint16_t id, uint16_t parent_rule)
 {
     zparse *P = W->P;
-    int nalt = 0;
+    int nalt = 0, guard = 0;
     uint16_t x = id;
     tnode *t;
+    if (P->oom) return NULL;
     if (++W->depth > 0x200) { W->depth--; return NULL; }
-    while (x != 0xFFFF && x >= P->base) {
+    if (!edge_in_range(P, id)) { W->depth--; return NULL; }
+    while (edge_in_range(P, x) && guard++ < 0x10000) {
         if (!is_empty(P, x)) nalt++;
         x = E_OF(P, x)->next;
     }
     if (nalt > 1) {
-        tnode *a = tn_new(E_OF(P, id)->rule);
+        tnode *a = tn_new(P, E_OF(P, id)->rule);
+        if (!a) { W->depth--; return NULL; }
         a->alt = 1;
         a->altid = W->nalt++;
-        x = id;
-        while (x != 0xFFFF && x >= P->base && a->nch < nalt) {
-            if (!is_empty(P, x)) tn_add(a, build708(W, x, parent_rule));
+        x = id; guard = 0;
+        while (edge_in_range(P, x) && guard++ < 0x10000 && a->nch < nalt && !P->oom) {
+            if (!is_empty(P, x)) tn_add(P, a, build708(W, x, parent_rule));
             x = E_OF(P, x)->next;
         }
         if (a->nch > 2) ms_shortsort(a->ch + 1, a->nch - 1);   /* children 1..n-1 only (qsort of +8) */
@@ -1162,16 +1334,25 @@ static int choose_greedy(zwalk *W, tnode *t)
 /* concrete copy of the chosen path (shares nothing) */
 static tnode *materialize(zwalk *W, const tnode *t)
 {
+    zparse *P = W->P;
     tnode *c;
     int i;
+    if (P->oom || !t) return NULL;
     if (t->alt) {
+        if (!t->nch || W->choice[t->altid] < 0 || W->choice[t->altid] >= t->nch) return NULL;
         c = materialize(W, t->ch[W->choice[t->altid]]);
         return c;
     }
-    c = tn_new(t->rule);
+    c = tn_new(P, t->rule);
+    if (!c) return NULL;
     c->leaf = t->leaf; c->g = t->g; c->newrule = t->newrule; c->cost = t->cost; c->lf = t->lf;
     c->nlp = t->nlp; memcpy(c->lp, t->lp, sizeof c->lp);
-    for (i = 0; i < t->nch; i++) tn_add(c, materialize(W, t->ch[i]));
+    for (i = 0; i < t->nch; i++) {
+        tnode *ch = materialize(W, t->ch[i]);
+        if (!ch) { tn_free(c); return NULL; }
+        tn_add(P, c, ch);
+        if (P->oom) { tn_free(c); return NULL; }
+    }
     return c;
 }
 
@@ -1181,7 +1362,7 @@ static int has_x2c(zwalk *W, const tnode *t)
     int i;
     if (!t->leaf && t->rule < n->nsym && t->newrule) {
         const zrule *R = &n->rules[t->rule];
-        if (R->x2c && zf_rd16(n->b3 + R->x2c)) return 1;
+        if (R->x2c && zf_range(R->x2c, 2, n->n3) && zf_rd16(n->b3 + R->x2c)) return 1;
     }
     for (i = 0; i < t->nch; i++) if (has_x2c(W, t->ch[i])) return 1;
     return 0;
@@ -1190,13 +1371,14 @@ static int has_x2c(zwalk *W, const tnode *t)
 /* FUN_1800437fc (sequence nodes only) */
 static void flatten(zwalk *W, tnode *t, int inherited)
 {
-    const zf1_net *n = W->P->net;
+    zparse *P = W->P;
+    const zf1_net *n = P->net;
     const zrule *R = t->rule < n->nsym ? &n->rules[t->rule] : NULL;
     int bperm = 0, bx2c = inherited, merge, i;
-    if (t->leaf) return;
+    if (P->oom || t->leaf) return;
     if (R) {
-        bperm = R->x1c && zf_rd32(n->b3 + R->x1c) != 0;
-        if (!inherited) bx2c = R->x2c && zf_rd16(n->b3 + R->x2c) != 0;
+        bperm = R->x1c && zf_range(R->x1c, 4, n->n3) && zf_rd32(n->b3 + R->x1c) != 0;
+        if (!inherited) bx2c = R->x2c && zf_range(R->x2c, 2, n->n3) && zf_rd16(n->b3 + R->x2c) != 0;
     }
     merge = bperm || bx2c;
     for (i = 0; i < t->nch; i++) {
@@ -1218,8 +1400,13 @@ static void flatten(zwalk *W, tnode *t, int inherited)
         } else {
             int k = c->nch, j;
             if (t->nch - 1 + k > t->cap) {
-                t->cap = t->nch - 1 + k + 4;
-                t->ch = (tnode **)realloc(t->ch, sizeof(tnode *) * (size_t)t->cap);
+                int nc = t->nch - 1 + k + 4;
+                tnode **nv;
+                if (nc <= t->cap) { P->oom = 1; return; }
+                nv = (tnode **)realloc(t->ch, sizeof(tnode *) * (size_t)nc);
+                if (!nv) { P->oom = 1; return; }
+                t->ch = nv;
+                t->cap = nc;
             }
             memmove(t->ch + i + k, t->ch + i + 1, sizeof(tnode *) * (size_t)(t->nch - i - 1));
             for (j = 0; j < k; j++) t->ch[i + j] = c->ch[j];
@@ -1257,13 +1444,20 @@ static void var_bind(zvars *V, int v, const uint32_t *s)
 static void attrs_of(const zf1_net *n, uint32_t g, uint16_t *id, uint16_t *val, uint32_t *kind, int *na)
 {
     const uint8_t *gl;
+    uint32_t go;
     int c, i;
     *na = 0;
     if (g == 0xFFFFFFFFu || g >= n->nG) return;
-    gl = n->b3 + zf_rd32(n->G + 4 * (size_t)g);
+    go = zf_rd32(n->G + 4 * (size_t)g);
+    if (!zf_range(go, 4, n->n3)) return;
+    gl = n->b3 + go;
     c = zf_rd16(gl);
+    if (!zf_range(go, 4 + 4 * (size_t)c, n->n3)) return;
     for (i = 0; i < c && *na < 16; i++) {
-        const uint8_t *h = n->H + 12 * (size_t)zf_rd32(gl + 4 + 4 * i);
+        uint32_t hi = zf_rd32(gl + 4 + 4 * (size_t)i);
+        const uint8_t *h;
+        if (hi >= n->nH) continue;
+        h = n->H + 12 * (size_t)hi;
         id[*na] = zf_rd16(h); val[*na] = zf_rd16(h + 2); kind[*na] = zf_rd32(h + 4);
         (*na)++;
     }
@@ -1302,10 +1496,14 @@ static void vars_walk(zwalk *W, const tnode *t, zctx *ctx, zvars *V)
     }
     {
         const zrule *R = &n->rules[t->rule];
-        int base = V->n, nx = R->x2c ? zf_rd16(n->b3 + R->x2c) : 0, k;
+        int base = V->n, nx = 0, k;
+        if (R->x2c && zf_range(R->x2c, 2, n->n3)) {
+            nx = zf_rd16(n->b3 + R->x2c);
+            if (!zf_range(R->x2c, 4 + 4 * (size_t)nx, n->n3)) nx = 0;
+        }
         for (k = 0; k < nx && V->n < MAXVAR; k++) {
-            uint32_t fi = zf_rd32(n->b3 + R->x2c + 4 + 4 * k);
-            V->id[V->n] = (uint16_t)zf_rd32(n->F + 8 * (size_t)fi);
+            uint32_t fi = zf_rd32(n->b3 + R->x2c + 4 + 4 * (size_t)k);
+            V->id[V->n] = fi < n->nF ? (uint16_t)zf_rd32(n->F + 8 * (size_t)fi) : 0;
             V->bound[V->n] = 0;
             V->n++;
         }
@@ -1313,11 +1511,18 @@ static void vars_walk(zwalk *W, const tnode *t, zctx *ctx, zvars *V)
             zctx c2;
             c2.n = 0;
             for (k = 0; k < nx && base + k < V->n; k++) {
-                uint32_t fi = zf_rd32(n->b3 + R->x2c + 4 + 4 * k);
-                const uint8_t *fl = n->b3 + zf_rd32(n->F + 8 * (size_t)fi + 4);
-                int fc = zf_rd16(fl), q;
+                uint32_t fi = zf_rd32(n->b3 + R->x2c + 4 + 4 * (size_t)k);
+                uint32_t fo;
+                const uint8_t *fl;
+                int fc, q;
+                if (fi >= n->nF) continue;
+                fo = zf_rd32(n->F + 8 * (size_t)fi + 4);
+                if (!zf_range(fo, 2, n->n3)) continue;
+                fl = n->b3 + fo;
+                fc = zf_rd16(fl);
+                if (!zf_range(fo, 4 + 4 * (size_t)fc, n->n3)) continue;
                 for (q = 0; q < fc; q++)
-                    if ((int)zf_rd32(fl + 4 + 4 * q) == i) { c2.v[c2.n++] = base + k; break; }
+                    if ((int)zf_rd32(fl + 4 + 4 * (size_t)q) == i) { if (c2.n < MAXVAR) c2.v[c2.n++] = base + k; break; }
             }
             for (k = 0; k < ctx->n; k++)
                 for (j = 0; j < na; j++)
@@ -1343,21 +1548,23 @@ static int consistent(zwalk *W, const tnode *t)
 /* FUN_180136670 / FUN_180136474 (lattice mode 0: new[i] = old[perm[i]]) */
 static void permute(zwalk *W, tnode *t, int newrule)
 {
-    const zf1_net *n = W->P->net;
+    zparse *P = W->P;
+    const zf1_net *n = P->net;
     int i;
-    if (t->leaf) return;
+    if (P->oom || t->leaf) return;
     for (i = 0; i < t->nch; i++) permute(W, t->ch[i], t->ch[i]->rule != t->rule);
     if (newrule && t->rule < n->nsym) {
         const zrule *R = &n->rules[t->rule];
-        if (R->x1c) {
+        if (R->x1c && zf_range(R->x1c, 4, n->n3)) {
             uint32_t cnt = zf_rd32(n->b3 + R->x1c);
-            if (cnt && cnt == (uint32_t)t->nch) {
-                tnode **old = (tnode **)malloc(sizeof(tnode *) * cnt);
+            if (cnt && cnt == (uint32_t)t->nch && zf_range(R->x1c, 4 + 4 * (size_t)cnt, n->n3)) {
+                tnode **old = (tnode **)malloc(sizeof(tnode *) * (size_t)cnt);
                 uint32_t k;
-                memcpy(old, t->ch, sizeof(tnode *) * cnt);
+                if (!old) { P->oom = 1; return; }
+                memcpy(old, t->ch, sizeof(tnode *) * (size_t)cnt);
                 for (k = 0; k < cnt; k++) {
-                    uint32_t p = zf_rd32(n->b3 + R->x1c + 4 + 4 * k);
-                    if (p < cnt) t->ch[k] = old[p];
+                    uint32_t q = zf_rd32(n->b3 + R->x1c + 4 + 4 * (size_t)k);
+                    if (q < cnt) t->ch[k] = old[q];
                 }
                 free(old);
             }
@@ -1377,10 +1584,18 @@ static int find_category(zwalk *W, const tnode *t)
             W->res->catrule = t->rule;
             W->res->nattrs = 0;
             if (R->attrs != 0xFFFFFFFFu && R->attrs < n->nG) {
-                const uint8_t *gl = n->b3 + zf_rd32(n->G + 4 * (size_t)R->attrs);
-                int c = zf_rd16(gl), k;
-                for (k = 0; k < c && W->res->nattrs < 16; k++)
-                    W->res->attrs[W->res->nattrs++] = zf_rd32(n->H + 12 * (size_t)zf_rd32(gl + 4 + 4 * k));
+                uint32_t go = zf_rd32(n->G + 4 * (size_t)R->attrs);
+                if (zf_range(go, 4, n->n3)) {
+                    const uint8_t *gl = n->b3 + go;
+                    int c = zf_rd16(gl), k;
+                    if (zf_range(go, 4 + 4 * (size_t)c, n->n3)) {
+                        for (k = 0; k < c && W->res->nattrs < 16; k++) {
+                            uint32_t hi = zf_rd32(gl + 4 + 4 * (size_t)k);
+                            if (hi < n->nH)
+                                W->res->attrs[W->res->nattrs++] = zf_rd32(n->H + 12 * (size_t)hi);
+                        }
+                    }
+                }
             }
             return 1;
         }
@@ -1400,12 +1615,19 @@ static void tn_dump(const tnode *t, int d)
 
 static void collect(zwalk *W, const tnode *t)
 {
+    zparse *P = W->P;
     int i;
+    if (P->oom) return;
     if (t->leaf) {
         zf1_netres *r = W->res;
         if (r->nleaves == r->capleaves) {
-            r->capleaves = r->capleaves ? r->capleaves * 2 : 32;
-            r->leaves = (zf1_leaf *)realloc(r->leaves, sizeof(zf1_leaf) * (size_t)r->capleaves);
+            int nc = r->capleaves ? r->capleaves * 2 : 32;
+            zf1_leaf *nl;
+            if (nc <= r->capleaves) { P->oom = 1; return; }
+            nl = (zf1_leaf *)realloc(r->leaves, sizeof(zf1_leaf) * (size_t)nc);
+            if (!nl) { P->oom = 1; return; }
+            r->leaves = nl;
+            r->capleaves = nc;
         }
         r->leaves[r->nleaves++] = t->lf;
         return;
@@ -1416,9 +1638,13 @@ static void collect(zwalk *W, const tnode *t)
 /* choice vectors in preference order when agreement variables are present */
 static tnode *choose_constrained(zwalk *W, tnode *root)
 {
+    zparse *P = W->P;
     int *best = NULL, bestcost = 0, i, total = 1;
-    int *cnt = (int *)calloc((size_t)W->nalt + 1, sizeof(int));
+    int *cnt;
     tnode *res = NULL;
+    if (P->oom) return NULL;
+    cnt = (int *)calloc((size_t)W->nalt + 1, sizeof(int));
+    if (!cnt) { P->oom = 1; return NULL; }
     /* count options per ALT node */
     {
         tnode *stack[1024];
@@ -1434,8 +1660,10 @@ static tnode *choose_constrained(zwalk *W, tnode *root)
     if (total > 4096) { free(cnt); return NULL; }
     memset(W->choice, 0, sizeof(int) * (size_t)W->nalt);
     best = (int *)malloc(sizeof(int) * ((size_t)W->nalt + 1));
+    if (!best) { P->oom = 1; free(cnt); return NULL; }
     for (;;) {
         int c = tree_cost(W, root), better = 0;
+        if (P->oom) break;
         if (!res || c < bestcost) better = 1;
         else if (c == bestcost) {
             /* tie: prefer later alternatives (compare choice vectors in ALT preorder) */
@@ -1445,14 +1673,18 @@ static tnode *choose_constrained(zwalk *W, tnode *root)
         }
         if (better) {
             tnode *m = materialize(W, root);
-            flatten(W, m, 0);
-            if (consistent(W, m)) {
-                if (res) tn_free(res);
-                res = m;
-                bestcost = c;
-                memcpy(best, W->choice, sizeof(int) * (size_t)W->nalt);
-            } else {
-                tn_free(m);
+            if (!m) { if (P->oom) break; }
+            else {
+                flatten(W, m, 0);
+                if (P->oom) { tn_free(m); break; }
+                if (consistent(W, m)) {
+                    if (res) tn_free(res);
+                    res = m;
+                    bestcost = c;
+                    memcpy(best, W->choice, sizeof(int) * (size_t)W->nalt);
+                } else {
+                    tn_free(m);
+                }
             }
         }
         for (i = W->nalt - 1; i >= 0; i--) {
@@ -1469,26 +1701,40 @@ static tnode *choose_constrained(zwalk *W, tnode *root)
 /* build the chosen, flattened, permuted result tree and collect leaves / category */
 static void make_result(zwalk *W, uint16_t best)
 {
-    tnode *root = build440(W, best, 0xFFFF), *m = NULL;
+    zparse *P = W->P;
+    tnode *root, *m = NULL;
+    if (P->oom) return;
+    root = build440(W, best, 0xFFFF);
     if (!root) return;
+    if (P->oom) { tn_free(root); return; }
     W->choice = (int *)calloc((size_t)W->nalt + 1, sizeof(int));
+    if (!W->choice) { P->oom = 1; tn_free(root); return; }
     if (W->nalt && has_x2c(W, root)) {
         m = choose_constrained(W, root);
-        if (!m) W->res->nores = 1;
+        if (!m && !P->oom) W->res->nores = 1;
     } else {
         choose_greedy(W, root);
         m = materialize(W, root);
-        flatten(W, m, 0);
+        if (m) flatten(W, m, 0);
+    }
+    if (P->oom) {
+        tn_free(m);
+        tn_free(root);
+        free(W->choice);
+        W->choice = NULL;
+        return;
     }
     if (m) {
         if (zf1_net_trace & 2) tn_dump(m, 0);
         find_category(W, m);
         permute(W, m, 1);
+        if (P->oom) { tn_free(m); tn_free(root); free(W->choice); W->choice = NULL; return; }
         collect(W, m);
         tn_free(m);
     }
     tn_free(root);
     free(W->choice);
+    W->choice = NULL;
 }
 
 /* ------------------------------------------------------------------ driver */
@@ -1532,6 +1778,7 @@ int zf1_net_parse(zf1_net *net, const zf_char *text, int len, int start, int mod
         res->found = 1; res->special = 1; res->start = start; res->len = tl;
         res->capleaves = 1;
         res->leaves = (zf1_leaf *)calloc(1, sizeof(zf1_leaf));
+        if (!res->leaves) { memset(res, 0, sizeof *res); res->catrule = -1; return -1; }
         res->leaves[0].text = text + start; res->leaves[0].len = tl;
         res->leaves[0].start = start; res->leaves[0].end = start + tl;
         res->nleaves = 1;
@@ -1559,39 +1806,56 @@ int zf1_net_parse(zf1_net *net, const zf_char *text, int len, int start, int mod
         P.ag = W->ag; P.agcap = W->agcap;
         P.nt = W->nt; P.ntcap = W->ntcap;
     } else {
-        net->ws = calloc(1, sizeof(zparse));
+        zparse *NW = (zparse *)calloc(1, sizeof(zparse));
+        if (!NW) return -1;
+        net->ws = NW;
         P.htcap = 1024;
         P.ht = (uint32_t *)calloc(P.htcap, sizeof(uint32_t));
         P.bhead = (int *)malloc(sizeof(int) * 65536);
         P.btail = (int *)malloc(sizeof(int) * 65536);
         P.bmap = (uint64_t *)malloc(sizeof(uint64_t) * 1024);
+        if (!P.ht || !P.bhead || !P.btail || !P.bmap) {
+            free(P.ht); free(P.bhead); free(P.btail); free(P.bmap);
+            free(NW);
+            net->ws = NULL;
+            return -1;
+        }
     }
     P.aghead = -1; P.agfree = -1;
     memset(P.bmap, 0, sizeof(uint64_t) * 1024);
     P.bmin = 0;
     P.best = 0xFFFF;
-    poslist(&P, &P.comp_by_start, len + 1);
+    if (!poslist(&P, &P.comp_by_start, len + 1)) P.oom = 1;
     /* top edge */
-    if (net->nsym && first_ok(&P, &net->rules[0], start)) {
+    if (!P.oom && net->nsym && first_ok(&P, &net->rules[0], start)) {
         zedge t;
         int id, k;
         memset(&t, 0, sizeof t);
         t.start = t.end = (uint16_t)start; t.next = 0xFFFF;
         id = new_edge(&P, &t);
-        k = ag_alloc(&P, (uint16_t)id);
-        ag_push_tail(&P, k, 0);
-        ht_set(&P, E_OF(&P, id), AGF | (uint32_t)k);
-        for (;;) {
-            int k2 = ag_pop(&P);
-            uint16_t eid;
-            if (k2 < 0) break;
-            eid = P.ag[k2].id;
-            P.ag[k2].next = P.agfree;
-            P.agfree = k2;
-            rc = process(&P, eid);
-            if (rc < 0) break;
+        if (id >= 0) {
+            k = ag_alloc(&P, (uint16_t)id);
+            if (k < 0) {
+                P.oom = 1;
+            } else {
+                ag_push_tail(&P, k, 0);
+                ht_set(&P, E_OF(&P, id), AGF | (uint32_t)k);
+                for (;;) {
+                    int k2;
+                    uint16_t eid;
+                    if (P.oom) { rc = ERR_FATAL; break; }
+                    k2 = ag_pop(&P);
+                    if (k2 < 0) break;
+                    eid = P.ag[k2].id;
+                    P.ag[k2].next = P.agfree;
+                    P.agfree = k2;
+                    rc = process(&P, eid);
+                    if (rc < 0) break;
+                }
+            }
         }
     }
+    if (P.oom) rc = ERR_FATAL;
     res->nedges = P.ne;
     zf1_net_stat_edges += P.ne;
     zf1_net_stat_parses++;
@@ -1607,6 +1871,7 @@ int zf1_net_parse(zf1_net *net, const zf_char *text, int len, int start, int mod
         memset(&W, 0, sizeof W);
         W.P = &P; W.res = res;
         make_result(&W, P.best);
+        if (P.oom) { res->found = 0; res->err = -1; }
     }
     {
         zparse *W = (zparse *)net->ws;
