@@ -3,6 +3,7 @@
 #include "zf1_frag.h"
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
 
 typedef zf_char wc;
 
@@ -130,6 +131,7 @@ static const wc *x_attr(const wc *t, const wc *end, const char *name, int *len)
                 wc quote;
                 q++;
                 while (q < end && x_isws(*q)) q++;
+                if (q >= end) return NULL;
                 quote = *q;
                 if (quote == '"' || quote == '\'') {
                     const wc *v = ++q;
@@ -144,14 +146,29 @@ static const wc *x_attr(const wc *t, const wc *end, const char *name, int *len)
     return NULL;
 }
 
+static int sat_add(int a, long b)
+{
+    long long v = (long long)a + (long long)b;
+    if (v > INT_MAX) return INT_MAX;
+    if (v < INT_MIN) return INT_MIN;
+    return (int)v;
+}
+
 static long x_long(const wc *v, int n)
 {
-    long x = 0;
+    long long x = 0;
     int i = 0, neg = 0;
     while (i < n && x_isws(v[i])) i++;
     if (i < n && (v[i] == '-' || v[i] == '+')) neg = v[i++] == '-';
-    while (i < n && v[i] >= '0' && v[i] <= '9') x = x * 10 + (v[i++] - '0');
-    return neg ? -x : x;
+    while (i < n && v[i] >= '0' && v[i] <= '9') {
+        int d = v[i++] - '0';
+        if (x < 2147483648LL) {
+            x = x * 10 + d;
+            if (x > 2147483648LL) x = 2147483648LL;
+        }
+    }
+    if (neg) return x >= 2147483648LL ? (long)INT_MIN : (long)-x;
+    return x > 2147483647LL ? (long)INT_MAX : (long)x;
 }
 
 static int x_name_is(const wc *s, int n, const char *name) { return (int)strlen(name) == n && !wnicmp_a(s, name, n); }
@@ -249,12 +266,12 @@ static int sapi_xml_parse(zf1_frags *f)
                         nst.vol = x < 0 ? 0 : x > 100 ? 100 : (int)x;
                     } else if (x_name_is(nm0, nn, "rate")) {
                         if ((v = x_attr(b + ns, b + te, "absspeed", &vl)) != NULL) nst.rate = (int)x_long(v, vl);
-                        else if ((v = x_attr(b + ns, b + te, "speed", &vl)) != NULL) nst.rate += (int)x_long(v, vl);
+                        else if ((v = x_attr(b + ns, b + te, "speed", &vl)) != NULL) nst.rate = sat_add(nst.rate, x_long(v, vl));
                     } else if (x_name_is(nm0, nn, "pitch")) {
                         if ((v = x_attr(b + ns, b + te, "absmiddle", &vl)) != NULL) nst.pitch = (int)x_long(v, vl);
-                        else if ((v = x_attr(b + ns, b + te, "middle", &vl)) != NULL) nst.pitch += (int)x_long(v, vl);
+                        else if ((v = x_attr(b + ns, b + te, "middle", &vl)) != NULL) nst.pitch = sat_add(nst.pitch, x_long(v, vl));
                         if ((v = x_attr(b + ns, b + te, "absrange", &vl)) != NULL) nst.range = (int)x_long(v, vl);
-                        else if ((v = x_attr(b + ns, b + te, "range", &vl)) != NULL) nst.range += (int)x_long(v, vl);
+                        else if ((v = x_attr(b + ns, b + te, "range", &vl)) != NULL) nst.range = sat_add(nst.range, x_long(v, vl));
                     } else if (x_name_is(nm0, nn, "emph")) {
                         nst.emph = 1;
                     } else if (x_name_is(nm0, nn, "spell")) {
@@ -388,6 +405,7 @@ static int build_nodes(zf1_frags *f)
             }
             if ((s->action & ~6) == 0 && s->action != 2 && s->text && has_zw) {
                 copy = (zf_char *)malloc(sizeof(zf_char) * ((size_t)len + 2));
+                if (!copy) return -1;
                 for (k = 0, m = 0; k < len; k++)
                     if (s->text[k] != 0x200b) copy[m++] = s->text[k];
                 copy[m] = 0;
@@ -395,6 +413,7 @@ static int build_nodes(zf1_frags *f)
                 len = m;
             } else if (s->text) {
                 copy = (zf_char *)malloc(sizeof(zf_char) * ((size_t)len + 2));
+                if (!copy) return -1;
                 memcpy(copy, s->text, sizeof(zf_char) * (size_t)len);
                 copy[len] = follow;
                 copy[len + 1] = 0;

@@ -9,7 +9,7 @@
 typedef struct zf1_cart_tree {
     uint32_t nnodes;
     const uint8_t *nodes;               /* u32 {u16 a, u16 b} */
-    uint32_t nleaf;
+    uint32_t nleaf;                     /* leaf section size in bytes */
     const uint8_t *leaf;                /* distributions */
     uint32_t nq;
     const uint8_t *q;                   /* u16 question terms */
@@ -25,6 +25,10 @@ typedef struct zf1_cart {
     uint32_t nqd;
     const uint8_t *qd;                  /* u16 question definitions */
     zf1_cart_tree tree[64];             /* index = letter index (1..nlet-1) */
+    /* bounds of the loaded resource sections (validated by zf1_cart_init) */
+    uint32_t letcount, outcount;
+    size_t letpool_len, outpool_len;
+    size_t qdbytes;
 } zf1_cart;
 
 int zf1_cart_init(zf1_cart *c, const uint8_t *res, size_t size);   /* 0 ok */

@@ -46,7 +46,9 @@ static uint32_t phflags(const zf1_pron *p, uint16_t id)
 /* ---------------- word pronunciation list (CTTSPronunciationList) ---------------- */
 void zf1_word_setpron(zf_word *w, const uint16_t *ph, int src, int force)
 {
-    int i, pos;
+    int pos;
+    zf_char *dup;
+    zf_char **np;
     static const uint16_t empty = 0;
     if (w->i278 == 20 && !force) return;
     if (!ph) ph = &empty;
@@ -56,15 +58,18 @@ void zf1_word_setpron(zf_word *w, const uint16_t *ph, int src, int force)
         if (c == 0) { w->cur_pron = pos; goto done; }
         if (c < 0) break;
     }
-    w->prons = (zf_char **)realloc(w->prons, sizeof(zf_char *) * (size_t)(w->nprons + 1));
+    dup = zf_strndup(ph, (size_t)u16len(ph));
+    if (!dup) return;
+    np = (zf_char **)realloc(w->prons, sizeof(zf_char *) * (size_t)(w->nprons + 1));
+    if (!np) { free(dup); return; }
+    w->prons = np;
     memmove(w->prons + pos + 1, w->prons + pos, sizeof(zf_char *) * (size_t)(w->nprons - pos));
-    w->prons[pos] = zf_strndup(ph, (size_t)u16len(ph));
+    w->prons[pos] = dup;
     w->nprons++;
     w->cur_pron = pos;
 done:
     if (!ph[0]) { free(w->pron); w->pron = NULL; }
     if (src != 0x17) w->i278 = src;
-    (void)i;
 }
 
 /* list vt+0x18 only (FUN_180059ea8 path: no i278 change here) */
@@ -83,25 +88,54 @@ const uint16_t *zf1_word_curpron(const zf_word *w)
 }
 
 /* ---------------- init ---------------- */
+static int pron_chartab_load(zf1_chartab *ct, const uint8_t *r, size_t n)
+{
+    uint32_t cnt, i;
+    size_t pool_len;
+    const uint8_t *rec, *pool;
+    if (!r || n < 4) return 0;
+    cnt = zf_rd32(r);
+    if ((uint64_t)cnt > (uint64_t)(n - 4) / 16u) return 0;
+    rec = r + 4;
+    pool_len = n - 4u - 16u * (size_t)cnt;
+    pool = rec + 16u * (size_t)cnt;
+    for (i = 0; i < cnt; i++) {
+        const uint8_t *row = rec + 16u * (size_t)i;
+        int k;
+        for (k = 0; k < 2; k++) {
+            uint32_t off = zf_rd32(row + 8 + 4 * k);
+            size_t j;
+            if (off > pool_len || pool_len - off < 2) return 0;
+            for (j = off; j + 2 <= pool_len; j += 2)
+                if (!zf_rd16(pool + j)) break;
+            if (j + 2 > pool_len) return 0;
+        }
+    }
+    ct->n = cnt;
+    ct->rec = rec;
+    ct->pool = pool;
+    return 1;
+}
+
 int zf1_pron_init(zf1_pron *p, const zf1_dat *d, const zf1_lex *lx, const zf1_phoneset *ps)
 {
     size_t n;
     const uint8_t *r;
+    if (!p || !d) return -1;
     memset(p, 0, sizeof *p);
     p->lx = lx;
     p->ps = ps;
     r = zf1_dat_get(d, 0xac4aefcf, 0xd18325ec, &n);
     if (r && zf1_cart_init(&p->cart, r, n) == 0) p->have_cart = 1;
     r = zf1_dat_get(d, 0xf6e4f50a, 0x80b9a5a3, &n);
-    if (r && n >= 4) {
-        p->ct.n = zf_rd32(r);
-        p->ct.rec = r + 4;
-        p->ct.pool = r + 4 + 16 * (size_t)p->ct.n;
-    }
+    if (r) pron_chartab_load(&p->ct, r, n);
     r = zf1_dat_get(d, 0x78f6770d, 0x7ab40d39, &n);
     if (r && n >= 4) {
-        p->nonset = zf_rd32(r);
-        p->onset = r + 4;
+        uint32_t cnt = zf_rd32(r);
+        if ((uint64_t)cnt * 8u <= (uint64_t)(n - 4)) {
+            p->nonset = cnt;
+            p->onset = r + 4;
+        }
     }
     p->sylmark = (uint16_t)zf1_phone_id(ps, "-", 1);
     p->sep = (uint16_t)zf1_phone_id(ps, "&", 1);

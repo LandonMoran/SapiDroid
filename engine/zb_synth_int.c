@@ -542,6 +542,7 @@ int zb_synth_int(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write_fn wri
                 if (zb_wave_add_blocks(wr, blk + nblk, nb) == 0) {
                     for (j = 0; j < nb; j++) {
                         if (!zb_wave_next(wr, pcm, &out, &nout)) break;
+                        if (nout < 0) { rc = -1; break; }
                         if (trace) { trace->block_phone0 = wphone; trace->block_phones = blk[nblk + j]; }
                         wphone += blk[nblk + j];
                         if (write && nout > 0 && write(user, out, (int)nout)) { rc = 1; break; }
@@ -550,7 +551,7 @@ int zb_synth_int(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write_fn wri
                 }
             }
             nblk += nb;
-            if (rc == 1) break;
+            if (rc != 0) break;
         }
         start += cnt;
     }

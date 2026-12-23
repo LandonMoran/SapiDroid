@@ -103,6 +103,7 @@ int zf1_tn_normalize(zf1_tn *t, const zf_char *text, int len, const zf_char *cat
         s = zf1_netres_text(&r);
     }
     zf1_netres_free(&r);
+    if (!s) return 1;
     /* split on ' ' (1800c40b0 loop: empty pieces are skipped) */
     for (p = s;;) {
         q = p;
@@ -280,8 +281,13 @@ int zf1_tn_segment(zf1_tn *t, const zf_char *text, int len, const zf_char *sayas
         uint16_t attr;
         rc = zf1_ne_findnext(t, text + pos, len - pos, category, &pre, &el, cat, 64, &attr);
         if (n + 2 > cap) {
-            cap = cap ? cap * 2 : 8;
-            out = (zf1_tnseg *)realloc(out, sizeof(zf1_tnseg) * (size_t)cap);
+            int ncap = cap ? cap * 2 : 8;
+            zf1_tnseg *no;
+            if (ncap <= cap) { free(out); *segs = NULL; return 0; }
+            no = (zf1_tnseg *)realloc(out, sizeof(zf1_tnseg) * (size_t)ncap);
+            if (!no) { free(out); *segs = NULL; return 0; }
+            out = no;
+            cap = ncap;
         }
         if (rc != 0) {
             out[n].off = pos; out[n].len = len - pos; out[n].entity = 0; out[n].cat[0] = 0; n++;

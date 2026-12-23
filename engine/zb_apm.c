@@ -162,6 +162,10 @@ int zb_apm_load(ZbVoice *v, const char *path, char *err, int errlen)
     v->rate = (int)rd32(h + 0x10);
     v->bits = (int)rd32(h + 0x14);
     v->shift = (int)rd32(h + 0x18);
+    if (v->rate < 8000 || v->rate > 48000 || v->bits != 16 || v->shift < 1 || v->shift > 480) {
+        snprintf(err, errlen, "APM header has a bad rate/bits/shift");
+        return -1;
+    }
     qoff = rd32(h + 0x1c);
     moff = rd32(h + 0x24);
     soff = rd32(h + 0x2c);
@@ -261,13 +265,13 @@ int zb_apm_load(ZbVoice *v, const char *path, char *err, int errlen)
         q += 16;
         m->nwin = (int)rd32(q);
         q += 4;
-        if (m->nwin < 0 || m->nwin > 8) { snprintf(err, errlen, "APM model %u has a bad window count", i); return -1; }
+        if (m->nwin < 0 || m->nwin > ZB_MAXWIN) { snprintf(err, errlen, "APM model %u has a bad window count", i); return -1; }
         for (j = 0; j < (uint32_t)m->nwin; j++) {
             uint32_t c;
             if (!apm_has(v, q, 4)) { snprintf(err, errlen, "APM model %u window truncated", i); return -1; }
             w = rd32(q);
             q += 4;
-            if (w > 8 || !apm_has(v, q, 4 * (size_t)w)) { snprintf(err, errlen, "APM model %u window truncated", i); return -1; }
+            if (w > 5 || !apm_has(v, q, 4 * (size_t)w)) { snprintf(err, errlen, "APM model %u window truncated", i); return -1; }
             if (j < ZB_MAXWIN) {
                 m->winw[j] = (int)w;
                 for (c = 0; c < w && c < 5; c++) m->win[j][c] = rdf(q + 4 * c);
@@ -316,6 +320,9 @@ int zb_apm_load(ZbVoice *v, const char *path, char *err, int errlen)
                 }
             }
             t += 4 + 8 * m->nstate;
+        }
+        if (m->type == ZB_M_LSF && m->streamdim[0] != 75) {
+            snprintf(err, errlen, "APM model %u has a bad LSF stream size", i); return -1;
         }
         switch (m->type) {
         case ZB_M_LSF: v->m_lsf = m; break;
@@ -538,6 +545,10 @@ int zb_ini_load(ZbVoice *v, const char *path)
     }
     fclose(f);
     if (c->sh_step < 0) c->sh_step = c->sh_multi ? 0.3f : 0.4f;
+    if (c->sh_intervals < 0) c->sh_intervals = 0;
+    if (c->sh_intervals > 5) c->sh_intervals = 5;
+    if (c->sh_iters < 0) c->sh_iters = 0;
+    if (c->sh_iters > 64) c->sh_iters = 64;
     if (c->pdur_weight < 0) c->pdur_weight = 0;
     if (c->pdur_weight > 1) c->pdur_weight = 1;
     return 0;

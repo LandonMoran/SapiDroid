@@ -90,7 +90,7 @@ static int hk_pos(void *ctx, zf_wordlist *wl)
 static int hk_sapi_pron(void *ctx, const uint16_t *ids, uint16_t (*ph)[0x182], int *comma, int max)
 {
     zf1_mods *m = (zf1_mods *)((zf1_engine *)ctx)->mod;
-    static zf1_sapiseg seg[16];
+    zf1_sapiseg seg[16];
     int n, k;
     if (!m->pron_ok) return 0;
     if (max > 16) max = 16;

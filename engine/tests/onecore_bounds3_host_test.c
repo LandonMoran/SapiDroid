@@ -46,6 +46,38 @@ int main(void)
     { char f[300]; snprintf(f, sizeof f, "%s.NNM", path); write_file(f, b, 0x60); }
     if (eva_model_open(path, 0x409, NULL, err, sizeof err) != NULL) return 1;
 
+    /* Malformed NNM stream dimensions must be rejected by the NNM loader. */
+    {
+    uint8_t nnm[0x240];
+    memset(nnm, 0, sizeof nnm);
+    memcpy(nnm, "NNM ", 4);
+    put32(nnm + 0x38, 0x80);            /* question block offset */
+    put32(nnm + 0x40, 0x100);           /* model/stream block offset */
+    put32(nnm + 0x48, 0x1e0);           /* string table offset */
+    put32(nnm + 0x4c, 0x20);            /* string table size */
+    put32(nnm + 0x44, 0);               /* model tail size */
+    put32(nnm + 0x80, 0); put32(nnm + 0x84, 0); put32(nnm + 0x88, 3);  /* nframefeat, nframeq, nfeat */
+    /* three feature string offsets (all 0), one question, four precision values */
+    put32(nnm + 0x98, 1);               /* nq */
+    put32(nnm + 0x9c, 0); put32(nnm + 0xa0, 0); put32(nnm + 0xa4, 0); put32(nnm + 0xa8, 0);
+    put32(nnm + 0xac, 4);               /* nprec */
+    nnm[0x1e0] = 0x53; nnm[0x1e1] = 0x34; nnm[0x1e2] = 0; nnm[0x1e3] = 0;  /* "A" under the NNM key */
+    put32(nnm + 0x100, 1);              /* nstream */
+    put32(nnm + 0x104, 1); put32(nnm + 0x108, 3);  /* type 1, nseg 3 */
+    put32(nnm + 0x10c, 0); put32(nnm + 0x110, 1);
+    put32(nnm + 0x114, 1); put32(nnm + 0x118, 2);  /* mismatched dim */
+    put32(nnm + 0x11c, 3); put32(nnm + 0x120, 1);
+    put32(nnm + 0x124, 0);              /* nw */
+    snprintf(path, sizeof path, "%s/badnnm", dir);
+    { char f[300]; snprintf(f, sizeof f, "%s.NNM", path); write_file(f, nnm, sizeof nnm); }
+    memset(err, 0, sizeof err);
+    if (eva_model_open(path, 0x409, NULL, err, sizeof err) != NULL || !strstr(err, "NNM")) {
+        fprintf(stderr, "mismatched NNM stream dims not rejected: err=%s\n", err); return 1;
+    }
+    if (eva_model_open(NULL, 0x409, NULL, NULL, 0) != NULL) return 1;
+    eva_model_set_debug(NULL, 1, 1);
+    }
+
     /* Corrupt CRF header/offset must fail cleanly. */
     memset(b, 0, sizeof b);
     memcpy(b + 0x1c, "CRF", 3);

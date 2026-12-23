@@ -323,6 +323,7 @@ int zb_synth_cancelable(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, zb_write
                 short *out = NULL;
                 long nout = 0;
                 if (!zb_wave_next(wr, pcm, &out, &nout)) break;
+                if (nout < 0) { rc = -1; break; }
                 if (trace) { trace->block_phone0 = ph0; trace->block_phones = nph; }
                 if (write && nout > 0 && write(user, out, (int)nout)) { rc = 1; break; }
                 if (cancel && zb_cancel_load(cancel)) { rc = 1; break; }

@@ -314,8 +314,13 @@ int zb_write_wav(const char *path, const short *pcm, long n)
     h[32] = 2; h[33] = 0; h[34] = 16; h[35] = 0;
     memcpy(h + 36, "data", 4); W32(40, data);
 #undef W32
-    fwrite(h, 1, 44, f);
-    for (i = 0; i < n; i++) { uint8_t s[2]; s[0] = (uint8_t)(pcm[i] & 0xff); s[1] = (uint8_t)((uint16_t)pcm[i] >> 8); fwrite(s, 1, 2, f); }
-    fclose(f);
-    return 0;
+    {
+        int ok = fwrite(h, 1, 44, f) == 44;
+        for (i = 0; i < n && ok; i++) {
+            uint8_t s[2]; s[0] = (uint8_t)(pcm[i] & 0xff); s[1] = (uint8_t)((uint16_t)pcm[i] >> 8);
+            if (fwrite(s, 1, 2, f) != 2) ok = 0;
+        }
+        if (fclose(f) != 0) ok = 0;
+        return ok ? 0 : -1;
+    }
 }

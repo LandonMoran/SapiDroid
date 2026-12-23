@@ -41,12 +41,16 @@ void zb_sonic_free(ZbSonic *s)
 
 void zb_sonic_set_speed(ZbSonic *s, float speed) { s->speed = speed; }
 
-static void grow_out(ZbSonic *s, int need)
+static int grow_out(ZbSonic *s, int need)
 {
     if (s->outcap < s->nout + need) {
-        s->outcap = (s->outcap >> 1) + s->outcap + need;
-        s->out = (short *)realloc(s->out, (size_t)s->outcap * 2);
+        int nc = (s->outcap >> 1) + s->outcap + need;
+        short *p = (short *)realloc(s->out, (size_t)nc * 2);
+        if (!p) return -1;
+        s->out = p;
+        s->outcap = nc;
     }
+    return 0;
 }
 
 /* FUN_180085cd0: AMDF over [minp, maxp], unsigned 32-bit products as in the engine.
@@ -117,7 +121,7 @@ static void overlap_add(int n, short *out, const short *down, const short *up)
 static int copy_input(ZbSonic *s, const short *x, int n)
 {
     if (n <= 0) return 1;
-    grow_out(s, n);
+    if (grow_out(s, n) < 0) return 0;
     if (!s->out) return 0;
     memcpy(s->out + s->nout, x, (size_t)n * 2);
     s->nout += n;
@@ -125,10 +129,10 @@ static int copy_input(ZbSonic *s, const short *x, int n)
 }
 
 /* FUN_1800856e0 */
-static void change_speed(ZbSonic *s, float speed)
+static int change_speed(ZbSonic *s, float speed)
 {
     int numin = s->nin, pos = 0, ns;
-    if (numin < s->maxreq) return;
+    if (numin < s->maxreq) return 0;
     do {
         const short *x = s->in + pos;
         if (s->remain < 1) {
@@ -138,7 +142,7 @@ static void change_speed(ZbSonic *s, float speed)
                 ns = period;
                 if (0.5f <= speed) s->remain = (int)((((speed + speed) - 1.0f) * fp) / (1.0f - speed));
                 else ns = (int)((fp * speed) / (1.0f - speed));
-                grow_out(s, ns + period);
+                if (grow_out(s, ns + period) < 0) return -1;
                 memcpy(s->out + s->nout, x, (size_t)period * 2);
                 overlap_add(ns, s->out + s->nout + period, x + period, x);
                 s->nout += ns + period;
@@ -147,60 +151,72 @@ static void change_speed(ZbSonic *s, float speed)
                 ns = period;
                 if (speed < 2.0f) s->remain = (int)(((2.0f - speed) * fp) / (speed - 1.0f));
                 else ns = (int)(fp / (speed - 1.0f));
-                grow_out(s, ns);
+                if (grow_out(s, ns) < 0) return -1;
                 overlap_add(ns, s->out + s->nout, x, x + period);
                 s->nout += ns;
                 pos += period + ns;
             }
         } else {
             ns = s->remain < s->maxreq ? s->remain : s->maxreq;
-            copy_input(s, x, ns);
+            if (!copy_input(s, x, ns)) return -1;
             s->remain -= ns;
             pos += ns;
         }
-        if (ns == 0) return;
+        if (ns == 0) return 0;
     } while (pos + s->maxreq <= numin);
     ns = s->nin - pos;
     if (ns > 0) memmove(s->in, s->in + pos, (size_t)ns * 2);
     s->nin = ns;
+    return 0;
 }
 
 /* FUN_180085f60 (pitch = rate = volume = 1) */
-static void process(ZbSonic *s)
+static int process(ZbSonic *s)
 {
     float sp = s->speed / 1.0f;
-    if (1.00001 < (double)sp || (double)sp < 0.99999) change_speed(s, sp);
-    else { copy_input(s, s->in, s->nin); s->nin = 0; }
+    if (1.00001 < (double)sp || (double)sp < 0.99999) return change_speed(s, sp);
+    else { if (!copy_input(s, s->in, s->nin)) return -1; s->nin = 0; }
+    return 0;
 }
 
-void zb_sonic_write(ZbSonic *s, const short *x, int n)
+int zb_sonic_write(ZbSonic *s, const short *x, int n)
 {
+    if (!s || n < 0 || (n && !x)) return -1;
     if (n) {
         if (s->incap < s->nin + n) {
-            s->incap = (s->incap >> 1) + s->incap + n;
-            s->in = (short *)realloc(s->in, (size_t)s->incap * 2);
+            int nc = (s->incap >> 1) + s->incap + n;
+            short *p = (short *)realloc(s->in, (size_t)nc * 2);
+            if (!p) return -1;
+            s->in = p;
+            s->incap = nc;
         }
         memcpy(s->in + s->nin, x, (size_t)n * 2);
         s->nin += n;
     }
-    process(s);
+    return process(s);
 }
 
 /* FUN_180086200 */
-void zb_sonic_flush(ZbSonic *s)
+int zb_sonic_flush(ZbSonic *s)
 {
-    int remaining = s->nin, pad = s->maxreq * 2;
-    int expected = (int)(((float)remaining / (s->speed / 1.0f) + (float)0) / (1.0f * 1.0f) + 0.5f) + s->nout;
+    int remaining, pad, expected;
+    if (!s) return -1;
+    remaining = s->nin; pad = s->maxreq * 2;
+    expected = (int)(((float)remaining / (s->speed / 1.0f) + (float)0) / (1.0f * 1.0f) + 0.5f) + s->nout;
     if (s->incap < remaining + pad + remaining) {
-        s->incap = (s->incap >> 1) + s->incap + pad + remaining;
-        s->in = (short *)realloc(s->in, (size_t)s->incap * 2);
+        int nc = (s->incap >> 1) + s->incap + pad + remaining;
+        short *p = (short *)realloc(s->in, (size_t)nc * 2);
+        if (!p) return -1;
+        s->in = p;
+        s->incap = nc;
     }
     memset(s->in + remaining, 0, (size_t)pad * 2);
     s->nin += pad;
-    process(s);
+    if (process(s) < 0) return -1;
     if (expected < s->nout) s->nout = expected;
     s->nin = 0;
     s->remain = 0;
+    return 0;
 }
 
 int zb_sonic_available(const ZbSonic *s) { return s->nout; }

@@ -634,8 +634,13 @@ static int add_edge(zparse *P, const zedge *ne)
         if ((ne->cost >> 6) < P->bmin) P->bmin = ne->cost >> 6;
         if (!P->ht[h]) {
             if (P->htn >= P->htusedcap) {
-                P->htusedcap = P->htusedcap ? P->htusedcap * 2 : 1024;
-                P->htused = (uint32_t *)realloc(P->htused, sizeof(uint32_t) * P->htusedcap);
+                uint32_t nuc = P->htusedcap ? P->htusedcap * 2 : 1024;
+                uint32_t *nu;
+                if (nuc <= P->htusedcap) { P->oom = 1; return ERR_FATAL; }
+                nu = (uint32_t *)realloc(P->htused, sizeof(uint32_t) * (size_t)nuc);
+                if (!nu) { P->oom = 1; return ERR_FATAL; }
+                P->htused = nu;
+                P->htusedcap = nuc;
             }
             P->htused[P->htn++] = h;
         }
@@ -1953,6 +1958,7 @@ zf_char *zf1_netres_text(const zf1_netres *res)
     zf_char *out;
     for (i = 0; i < res->nleaves; i++) cap += (size_t)res->leaves[i].len + 1;
     out = (zf_char *)malloc(cap * sizeof(zf_char));
+    if (!out) return NULL;
     for (i = 0; i < res->nleaves; i++) {
         const zf1_leaf *l = &res->leaves[i];
         if (l->len <= 0) {

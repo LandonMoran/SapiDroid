@@ -5,8 +5,8 @@ typedef struct ZbSonic ZbSonic;
 ZbSonic *zb_sonic_create(int samplerate);
 void zb_sonic_free(ZbSonic *s);
 void zb_sonic_set_speed(ZbSonic *s, float speed);
-void zb_sonic_write(ZbSonic *s, const short *x, int n);   /* sonicWriteShortToStream */
-void zb_sonic_flush(ZbSonic *s);                           /* sonicFlushStream */
+int zb_sonic_write(ZbSonic *s, const short *x, int n);    /* sonicWriteShortToStream; 0 ok, -1 OOM */
+int zb_sonic_flush(ZbSonic *s);                            /* sonicFlushStream; 0 ok, -1 OOM */
 int zb_sonic_available(const ZbSonic *s);
 int zb_sonic_read(ZbSonic *s, short *dst, int max);        /* sonicReadShortFromStream */
 #endif

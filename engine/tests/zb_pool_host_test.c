@@ -39,6 +39,9 @@ int main(void)
         FILE *f;
         memcpy(apm, "APM ", 4);
         put32(apm + 0x18, 3);
+        put32(apm + 0x28, 16000);
+        put32(apm + 0x2c, 16);
+        put32(apm + 0x30, 80);
         put32(apm + 0x18 + 0x1c, 0x58);
         put32(apm + 0x18 + 0x24, 0x70);
         put32(apm + 0x60, 1);

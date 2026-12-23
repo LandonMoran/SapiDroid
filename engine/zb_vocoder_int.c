@@ -53,9 +53,15 @@ static void isharpen(const ZbConfig *c, int32_t *x, int p)
 {
     const int st = f2s(c->sh_step * 32768.0f), lo = f2s(c->sh_low * 32768.0f), hi = f2s(c->sh_high * 32768.0f);
     static const float gapbase[4] = {0.28f, 0.7f, 1.2f, 1.8f};
-    int d = c->sh_intervals, it, i, j, k;
+    int d = c->sh_intervals, it, i, j, k, intervals = c->sh_intervals, iters = c->sh_iters;
     int acc[64], t[64];
-    for (it = 0; it < c->sh_iters; it++) {
+    if (d < 0) d = 0;
+    if (d > 5) d = 5;
+    if (intervals < 0) intervals = 0;
+    if (intervals > 5) intervals = 5;
+    if (iters < 0) iters = 0;
+    if (iters > 64) iters = 64;
+    for (it = 0; it < iters; it++) {
         if (d == 0) d = 1;
         memset(acc, 0, sizeof(int) * p);
         for (i = d; i < p - d; i++) {
@@ -88,7 +94,7 @@ static void isharpen(const ZbConfig *c, int32_t *x, int p)
         for (k = 1; k < p - 1; k++) x[k] = t[k];
         d--;
     }
-    for (d = c->sh_intervals - 1; d > 0; d--) {
+    for (d = intervals - 1; d > 0; d--) {
         int g = (int)(gapbase[d - 1] * 16384.0f) / p;
         for (i = 0; i < p - d; i++) {
             int gap = x[i + d] - x[i];
@@ -144,11 +150,11 @@ static void iexc_noise_add(int32_t *o, const short *noise, int n, int g, int sh,
 }
 
 /* FUN_18010e0d4 without MBE: pulses (int Hz), Q13 voiced FIR with 41-mark history, Q13/Q14 noise -> Q14 excitation */
-static void iexcitation(ZbVoice *v, const int32_t *f0, int nfr, int n, int shift, int32_t *out)
+static int iexcitation(ZbVoice *v, const int32_t *f0, int nfr, int n, int shift, int32_t *out)
 {
     unsigned char *mark = (unsigned char *)calloc((size_t)n + 1, 1);
     int i, s = 0, m, k;
-    if (!mark) return;
+    if (!mark) { for (i = 0; i < n; i++) out[i] = 0; return -1; }
     const int g = shift == 40 ? v->g40_i : v->g80_i;
     for (i = 0; i < nfr && s < n; i++, s += shift) {
         int f = f0[i];
@@ -203,6 +209,7 @@ static void iexcitation(ZbVoice *v, const int32_t *f0, int nfr, int n, int shift
             iexc_noise_add(o, v->noise_uv_i + off, shift, g, 14, 1);
     }
     free(mark);
+    return 0;
 }
 
 /* FUN_18003b460: Q15 cosines -> int LPC (Q30 polynomials, LSP pairs consumed in a permuted order) */
@@ -395,7 +402,7 @@ void zb_vocoder_int_chunk(ZbVoice *v, const ZbUtt *u, const int *phfr, const int
         int nf = 0, k;
         for (k = 0; k < blk[b]; k++) nf += phfr[ph + k];
         ph += blk[b];
-        iexcitation(v, f0 + T0 + f, nf, nf * shift, shift, exc + (size_t)f * shift);
+        if (iexcitation(v, f0 + T0 + f, nf, nf * shift, shift, exc + (size_t)f * shift) < 0) break;
         isynth(v, L + (size_t)f * p, p, gain + T0 + f, exc + (size_t)f * shift, nf, shift, pcm + (size_t)(T0 + f) * shift);
         f += nf;
     }

@@ -111,13 +111,15 @@ static const struct { uint8_t id; uint8_t vis[8]; uint16_t sapi[2]; } PHCONV[] =
     {44, {7}, {46}}, {45, {6}, {47}}, {46, {15}, {48}}, {47, {16}, {49}}};
 #define SAPI_SIL 7 /* default "next phone" for LANGID 0x409 */
 
-typedef struct { int n, cap; zf2_event *e; } EvList;
+typedef struct { int n, cap, oom; zf2_event *e; } EvList;
 static void evpush(EvList *l, const zf2_event *e)
 {
     if (l->n >= l->cap) {
         int nc = l->cap ? 2 * l->cap : 16;
-        zf2_event *ne = (zf2_event *)realloc(l->e, sizeof(zf2_event) * (size_t)nc);
-        if (!ne) return;
+        zf2_event *ne;
+        if (nc <= l->cap) { l->oom = 1; return; }
+        ne = (zf2_event *)realloc(l->e, sizeof(zf2_event) * (size_t)nc);
+        if (!ne) { l->oom = 1; return; }
         l->e = ne;
         l->cap = nc;
     }
@@ -246,6 +248,13 @@ int zf2_make_events(const zf2_sent *s, zf2_events *out)
     e.wparam = s->src_len;
     e.lparam = s->src_off;
     evfront(&ph[0], &e);
+    for (i = 0; i < s->np; i++) {
+        if (ph[i].oom) {
+            for (int j = 0; j < s->np; j++) free(ph[j].e);
+            free(ph);
+            return -1;
+        }
+    }
     for (i = 0; i < s->np; i++) {
         for (k = 0; k < ph[i].n; k++) {
             if (out->n >= out->cap) {

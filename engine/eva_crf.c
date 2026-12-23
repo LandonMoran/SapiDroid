@@ -10,6 +10,7 @@
 const char *zf1_pos_name(unsigned pos);   /* zf1_post.c: POS table object vt+8 (names) */
 int zf1_pos_class(unsigned pos);           /*             vt+0x10 (classes) */
 
+#define CRF_ERR(...) do { if (err && errlen > 0) snprintf(err, (size_t)errlen, __VA_ARGS__); } while (0)
 static uint32_t rd32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
 static uint16_t rd16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
 
@@ -235,11 +236,11 @@ EvaCrf *eva_crf_load(const char *path, char *err, int errlen) {
     EvaCrf *m = calloc(1, sizeof *m);
     if (!m) return NULL;
     m->file = eva_map_file(path, &m->size, &m->maplen);
-    if (!m->file) { snprintf(err, errlen, "cannot read %s", path); free(m); return NULL; }
+    if (!m->file) { CRF_ERR("cannot read %s", path); free(m); return NULL; }
     const uint8_t *d = m->file, *end = d + m->size;
     /* FUN_180033c80: 0x18-byte container header (magic, GUID, size), u16 LCID, u16, "CRF\0", u32 version,
      * then 8 u32: strings off/size, nLabels, nTemplates, trie size, weight size, transition size, cost factor */
-    if (m->size < 0x60 || memcmp(d + 0x1c, "CRF", 3)) { eva_crf_free(m); snprintf(err, errlen, "%s: not a CRF model", path); return NULL; }
+    if (m->size < 0x60 || memcmp(d + 0x1c, "CRF", 3)) { eva_crf_free(m); CRF_ERR("%s: not a CRF model", path); return NULL; }
     long p = 0x24;
     uint32_t stroff = rd32(d + p), strsize = rd32(d + p + 4);
     m->nlabel = (int)rd32(d + p + 8); m->ntempl = (int)rd32(d + p + 12);
@@ -249,42 +250,42 @@ EvaCrf *eva_crf_load(const char *path, char *err, int errlen) {
     if ((size_t)stroff > (size_t)m->size || (size_t)strsize > (size_t)m->size - (size_t)stroff
         || m->nlabel < 1 || m->nlabel > 64 || m->ntempl < 1 || m->ntempl > 256
         || (size_t)p > (size_t)m->size || (size_t)(m->nlabel + m->ntempl) * 4 > (size_t)m->size - (size_t)p) {
-        eva_crf_free(m); snprintf(err, errlen, "bad CRF header"); return NULL;
+        eva_crf_free(m); CRF_ERR("bad CRF header"); return NULL;
     }
     m->label = calloc((size_t)m->nlabel, sizeof(char *));
     m->templ = calloc((size_t)m->ntempl, sizeof(char *));
-    if (!m->label || !m->templ) { eva_crf_free(m); snprintf(err, errlen, "out of memory"); return NULL; }
+    if (!m->label || !m->templ) { eva_crf_free(m); CRF_ERR("out of memory"); return NULL; }
     for (int i = 0; i < m->nlabel; i++, p += 4) {
         uint32_t o = rd32(d + p);
-        if (o >= strsize || (size_t)stroff + o >= (size_t)m->size) { eva_crf_free(m); snprintf(err, errlen, "bad CRF label offset"); return NULL; }
+        if (o >= strsize || (size_t)stroff + o >= (size_t)m->size) { eva_crf_free(m); CRF_ERR("bad CRF label offset"); return NULL; }
         m->label[i] = wdup(d + stroff + o, end);
-        if (!m->label[i]) { eva_crf_free(m); snprintf(err, errlen, "out of memory"); return NULL; }
+        if (!m->label[i]) { eva_crf_free(m); CRF_ERR("out of memory"); return NULL; }
     }
     for (int i = 0; i < m->ntempl; i++, p += 4) {
         uint32_t o = rd32(d + p);
-        if (o >= strsize || (size_t)stroff + o >= (size_t)m->size) { eva_crf_free(m); snprintf(err, errlen, "bad CRF template offset"); return NULL; }
+        if (o >= strsize || (size_t)stroff + o >= (size_t)m->size) { eva_crf_free(m); CRF_ERR("bad CRF template offset"); return NULL; }
         m->templ[i] = wdup(d + stroff + o, end);
-        if (!m->templ[i]) { eva_crf_free(m); snprintf(err, errlen, "out of memory"); return NULL; }
+        if (!m->templ[i]) { eva_crf_free(m); CRF_ERR("out of memory"); return NULL; }
     }
     if (m->nlabel <= 0 || (uint32_t)wsz % (4u * (uint32_t)m->nlabel)) {
-        eva_crf_free(m); snprintf(err, errlen, "bad CRF weight size"); return NULL;
+        eva_crf_free(m); CRF_ERR("bad CRF weight size"); return NULL;
     }
     m->nfeat = (int)((uint32_t)wsz / 4u / (uint32_t)m->nlabel);
     {
         size_t trie_off = (size_t)p, woff, xoff;
-        if ((size_t)triesz > (size_t)m->size - trie_off) { eva_crf_free(m); snprintf(err, errlen, "bad CRF trie size"); return NULL; }
+        if ((size_t)triesz > (size_t)m->size - trie_off) { eva_crf_free(m); CRF_ERR("bad CRF trie size"); return NULL; }
         woff = trie_off + (size_t)triesz;
-        if ((size_t)wsz > (size_t)m->size - woff) { eva_crf_free(m); snprintf(err, errlen, "bad CRF weight offset"); return NULL; }
+        if ((size_t)wsz > (size_t)m->size - woff) { eva_crf_free(m); CRF_ERR("bad CRF weight offset"); return NULL; }
         xoff = woff + (size_t)wsz;
-        if ((size_t)xsz > (size_t)m->size - xoff) { eva_crf_free(m); snprintf(err, errlen, "bad CRF transition size"); return NULL; }
+        if ((size_t)xsz > (size_t)m->size - xoff) { eva_crf_free(m); CRF_ERR("bad CRF transition size"); return NULL; }
         if ((size_t)wsz != 4u * (size_t)m->nfeat * (size_t)m->nlabel || (size_t)xsz != 4u * (size_t)m->nlabel * (size_t)m->nlabel
             || (uint32_t)(m->nlabel * m->nlabel) > 4096) {
-            eva_crf_free(m); snprintf(err, errlen, "%s: weight/transition size mismatch", path); return NULL;
+            eva_crf_free(m); CRF_ERR("%s: weight/transition size mismatch", path); return NULL;
         }
         m->w = (const float *)(d + woff);
         m->x = (const float *)(d + xoff);
         trie_init(&m->trie, d, (long)trie_off, (size_t)m->size);
-        if (!m->trie.ok) { eva_crf_free(m); snprintf(err, errlen, "bad CRF trie"); return NULL; }
+        if (!m->trie.ok) { eva_crf_free(m); CRF_ERR("bad CRF trie"); return NULL; }
         p = (long)xoff + (long)xsz;
     }
     m->acl_boundary = !memcmp(d, "ACL", 3);
@@ -298,10 +299,10 @@ EvaCrf *eva_crf_load(const char *path, char *err, int errlen) {
             char key[32]; snprintf(key, sizeof key, "U01:-%s", SUF[i]);
             if (eva_crf_lookup(m, key) >= 0) {
                 char **ns = realloc(m->suf, sizeof(char *) * (size_t)(m->nsuf + 1));
-                if (!ns) { eva_crf_free(m); snprintf(err, errlen, "out of memory"); return NULL; }
+                if (!ns) { eva_crf_free(m); CRF_ERR("out of memory"); return NULL; }
                 m->suf = ns;
                 m->suf[m->nsuf] = cv_strdup(SUF[i]);
-                if (!m->suf[m->nsuf]) { eva_crf_free(m); snprintf(err, errlen, "out of memory"); return NULL; }
+                if (!m->suf[m->nsuf]) { eva_crf_free(m); CRF_ERR("out of memory"); return NULL; }
                 m->nsuf++;
             }
         }

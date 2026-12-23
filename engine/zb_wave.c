@@ -67,11 +67,19 @@ static void smooth(const struct ZbWave *w, short *s, long n, int fadeout)
 }
 
 typedef struct { short *p; long n, cap; } Buf;
-static void put(Buf *b, const short *x, long n)
+static int put(Buf *b, const short *x, long n)
 {
-    if (b->n + n > b->cap) { b->cap = (b->n + n) * 2 + 1024; b->p = (short *)realloc(b->p, sizeof(short) * (size_t)b->cap); }
-    if (n) memcpy(b->p + b->n, x, sizeof(short) * (size_t)n);
+    if (n <= 0) return 0;
+    if (b->n + n > b->cap) {
+        long nc = (b->n + n) * 2 + 1024;
+        short *p = (short *)realloc(b->p, sizeof(short) * (size_t)nc);
+        if (!p) return -1;
+        b->p = p;
+        b->cap = nc;
+    }
+    memcpy(b->p + b->n, x, sizeof(short) * (size_t)n);
     b->n += n;
+    return 0;
 }
 
 /* FUN_180074908 */
@@ -208,7 +216,7 @@ int zb_wave_next(ZbWaveRun *r, const short *pcm, short **out, long *n)
     struct ZbWave *w;
     const ZbUtt *u;
     int shift, mix;
-    int start, count, frames, flag, xr, rate, last, p;
+    int start, count, frames, flag, xr, rate, last, p, oom = 0;
     long nin, pos, so;
     const short *in;
     if (!r || r->i >= r->np) return 0;
@@ -244,15 +252,23 @@ int zb_wave_next(ZbWaveRun *r, const short *pcm, short **out, long *n)
     r->fl.n = 0;
     if ((rate != w->prev_rate || flag == 0) && w->rc) {   /* CRateChanger slot 5 */
         long m = zb_rc_max_out(w->rc, 0);
-        if (r->fl.cap < m + 1) { r->fl.cap = m + 1; r->fl.p = (short *)realloc(r->fl.p, sizeof(short) * (size_t)r->fl.cap); }
+        if (r->fl.cap < m + 1) {
+            short *np = (short *)realloc(r->fl.p, sizeof(short) * (size_t)(m + 1));
+            if (!np) { oom = 1; goto out; }
+            r->fl.p = np; r->fl.cap = m + 1;
+        }
         r->fl.n = zb_rc_flush(w->rc, r->fl.p);
         if (mix) smooth(w, r->fl.p, r->fl.n, 1);
     } else if (rate != w->prev_rate || flag == 0) {
-        zb_sonic_flush(w->sonic);
-        put(&r->fl, NULL, 0);
+        if (zb_sonic_flush(w->sonic) < 0) { oom = 1; goto out; }
+        if (put(&r->fl, NULL, 0) < 0) { oom = 1; goto out; }
         if (zb_sonic_available(w->sonic)) {
             long m = zb_sonic_available(w->sonic);
-            if (r->fl.cap < m) { r->fl.cap = m; r->fl.p = (short *)realloc(r->fl.p, sizeof(short) * (size_t)m); }
+            if (r->fl.cap < m) {
+                short *np = (short *)realloc(r->fl.p, sizeof(short) * (size_t)m);
+                if (!np) { oom = 1; goto out; }
+                r->fl.p = np; r->fl.cap = m;
+            }
             r->fl.n = zb_sonic_read(w->sonic, r->fl.p, (int)m);
             if (mix) smooth(w, r->fl.p, r->fl.n, 1);
         }
@@ -261,10 +277,9 @@ int zb_wave_next(ZbWaveRun *r, const short *pcm, short **out, long *n)
     r->o.n = 0;
     pos = r->o.n;
     if (rate == 0) {
-        if (r->fl.n == 0) put(&r->o, in, nin);          /* passthrough: segment lengths unchanged */
+        if (r->fl.n == 0) { if (put(&r->o, in, nin) < 0) { oom = 1; goto out; } }          /* passthrough: segment lengths unchanged */
         else {
-            put(&r->o, r->fl.p, r->fl.n);
-            put(&r->o, in, nin);
+            if (put(&r->o, r->fl.p, r->fl.n) < 0 || put(&r->o, in, nin) < 0) { oom = 1; goto out; }
             if (mix) smooth(w, r->o.p + pos + r->fl.n, nin, 0);
         }
     } else {
@@ -273,21 +288,29 @@ int zb_wave_next(ZbWaveRun *r, const short *pcm, short **out, long *n)
         if (w->rc) {   /* CRateChanger slots 1 and 4: the block flags go to process (bit0 reset, bit1 flush) */
             zb_rc_set_speed(w->rc, (double)rate_speed(rate));
             m = zb_rc_max_out(w->rc, (int)nin);
-            if (r->tmpcap < m + 1) { r->tmpcap = m + 1; r->tmp = (short *)realloc(r->tmp, sizeof(short) * (size_t)r->tmpcap); }
+            if (r->tmpcap < m + 1) {
+                short *np = (short *)realloc(r->tmp, sizeof(short) * (size_t)(m + 1));
+                if (!np) { oom = 1; goto out; }
+                r->tmp = np; r->tmpcap = m + 1;
+            }
             m = zb_rc_process(w->rc, in, (int)nin, r->tmp, flags);
         } else {
             zb_sonic_set_speed(w->sonic, rate_speed(rate));
-            if (nin > 0) zb_sonic_write(w->sonic, in, (int)nin);
-            if (flags == 2) zb_sonic_flush(w->sonic);
+            if (nin > 0 && zb_sonic_write(w->sonic, in, (int)nin) < 0) { oom = 1; goto out; }
+            if (flags == 2 && zb_sonic_flush(w->sonic) < 0) { oom = 1; goto out; }
             m = zb_sonic_available(w->sonic);
-            if (r->tmpcap < m + 1) { r->tmpcap = m + 1; r->tmp = (short *)realloc(r->tmp, sizeof(short) * (size_t)r->tmpcap); }
+            if (r->tmpcap < m + 1) {
+                short *np = (short *)realloc(r->tmp, sizeof(short) * (size_t)(m + 1));
+                if (!np) { oom = 1; goto out; }
+                r->tmp = np; r->tmpcap = m + 1;
+            }
             m = zb_sonic_read(w->sonic, r->tmp, (int)m);
         }
-        if (r->fl.n == 0) put(&r->o, r->tmp, m);
+        if (r->fl.n == 0) { if (put(&r->o, r->tmp, m) < 0) { oom = 1; goto out; } }
         else {
-            put(&r->o, r->fl.p, r->fl.n);
-            if (m == 0) { put(&r->o, in, nin); if (mix) smooth(w, r->o.p + pos + r->fl.n, nin, 0); }
-            else { put(&r->o, r->tmp, m); if (mix) smooth(w, r->o.p + pos + r->fl.n, m, 0); }
+            if (put(&r->o, r->fl.p, r->fl.n) < 0) { oom = 1; goto out; }
+            if (m == 0) { if (put(&r->o, in, nin) < 0) { oom = 1; goto out; } if (mix) smooth(w, r->o.p + pos + r->fl.n, nin, 0); }
+            else { if (put(&r->o, r->tmp, m) < 0) { oom = 1; goto out; } if (mix) smooth(w, r->o.p + pos + r->fl.n, m, 0); }
         }
     }
     for (p = start; p < r->i; p++) r->seglen[p] = (long)r->fr[p] * shift;
@@ -313,6 +336,8 @@ int zb_wave_next(ZbWaveRun *r, const short *pcm, short **out, long *n)
             so += r->seglen[p];
         }
     }
+out:
+    if (oom) { *out = NULL; *n = -1; return 1; }
     *out = r->o.p;
     *n = r->o.n;
     return 1;
@@ -341,8 +366,14 @@ long zb_wave_sps(ZbVoice *v, const ZbUtt *u, const ZbSapi *sapi, const int *dur,
         *out = NULL;
         return 0;
     }
-    while (zb_wave_next(r, pcm, &o, &n)) put(&all, o, n);
-    zb_wave_end(r);
+    {
+        int ok = 1;
+        while (zb_wave_next(r, pcm, &o, &n)) {
+            if (n < 0 || put(&all, o, n) < 0) { ok = 0; break; }
+        }
+        zb_wave_end(r);
+        if (!ok) { free(all.p); *out = NULL; return 0; }
+    }
     *out = all.p;
     return all.n;
 }

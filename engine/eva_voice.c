@@ -114,6 +114,18 @@ static int eva_nnm_load(EvaNNM *m, const char *path, char *err, int errlen) {
         for (int k = 0; k < m->stream[i].nseg; k++, p += 8)
             if (k < 3) { m->stream[i].off[k] = (int)rd32(p); m->stream[i].dim[k] = (int)rd32(p + 4); }
     }
+    for (int i = 0; i < m->nstream; i++) {
+        int segs = m->stream[i].nseg < 3 ? m->stream[i].nseg : 3;
+        for (int k = 0; k < segs; k++) {
+            int off = m->stream[i].off[k], dim = m->stream[i].dim[k];
+            if (off < 0 || dim < 0 || off > m->nprec || dim > m->nprec - off) {
+                snprintf(err, errlen, "bad NNM stream bounds"); return -1;
+            }
+            if (k > 0 && dim != m->stream[i].dim[0]) {
+                snprintf(err, errlen, "bad NNM stream dimensions"); return -1;
+            }
+        }
+    }
     if (!in_file((size_t)(p - d), 4, size)) { snprintf(err, errlen, "truncated NNM windows"); return -1; }
     int nw = (int)rd32(p); p += 4;
     if (nw < 0 || nw > 4096) { snprintf(err, errlen, "bad NNM window count"); return -1; }
@@ -264,8 +276,11 @@ static void data_path(char *out, size_t cap, const char *vp, const char *EXT) {
 
 EvaModel *eva_model_open(const char *vp, int lcid, zf2_voice *vf, char *err, int errlen) {
     char path[1200];
-    EvaModel *e = calloc(1, sizeof *e);
+    EvaModel *e;
     static const char *const ext[3] = {"BR2", "TON", "ACL"};
+    if (!err) errlen = 0;
+    if (!vp) { snprintf(err, errlen, "no voice path"); return NULL; }
+    e = calloc(1, sizeof *e);
     if (!e) { snprintf(err, errlen, "out of memory"); return NULL; }
     e->lcid = lcid;
     data_path(path, sizeof path, vp, "NNM");
@@ -340,6 +355,7 @@ void eva_model_close(EvaModel *e) {
 }
 
 void eva_model_set_debug(EvaModel *e, int models, int verbose) {
+    if (!e) return;
     e->prosody.verbose = verbose;
     e->prosody.off = !models;
 }
@@ -567,6 +583,7 @@ int eva_synth(EvaModel *e, ZbVoice *vb, const zf2_sent *s, const ZbUtt *u, const
                 short *out = NULL;
                 long nout = 0;
                 if (!zb_wave_next(wr, pcm, &out, &nout)) break;
+                if (nout < 0) { rc = -1; break; }
                 if (write && nout > 0 && write(user, out, (int)nout)) { rc = 1; break; }
             }
         }

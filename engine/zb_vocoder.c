@@ -142,13 +142,19 @@ static void sharpen_pass(float *x, int p, int d, float step, float low, float hi
 
 static void lsf_sharpen(const ZbConfig *c, float *x, int p)
 {
-    int it, d = c->sh_intervals, dd;
-    for (it = 0; it < c->sh_iters; it++) {
+    int it, intervals = c->sh_intervals, d, dd;
+    int iters = c->sh_iters;
+    if (intervals < 0) intervals = 0;
+    if (intervals > 5) intervals = 5;
+    if (iters < 0) iters = 0;
+    if (iters > 64) iters = 64;
+    d = intervals;
+    for (it = 0; it < iters; it++) {
         if (d == 0) d = 1;
         sharpen_pass(x, p, d, c->sh_step, c->sh_low, c->sh_high);
         d--;
     }
-    for (dd = c->sh_intervals; dd - 1 > 0; dd--) {
+    for (dd = intervals; dd - 1 > 0; dd--) {
         int i;
         float g;
         d = dd - 1;
@@ -228,6 +234,7 @@ static void excitation(ZbVoice *v, ZbExcState *st, const float *f0, int nfr, int
     unsigned char *mark = (unsigned char *)calloc((size_t)n + 1, 1);
     int i, s = 0, m, k;
     float g = shift == 40 ? v->g40 : v->g80;
+    if (!mark) { memset(out, 0, sizeof(float) * (size_t)(n > 0 ? n : 1)); return; }
     /* pulse train FUN_18002ce50 */
     for (i = 0; i < nfr && s < n; i++, s += shift) {
         float f = f0[i];

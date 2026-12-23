@@ -10,6 +10,9 @@ typedef struct zf1_trie {
     const uint8_t *nodes;               /* {u16 char, u16 flags} */
     const uint8_t *T7, *T8;             /* u32 offset tables */
     const uint8_t *root;
+    const uint8_t *end;                 /* end of the resource blob (load/runtime bounds) */
+    size_t T1bytes, T3bytes, T4bytes, T7bytes;
+    uint32_t nodesbytes;
     int ok;
 } zf1_trie;
 

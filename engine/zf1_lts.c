@@ -6,23 +6,33 @@
 
 /* ---------------- parse ---------------- */
 static int parse_symtab(const uint8_t *res, size_t size, size_t *pp, uint32_t *n, const uint8_t **off,
-                        const uint8_t **pool)
+                        const uint8_t **pool, size_t *poollen)
 {
-    size_t p = *pp, st = p;
-    uint32_t sec, pb;
-    if (p + 8 > size) return -1;
-    sec = zf_rd32(res + p);
-    *n = zf_rd32(res + p + 4);
-    p += 8;
+    size_t st = *pp, p;
+    uint32_t sec, pb, i;
+    if (st > size || size - st < 12) return -1;
+    sec = zf_rd32(res + st);
+    *n = zf_rd32(res + st + 4);
+    if (sec < 12 || (uint64_t)sec > (uint64_t)(size - st)) return -1;
+    if ((uint64_t)*n * 4u + 12u > (uint64_t)sec) return -1;
+    p = st + 8;
     *off = res + p;
     p += 4 * (size_t)*n;
-    if (p + 4 > size) return -1;
     pb = zf_rd32(res + p);
     p += 4;
+    if ((uint64_t)pb > (uint64_t)(st + sec - p)) return -1;
     *pool = res + p;
+    *poollen = (size_t)pb;
+    for (i = 0; i < *n; i++) {
+        uint32_t o = zf_rd32(res + st + 8 + 4 * (size_t)i), len = 0;
+        const uint8_t *s;
+        if (o > *poollen || *poollen - o < 2) return -1;
+        s = *pool + o;
+        while (2u * (size_t)len + 2u <= *poollen - o && zf_rd16(s + 2u * (size_t)len)) len++;
+        if (2u * (size_t)len + 2u > *poollen - o) return -1;
+    }
     *pp = st + sec;
-    (void)pb;
-    return *pp <= size ? 0 : -1;
+    return 0;
 }
 
 int zf1_cart_init(zf1_cart *c, const uint8_t *res, size_t size)
@@ -30,38 +40,64 @@ int zf1_cart_init(zf1_cart *c, const uint8_t *res, size_t size)
     size_t p = 0;
     int k;
     uint32_t i;
+    if (!c || !res) return -1;
     memset(c, 0, sizeof *c);
-    if (!res) return -1;
-    if (parse_symtab(res, size, &p, &c->nlet, &c->letoff, &c->letpool)) return -2;
-    if (parse_symtab(res, size, &p, &c->nout, &c->outoff, &c->outpool)) return -3;
+    if (parse_symtab(res, size, &p, &c->nlet, &c->letoff, &c->letpool, &c->letpool_len)) return -2;
+    if (parse_symtab(res, size, &p, &c->nout, &c->outoff, &c->outpool, &c->outpool_len)) return -3;
+    c->letcount = c->nlet;
+    c->outcount = c->nout;
+    if (c->nlet > 64) return -4;
     for (k = 0; k < 2; k++) {
+        size_t bytes;
+        if (p > size || size - p < 8) return -2;
         c->mn[k] = zf_rd32(res + p);
         c->mm[k] = zf_rd32(res + p + 4);
         p += 8;
+        if (c->mn[k] && c->mm[k] > SIZE_MAX / 4u / (size_t)c->mn[k]) return -2;
+        bytes = 4u * (size_t)c->mn[k] * (size_t)c->mm[k];
+        if (bytes > size - p) return -2;
         c->mat[k] = res + p;
-        p += 4 * (size_t)c->mn[k] * c->mm[k];
+        p += bytes;
     }
     {
         size_t st = p;
-        uint32_t sec = zf_rd32(res + p);
-        c->nqd = zf_rd32(res + p + 4);
-        c->qd = res + p + 8;
+        uint32_t sec, qd;
+        if (p > size || size - p < 8) return -2;
+        sec = zf_rd32(res + p);
+        qd = zf_rd32(res + p + 4);
+        if (sec < 8 || (uint64_t)sec > (uint64_t)(size - st)) return -2;
+        if ((uint64_t)qd * 2u > (uint64_t)(sec - 8)) return -2;
+        c->nqd = qd;
+        c->qdbytes = (size_t)sec - 8u;
+        c->qd = res + st + 8;
         p = st + sec;
     }
-    if (c->nlet > 64) return -4;
     for (i = 1; i < c->nlet; i++) {
-        size_t st = p;
-        uint32_t sec = zf_rd32(res + p);
+        size_t st = p, end, q;
+        uint32_t sec, nn;
         zf1_cart_tree *t = &c->tree[i];
-        p += 4;
-        t->nnodes = zf_rd32(res + p); p += 4;
-        t->nodes = res + p; p += 4 * (size_t)t->nnodes;
-        t->nleaf = zf_rd32(res + p); p += 4;
-        t->leaf = res + p; p += t->nleaf;
-        t->nq = zf_rd32(res + p); p += 4;
-        t->q = res + p; p += t->nq;
-        p = st + sec;
-        if (p > size) return -5;
+        if (p > size || size - p < 4) return -5;
+        sec = zf_rd32(res + p);
+        if (sec < 16 || (uint64_t)sec > (uint64_t)(size - st)) return -5;
+        end = st + sec;
+        q = st + 4;
+        nn = zf_rd32(res + q); q += 4;
+        if ((uint64_t)nn * 4u > (uint64_t)(end - q)) return -5;
+        t->nnodes = nn;
+        t->nodes = res + q;
+        q += 4u * (size_t)nn;
+        if (end - q < 4) return -5;
+        t->nleaf = zf_rd32(res + q); q += 4;
+        if ((uint64_t)t->nleaf > (uint64_t)(end - q)) return -5;
+        t->leaf = res + q;
+        q += t->nleaf;
+        if (end - q < 4) return -5;
+        t->nq = zf_rd32(res + q); q += 4;
+        if ((uint64_t)t->nq > (uint64_t)(end - q)) return -5;
+        t->q = res + q;
+        q += t->nq;
+        (void)q;
+        p = end;
     }
     return 0;
 }
@@ -80,44 +116,64 @@ typedef struct cbuf {
     cstate s[NBEAM];
 } cbuf;
 
-static uint16_t sym_len(const uint8_t *off, const uint8_t *pool, uint32_t k, const uint8_t **str)
+static uint16_t sym_len(const uint8_t *off, const uint8_t *pool, size_t poollen, uint32_t count, uint32_t k,
+                        const uint8_t **str)
 {
-    const uint8_t *s = pool + 2 * (size_t)zf_rd32(off + 4 * k);
-    uint16_t n = 0;
+    const uint8_t *s;
+    uint32_t o;
+    size_t n = 0;
+    *str = NULL;
+    if (!off || !pool || k >= count) return 0;
+    o = zf_rd32(off + 4 * (size_t)k);
+    if (o > poollen || poollen - o < 2) return 0;
+    s = pool + o;
+    while (2u * n + 2u <= poollen - o && zf_rd16(s + 2u * n)) n++;
+    if (2u * n + 2u > poollen - o || n > 0xffffu) return 0;
     *str = s;
-    while (zf_rd16(s + 2 * n)) n++;
-    return n;
+    return (uint16_t)n;
 }
 
 /* FUN_180047308 with param_4 == 0.  letters/labels point at the current position. */
 static uint16_t tree_walk(const zf1_cart *c, const uint16_t *letters, uint16_t *labels)
 {
-    const zf1_cart_tree *t = &c->tree[*letters];
+    const zf1_cart_tree *t;
     uint32_t node = 0;
     *labels = 1;
-    for (;;) {
-        uint16_t a = zf_rd16(t->nodes + 4 * node), b = zf_rd16(t->nodes + 4 * node + 2);
+    if (*letters >= c->nlet || *letters >= 64) return 1;
+    t = &c->tree[*letters];
+    for (unsigned guard = 0; guard < 10000; guard++) {
+        uint16_t a, b;
         uint32_t qp;
-        int res;
+        int res = 0;
+        if (node >= t->nnodes || 4u * (size_t)node + 4u > 4u * (size_t)t->nnodes) return 1;
+        a = zf_rd16(t->nodes + 4 * (size_t)node);
+        b = zf_rd16(t->nodes + 4 * (size_t)node + 2);
         if ((a & 0x3fff) == 0) return b;
         qp = b;
-        for (;;) {
-            uint16_t term = zf_rd16(t->q + 2 * qp);
-            uint16_t qd = zf_rd16(c->qd + 2 * (term & 0x3ff));
-            const uint16_t *pv = (qd & 0x4000) ? labels : letters;
-            unsigned steps = (qd >> 9) & 0xf, k = 0, op = term >> 13, len = (term >> 10) & 7;
-            int mi = (qd >> 14) & 1, bit;
-            uint16_t v;
+        for (unsigned qguard = 0; qguard < 10000; qguard++) {
+            uint16_t term, qd, v;
+            const uint16_t *pv;
+            unsigned steps, k = 0, op, len;
+            int mi, bit;
+            const uint8_t *row;
+            if (2u * (size_t)qp + 2u > t->nq) return 1;
+            term = zf_rd16(t->q + 2 * (size_t)qp);
+            if ((term & 0x3ff) >= c->nqd || 2u * (size_t)(term & 0x3ff) + 2u > c->qdbytes) return 1;
+            qd = zf_rd16(c->qd + 2 * (size_t)(term & 0x3ff));
+            pv = (qd & 0x4000) ? labels : letters;
+            steps = (qd >> 9) & 0xf;
+            op = term >> 13;
+            len = (term >> 10) & 7;
+            mi = (qd >> 14) & 1;
             if (qd & 0x2000) {
                 while (k < steps && *pv) { k++; pv++; }
             } else {
                 while (k < steps && *pv) { k++; pv--; }
             }
             v = *pv;
-            {
-                const uint8_t *row = c->mat[mi] + 4 * (size_t)c->mm[mi] * (qd & 0x1ff);
-                bit = (int)((zf_rd32(row + 4 * (v >> 5)) >> (v & 31)) & 1);
-            }
+            if ((unsigned)(qd & 0x1ff) >= c->mn[mi] || (unsigned)(v >> 5) >= c->mm[mi]) return 1;
+            row = c->mat[mi] + 4 * (size_t)c->mm[mi] * (qd & 0x1ff);
+            bit = (int)((zf_rd32(row + 4 * (size_t)(v >> 5)) >> (v & 31)) & 1);
             if (!bit) {
                 if (op == 0) { qp += len + 1; continue; }
                 if (op == 1) { res = 1; break; }
@@ -132,8 +188,9 @@ static uint16_t tree_walk(const zf1_cart *c, const uint16_t *letters, uint16_t *
                 continue;
             }
         }
-        node += (a & 0x3fff) + (res ? 0 : 1);
+        if (a & 0x3fff) node += (a & 0x3fff) + (res ? 0 : 1);
     }
+    return 1;
 }
 
 static void recompute_worst(cbuf *d)
@@ -165,10 +222,14 @@ static int beam_step(const zf1_cart *c, cbuf *src, cbuf *dst, const uint16_t *le
             if (dst->count == NBEAM) recompute_worst(dst);
         } else {
             const zf1_cart_tree *t = &c->tree[letters[pos]];
-            const uint8_t *e = t->leaf + 4 * (size_t)(out - 0x400);
-            unsigned n = zf_rd16(e) & 0x3f, k;
+            uint32_t idx = (uint32_t)(out - 0x400);
+            const uint8_t *e;
+            unsigned n, k;
             int tot = 0;
-            if (!n) return -1;
+            if ((uint64_t)idx * 4u + 4u > (uint64_t)t->nleaf) return -1;
+            e = t->leaf + 4 * (size_t)idx;
+            n = zf_rd16(e) & 0x3f;
+            if (!n || (uint64_t)idx * 4u + 4u + 4u * (uint64_t)n > (uint64_t)t->nleaf) return -1;
             for (k = 0; k < n; k++) tot += zf_rd16(e + 4 * k + 2);
             if (tot < 1) return -1;
             for (k = 0; k < n; k++) {
@@ -201,7 +262,7 @@ int zf1_cart_predict(const zf1_cart *c, const zf_char *word, zf_char *out, int c
 {
     uint16_t L[0x90];
     int n = 0, pos, i, best;
-    static cbuf bufs[2];                /* NOT thread safe; engine allocates per call (contents zeroed) */
+    cbuf bufs[2];                       /* per-call state (the engine allocates per call) */
     cbuf *src, *dst;
     float cand_score[10];
     zf_char cand[10][0x400];
@@ -212,9 +273,9 @@ int zf1_cart_predict(const zf1_cart *c, const zf_char *word, zf_char *out, int c
         zf_char ch = zf_tolower(*word);
         uint32_t k;
         for (k = 1; k < c->nlet; k++) {
-            const uint8_t *s;
-            uint16_t ln = sym_len(c->letoff, c->letpool, k, &s);
-            if (ln == 1 && zf_rd16(s) == ch) { L[1 + n++] = (uint16_t)k; break; }
+            const uint8_t *s = NULL;
+            uint16_t ln = sym_len(c->letoff, c->letpool, c->letpool_len, c->letcount, k, &s);
+            if (ln == 1 && s && zf_rd16(s) == ch) { L[1 + n++] = (uint16_t)k; break; }
         }
     }
     if (n <= 0) return 1;               /* engine: FUN_1800575d8 returns NULL -> no output */
@@ -249,9 +310,9 @@ int zf1_cart_predict(const zf1_cart *c, const zf_char *word, zf_char *out, int c
             tmp[0] = 0;
             for (j = 0; lab[j]; j++) {
                 if (lab[j] <= c->nout) {
-                    const uint8_t *s;
-                    uint16_t ln = sym_len(c->outoff, c->outpool, lab[j], &s), m;
-                    for (m = 0; m < ln && tl < 1022; m++) tmp[tl++] = zf_rd16(s + 2 * m);
+                    const uint8_t *s = NULL;
+                    uint16_t ln = sym_len(c->outoff, c->outpool, c->outpool_len, c->outcount, lab[j], &s), m;
+                    for (m = 0; m < ln && tl < 1022 && s; m++) tmp[tl++] = zf_rd16(s + 2 * m);
                     if (tl < 1022) tmp[tl++] = ' ';
                 }
             }
