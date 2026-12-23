@@ -14,6 +14,7 @@ static void jni_throw_oom(JNIEnv *env, const char *message) {
 /* JNI's modified UTF-8 represents supplementary characters as surrogate pairs;
  * the native frontends instead expect standard UTF-8. */
 static char *jni_text_utf8(JNIEnv *env, jstring text) {
+    if (!text) return NULL;
     jsize len = (*env)->GetStringLength(env, text);
     const jchar *chars = (*env)->GetStringChars(env, text, NULL);
     if (!chars) return NULL;

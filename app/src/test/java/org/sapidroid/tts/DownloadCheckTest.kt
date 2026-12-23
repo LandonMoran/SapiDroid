@@ -37,6 +37,55 @@ class DownloadCheckTest {
         }
     }
 
+    @Test fun responseLargerThanExpectedFailsInsteadOfWritingExtraBytes() {
+        val body = "01234567890".toByteArray()
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/file") { exchange ->
+            exchange.sendResponseHeaders(200, body.size.toLong())
+            exchange.responseBody.use { it.write(body) }
+        }
+        server.start()
+        val dir = Files.createTempDirectory("download-check").toFile()
+        val dest = File(dir, "voice.bin")
+        try {
+            org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+                downloadResumable(
+                    "http://127.0.0.1:${server.address.port}/file",
+                    dest, 10, 5_000, "test"
+                ) { _, _ -> }
+            }
+            assertFalse("oversized response left beyond expected length", dest.length() > 10)
+        } finally {
+            server.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test fun wrongContentRangeForResumeIsRejected() {
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/file") { exchange ->
+            exchange.responseHeaders.add("Content-Range", "bytes 0-2/13")
+            exchange.sendResponseHeaders(206, 3)
+            exchange.responseBody.use { it.write("abc".toByteArray()) }
+        }
+        server.start()
+        val dir = Files.createTempDirectory("download-check").toFile()
+        val dest = File(dir, "voice.bin")
+        dest.writeText("0123456789")
+        try {
+            org.junit.Assert.assertThrows(java.io.IOException::class.java) {
+                downloadResumable(
+                    "http://127.0.0.1:${server.address.port}/file",
+                    dest, 13, 5_000, "test"
+                ) { _, _ -> }
+            }
+            assertFalse("wrong range bytes were appended", dest.length() > 10)
+        } finally {
+            server.stop(0)
+            dir.deleteRecursively()
+        }
+    }
+
     @Test fun truncatedSdkCacheIsNotComplete() {
         val dir = Files.createTempDirectory("sdk-check").toFile()
         val sdk = File(dir, "SpeechSDK51.exe")

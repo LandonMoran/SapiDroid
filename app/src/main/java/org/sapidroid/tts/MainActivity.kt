@@ -120,16 +120,19 @@ internal fun voiceStatusText(context: Context): String {
 }
 
 /** True when a OneCore pack's own files and the shared table are usable on disk. */
-internal fun oneCorePackInstalled(context: Context, pack: OneCorePacks.Pack): Boolean {
-    val dir = java.io.File(DeviceStorage.context(context).filesDir, "voice")
+internal fun oneCorePackInstalled(voiceDir: java.io.File, pack: OneCorePacks.Pack): Boolean {
     /* The bundle spells its file names in mixed case (Sarah's .nnm/.tdat are lower case), so the
      * look-up is case-insensitive. */
-    val files = dir.listFiles()?.associateBy { it.name.lowercase() } ?: return false
+    val files = voiceDir.listFiles()?.associateBy { it.name.lowercase() } ?: return false
     fun has(name: String) = files[name.lowercase()]?.let { it.isFile && it.length() > 0 } == true
-    if (!has("M1033${pack.voice}.APM") || !has(SappleVoices.SHARED_DATA)) return false
+    if (!has("M1033${pack.voice}.APM") || !has("M1033${pack.voice}.INI") ||
+        !has(SappleVoices.SHARED_DATA)) return false
     if (pack.neural) return has("M1033${pack.voice}.nnm") && has("M1033${pack.voice}.tdat")
     return true
 }
+
+internal fun oneCorePackInstalled(context: Context, pack: OneCorePacks.Pack): Boolean =
+    oneCorePackInstalled(java.io.File(DeviceStorage.context(context).filesDir, "voice"), pack)
 
 /** Settings and a test line. The voice data is staged into the app's external files folder. */
 class MainActivity : Activity() {

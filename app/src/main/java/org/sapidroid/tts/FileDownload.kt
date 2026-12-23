@@ -28,36 +28,57 @@ internal fun downloadResumable(
             throw IOException("download stopped at ${dest.length()} of $expected bytes")
         }
         var connection: HttpURLConnection? = null
+        var fatal = false
         try {
+            val existing = dest.length()
             connection = (URL(url).openConnection() as HttpURLConnection).apply {
                 instanceFollowRedirects = true
                 connectTimeout = 30_000
                 readTimeout = readTimeoutMs
                 setRequestProperty("User-Agent", "SapiDroid")
-                if (dest.length() > 0) setRequestProperty("Range", "bytes=${dest.length()}-")
+                if (existing > 0) setRequestProperty("Range", "bytes=$existing-")
             }
             val code = connection.responseCode
             if (code !in 200..299 && code != 206) {
                 throw IOException("download failed: HTTP $code")
             }
             val total = if (expected > 0) expected else connection.contentLengthLong
-            val append = dest.length() > 0 && code == 206
-            var done = if (append) dest.length() else 0L
+            val append = existing > 0 && code == 206
+            if (append) {
+                val contentRange = connection.getHeaderField("Content-Range")
+                val rangeStart = contentRange?.trim()?.takeIf { it.startsWith("bytes ", ignoreCase = true) }
+                    ?.substringAfter(' ', "")?.substringBefore('-')?.trim()?.toLongOrNull()
+                if (rangeStart != existing) {
+                    fatal = true
+                    throw IOException("unexpected Content-Range for resume: ${contentRange ?: "missing"}")
+                }
+            }
+            var done = if (append) existing else 0L
             connection.inputStream.use { input ->
                 FileOutputStream(dest, append).use { output ->
                     val buf = ByteArray(1 shl 16)
+                    var oversized = false
                     while (true) {
                         val n = input.read(buf)
                         if (n < 0) break
+                        if (expected > 0 && n > expected - done) {
+                            oversized = true
+                            break
+                        }
                         output.write(buf, 0, n)
                         done += n
                         progress(done, total)
+                    }
+                    if (oversized) {
+                        fatal = true
+                        dest.delete()
+                        throw IOException("download exceeded expected size $expected")
                     }
                 }
             }
         } catch (t: IOException) {
             Log.w(DATA_TAG, "$logLabel attempt $attempt ended: ${t.message}")
-            if (attempt >= 4) throw t
+            if (fatal || attempt >= 4) throw t
         } finally {
             connection?.disconnect()
         }

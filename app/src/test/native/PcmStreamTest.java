@@ -35,6 +35,7 @@ public class PcmStreamTest {
         byte[] expectedText = "A\u00e9\u20ac\ud83d\ude00 B\ufffdC\ufffd".getBytes(StandardCharsets.UTF_8);
         if (!Arrays.equals(expectedText, text) || encode("").length != 0)
             throw new AssertionError("incorrect speech text UTF-8");
+        if (encode(null) != null) throw new AssertionError("null speech text must fail cleanly");
         byte[] small = copyInto64("speak:first_pcm");
         if (small == null || !"speak:first_pcm".equals(new String(small, StandardCharsets.UTF_8)))
             throw new AssertionError("short UTF-8 copy failed");

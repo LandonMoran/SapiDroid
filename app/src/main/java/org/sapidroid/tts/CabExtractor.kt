@@ -33,22 +33,27 @@ object CabExtractor {
             val cFiles = u16le(head, 28)
             val flags = u16le(head, 30)
 
-            var reservedData = 0
+            var cbCFHeader = 0
+            var cbCFFolder = 0
+            var cbCFData = 0
             if (flags and 0x0004 != 0) {
                 val extra = ByteArray(4)
                 raf.readFully(extra)
-                reservedData = u16le(extra, 2) and 0xFF
+                cbCFHeader = u16le(extra, 0)
+                cbCFFolder = extra[2].toInt() and 0xFF
+                cbCFData = extra[3].toInt() and 0xFF
+                if (cbCFHeader > 0) raf.readFully(ByteArray(cbCFHeader))
             }
             if (flags and 0x0001 != 0) { readSz(raf); readSz(raf) }
             if (flags and 0x0002 != 0) { readSz(raf); readSz(raf) }
 
-            val folderBytes = ByteArray(cFolders * 8)
-            raf.readFully(folderBytes)
-            val folders = (0 until cFolders).map { i ->
+            val folders = (0 until cFolders).map {
+                val folder = ByteArray(8 + cbCFFolder)
+                raf.readFully(folder)
                 Folder(
-                    dataStart = u32le(folderBytes, i * 8).toLong() and 0xFFFFFFFFL,
-                    blocks = u16le(folderBytes, i * 8 + 4),
-                    compression = u16le(folderBytes, i * 8 + 6) and 0x000F
+                    dataStart = u32le(folder, 0).toLong() and 0xFFFFFFFFL,
+                    blocks = u16le(folder, 4),
+                    compression = u16le(folder, 6) and 0x000F
                 )
             }
 
@@ -59,7 +64,9 @@ object CabExtractor {
                 val size = u32le(fixed, 0).toLong() and 0xFFFFFFFFL
                 val start = u32le(fixed, 4).toLong() and 0xFFFFFFFFL
                 val folder = u16le(fixed, 8)
-                Entry(readSz(raf), folder, start, size)
+                val name = readSz(raf)
+                if (cbCFFolder > 0) raf.readFully(ByteArray(cbCFFolder))
+                Entry(name, folder, start, size)
             }
 
             // The same file can appear more than once in one cabinet (the SDK
@@ -105,7 +112,7 @@ object CabExtractor {
                             if (payload[0] != 'C'.code.toByte() || payload[1] != 'K'.code.toByte()) {
                                 throw IOException("invalid MSZIP signature")
                             }
-                            blockPos += 8 + cbData + reservedData
+                            blockPos += 8 + cbData + cbCFData
                             block++
 
                             val out = ByteArray(cbUncomp)
@@ -172,7 +179,9 @@ object CabExtractor {
         val sb = StringBuilder()
         while (true) {
             val b = raf.read()
-            if (b < 0 || b == 0) break
+            if (b == 0) break
+            if (b < 0) throw IOException("unterminated cabinet string")
+            if (sb.length >= 4096) throw IOException("cabinet string is too long")
             sb.append(b.toChar())
         }
         return sb.toString()

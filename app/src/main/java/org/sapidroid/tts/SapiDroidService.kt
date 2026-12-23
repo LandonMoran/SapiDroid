@@ -298,6 +298,11 @@ class SapiDroidService : TextToSpeechService() {
                 worker = SapiDroidWorkers.acquire(this)
                 if (!publishWorker(worker)) {
                     SapiDroidWorkers.retire(worker)
+                    try {
+                        callback.error()
+                    } catch (t: Throwable) {
+                        Log.w(TAG, "callback.error failed", t)
+                    }
                     return
                 }
             }
