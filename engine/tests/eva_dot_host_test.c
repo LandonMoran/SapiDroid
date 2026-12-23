@@ -15,6 +15,16 @@ static uint32_t rng_state = 0x12345678u;
 static uint32_t rnd(void) { rng_state = rng_state * 1664525u + 1013904223u; return rng_state; }
 static float fbits(uint32_t u) { float f; memcpy(&f, &u, 4); return f; }
 static uint32_t bits(float f) { uint32_t u; memcpy(&u, &f, 4); return u; }
+static int ulp_close(float a, float b, uint32_t max_ulp) {
+    if (isnan(a) && isnan(b)) return 1;
+    uint32_t ua = bits(a), ub = bits(b);
+    if (ua == ub) return 1;
+    if ((ua & 0x7fffffffu) == 0 && (ub & 0x7fffffffu) == 0) return 1;
+    if (((ua ^ ub) & 0x80000000u) != 0) return 0;
+    uint32_t ia = ua & 0x7fffffffu, ib = ub & 0x7fffffffu;
+    uint32_t d = ia > ib ? ia - ib : ib - ia;
+    return d <= max_ulp;
+}
 static int feq(float a, float b) { return memcmp(&a, &b, 4) == 0; }
 
 static float randf(void) {
@@ -331,7 +341,14 @@ static void test_act(void) {
     sigm_fwd(dst, 8);
     for (int i = 0; i < 8; i++) assert(feq(dst[i], sigm(src[i])));
 #if defined(__GLIBC__)
-    /* The fast paths reproduce glibc 2.39 tanhf/expf; other libm builds can differ by an ULP. */
+    /* The fast paths reproduce glibc 2.39 tanhf/expf. Other glibc versions changed libm
+     * by an ULP or two (as did musl), so compare those with a small ULP allowance while
+     * still requiring the SIMD fast path to match the scalar path bit for bit. */
+#if defined(__GLIBC__) && __GLIBC__ == 2 && __GLIBC_MINOR__ == 39
+    const int libm_exact = 1;
+#else
+    const int libm_exact = 0;
+#endif
     for (int t = 0; t < 20000; t++) {
         int n = 1 + (int)(rnd() % 16u);
         for (int i = 0; i < n; i++) {
@@ -341,11 +358,17 @@ static void test_act(void) {
             else src[i] = randf();
         }
         tanh_fwd_to(dst, src, n);
-        for (int i = 0; i < n; i++) assert(feq(dst[i], tanhf(src[i])));
-        for (int i = 0; i < n; i++) assert(bits(eva_tanhf_scalar(src[i])) == bits(tanhf(src[i])));
+        for (int i = 0; i < n; i++) {
+            assert(bits(dst[i]) == bits(eva_tanhf_scalar(src[i])));
+            if (libm_exact) assert(bits(dst[i]) == bits(tanhf(src[i])));
+            else assert(ulp_close(dst[i], tanhf(src[i]), 4));
+        }
         memcpy(dst, src, sizeof(float) * (size_t)n);
         sigm_fwd(dst, n);
-        for (int i = 0; i < n; i++) assert(feq(dst[i], sigm(src[i])));
+        for (int i = 0; i < n; i++) {
+            if (libm_exact) assert(feq(dst[i], sigm(src[i])));
+            else assert(ulp_close(dst[i], sigm(src[i]), 4));
+        }
     }
 #else
     (void)rnd;
