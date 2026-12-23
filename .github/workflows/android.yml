@@ -87,7 +87,7 @@ jobs:
             -o "$RUNNER_TEMP/zf1_post_oom_host_test"
           "$RUNNER_TEMP/zf1_post_oom_host_test"
           cc -std=c99 -O1 -g -fsanitize=address,undefined -Iengine -ffunction-sections -fdata-sections \
-            -Wl,--gc-sections -Wl,--wrap=malloc,--wrap=realloc engine/tests/zf1_loader_hardening_host_test.c \
+            -Wl,--gc-sections -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc engine/tests/zf1_loader_hardening_host_test.c \
             engine/zf1_poly.c engine/zf1_lex.c engine/zf1_util.c engine/zf1_fst.c engine/zf1_dat.c -lm \
             -o "$RUNNER_TEMP/zf1_loader_hardening_host_test"
           "$RUNNER_TEMP/zf1_loader_hardening_host_test"
@@ -107,6 +107,21 @@ jobs:
             app/src/main/cpp/anna/anna_morph.c app/src/main/cpp/anna/anna_pos.c app/src/main/cpp/anna/anna_prosody.c \
             -lm -o "$RUNNER_TEMP/anna_edge_bounds_test"
           "$RUNNER_TEMP/anna_edge_bounds_test"
+          cc -std=c99 -O1 -g -fsanitize=address,undefined -Iapp/src/main/cpp/anna \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections app/src/test/native/anna_norm_bounds_test.c \
+            app/src/main/cpp/anna/anna_norm.c app/src/main/cpp/anna/anna_units.c app/src/main/cpp/anna/anna_lts.c \
+            app/src/main/cpp/anna/anna_voice.c app/src/main/cpp/anna/anna_render.c app/src/main/cpp/anna/anna_lex.c \
+            app/src/main/cpp/anna/anna_morph.c app/src/main/cpp/anna/anna_pos.c app/src/main/cpp/anna/anna_prosody.c \
+            -lm -o "$RUNNER_TEMP/anna_norm_bounds_test"
+          "$RUNNER_TEMP/anna_norm_bounds_test"
+          cc -std=c99 -O1 -g -fsanitize=address,undefined -D_DEFAULT_SOURCE \
+            -Iapp/src/main/cpp/sapi4/lib -Iapp/src/main/cpp/sapi4/src -Iapp/src/main/cpp/sapi4/port \
+            -ffunction-sections -fdata-sections -Wl,--gc-sections \
+            -Wl,--wrap=malloc,--wrap=calloc,--wrap=realloc,--wrap=strdup \
+            app/src/test/native/sapi4_oom_hardening_test.c app/src/main/cpp/sapi4/src/*.c \
+            app/src/main/cpp/sapi4/lib/sapi4tts.c app/src/main/cpp/sapi4/lib/stubs.c \
+            app/src/main/cpp/sapi4/port/dllimage.c -lm -pthread -o "$RUNNER_TEMP/sapi4_oom_hardening_test"
+          "$RUNNER_TEMP/sapi4_oom_hardening_test"
           for t in sapi4_cfb_bounds_test sapi4_image_bounds_test; do
             cc -std=c99 -O2 -Iapp/src/main/cpp/sapi4/src -Iapp/src/main/cpp/sapi4/port "app/src/test/native/$t.c" -lm -o "$RUNNER_TEMP/$t"
             "$RUNNER_TEMP/$t"
